@@ -122,7 +122,9 @@ export function optimizeTree(
   const context = { source, root }
 
   const proposed: PlannedEdit[] = []
-  for (const rule of rules) proposed.push(...rule.run(context))
+  for (const rule of rules) {
+    for (const edit of rule.run(context)) proposed.push(edit)
+  }
 
   const plan = resolveEditConflicts(proposed, source.length)
   const output = applyEditsToSource(source, plan.accepted)

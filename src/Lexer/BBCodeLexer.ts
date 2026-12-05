@@ -220,7 +220,7 @@ function readLowerTagName(source: string, start: number, len: number): string {
   return source.slice(start, start + len)
 }
 
-function readTagAttrs(source: string, attrStart: number, closeBracket: number, tagName: string): string {
+export function readTagAttrs(source: string, attrStart: number, closeBracket: number, tagName: string): string {
   if (attrStart >= closeBracket) return ''
   // Fast-path: no leading/trailing ASCII whitespace (99.9% of `[color=#...]`, `[box=Title]`, `[url=...]`)
   if (source.charCodeAt(attrStart) > 32 && source.charCodeAt(closeBracket - 1) > 32) {

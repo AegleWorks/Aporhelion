@@ -41,7 +41,7 @@
  * correct.
  */
 
-import { GreenNode } from './GreenNode'
+import { GreenNode, greenNode } from './GreenNode'
 
 export interface GreenNodePoolStats {
   size: number
@@ -77,7 +77,7 @@ export class GreenNodePool {
   private static _instance: GreenNodePool | null = null
   private readonly _mode: InterningMode
   private _leafCache = new Map<string, GreenNode>()
-  private _nodeCache = new Map<number, GreenNode[]>()
+  private _nodeCache = new Map<number, { node: GreenNode; selfExportFlags: number }[]>()
   private _hits = 0
   private _misses = 0
   private _collisionHits = 0
@@ -144,9 +144,10 @@ export class GreenNodePool {
     children: GreenNode[],
     leadingWidth = 0,
     trailingWidth = 0,
+    selfExportFlags = -1,
   ): GreenNode {
     if (this._mode === 'leaves') {
-      return new GreenNode(kind, text, children, leadingWidth, trailingWidth)
+      return greenNode(kind, text, children, leadingWidth, trailingWidth, 0, selfExportFlags)
     }
     // Fast path: check if we already have this exact node by hash
     // For nodes with same kind+text+children-count, the hash is likely unique.
@@ -154,8 +155,9 @@ export class GreenNodePool {
     const bucketKey = this.computeBucketKey(kind, text, children, leadingWidth, trailingWidth)
     const bucket = this._nodeCache.get(bucketKey)
     if (bucket) {
-      for (const existing of bucket) {
-        if (existing.kind === kind
+      for (const { node: existing, selfExportFlags: existingFlags } of bucket) {
+        if (existingFlags === selfExportFlags
+          && existing.kind === kind
           && existing.text === text
           && existing.children.length === children.length
           && existing.leadingWidth === leadingWidth
@@ -180,12 +182,13 @@ export class GreenNodePool {
     }
 
     this._misses++
-    const newNode = new GreenNode(kind, text, children, leadingWidth, trailingWidth)
+    const newNode = greenNode(kind, text, children, leadingWidth, trailingWidth, 0, selfExportFlags)
+    const entry = { node: newNode, selfExportFlags }
 
     if (bucket) {
-      bucket.push(newNode)
+      bucket.push(entry)
     } else {
-      this._nodeCache.set(bucketKey, [newNode])
+      this._nodeCache.set(bucketKey, [entry])
     }
 
     return newNode

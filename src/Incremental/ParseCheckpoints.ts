@@ -1,13 +1,15 @@
 import type { RootParseCheckpoint } from '../BBCode/Parser'
 
-interface Piece<T> {
-  points: readonly T[]
-  from: number
-  to: number
-  shift: number
+export interface CheckpointSlice<T> {
+  readonly points: readonly T[]
+  readonly from: number
+  readonly to: number
+  readonly shift: number
 }
+type Piece<T> = CheckpointSlice<T>
 
 const MAX_PIECES = 32
+const MAX_MERGED_POINTS = 128
 
 function pushPiece<T>(target: Piece<T>[], piece: Piece<T>): void {
   if (piece.to <= piece.from) return
@@ -35,6 +37,14 @@ export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint
 
   static from<T extends { offset: number }>(points: readonly T[], registryVersion: number): ParseCheckpoints<T> {
     return new ParseCheckpoints(points.length ? [{ points, from: 0, to: points.length, shift: 0 }] : [], registryVersion)
+  }
+
+  static fromSlices<T extends { offset: number }>(slices: readonly CheckpointSlice<T>[], registryVersion: number): ParseCheckpoints<T> {
+    return new ParseCheckpoints(slices, registryVersion)
+  }
+
+  get slices(): readonly CheckpointSlice<T>[] {
+    return this.pieces
   }
 
   at(index: number): T | undefined {
@@ -93,8 +103,7 @@ export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint
     if (inserted.length) pushPiece(pieces, { points: inserted, from: 0, to: inserted.length, shift: 0 })
     this.appendRange(pieces, to, this.count, delta)
 
-    // Compact locally by merging the smallest adjacent pair instead of
-    // flattening the entire document's checkpoint table (O(small) vs O(N)).
+    // Compact small adjacent slices and keep wider persisted pages shared.
     while (pieces.length > MAX_PIECES) {
       let bestIdx = 0
       let bestSize = Infinity
@@ -105,6 +114,7 @@ export class ParseCheckpoints<T extends { offset: number } = RootParseCheckpoint
           bestIdx = i
         }
       }
+      if (bestSize > MAX_MERGED_POINTS) break
       const a = pieces[bestIdx]
       const b = pieces[bestIdx + 1]
       const merged = new Array<T>(bestSize)

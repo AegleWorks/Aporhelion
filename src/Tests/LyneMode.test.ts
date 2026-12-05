@@ -113,6 +113,8 @@ describe('Lyne Mode & Dialect Isolation', () => {
       expect(html).toContain('class="bb-table bb-table-striped bb-table-borders"')
       expect(html).toContain('bb-th')
       expect(html).toContain('class="bb-columns" style="column-count:3;"')
+      const accented = new BBCodeDocumentModel({ source: '[columns=3:#ff0055]A B C[/columns]', mode: 'lyne' })
+      expect(accented.toHTML()).toContain('class="bb-columns bb-columns-surface" style="column-count:3;--columns-accent:#ff0055;"')
       expect(html).toContain('class="bb-gallery"')
       expect(html).toContain('✦ ✦ ✦')
       expect(html).toContain('class="bb-scroll" style="max-height:150px;"')

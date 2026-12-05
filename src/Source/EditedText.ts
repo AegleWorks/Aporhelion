@@ -109,8 +109,60 @@ interface RopeBranch {
 }
 
 type RopeNode = RopeLeaf | RopeBranch
+type RopeSpan = RopeNode | Piece
 
 export type SourceReader = string | EditedText
+
+function expandSpan(stack: RopeSpan[], node: RopeNode): void {
+  stack.pop()
+  const spans = node.isLeaf ? node.pieces : node.children
+  for (let i = spans.length - 1; i >= 0; i--) stack.push(spans[i])
+}
+
+/** Compare two ropes exactly, skipping shared subtrees and backing spans. */
+function sameRopeText(left: RopeNode, right: RopeNode): boolean {
+  const aStack: RopeSpan[] = [left]
+  const bStack: RopeSpan[] = [right]
+  let aOffset = 0
+  let bOffset = 0
+  while (aStack.length > 0) {
+    const a = aStack[aStack.length - 1]
+    const b = bStack[bStack.length - 1]
+    if (a === b && aOffset === bOffset) {
+      aStack.pop()
+      bStack.pop()
+      aOffset = bOffset = 0
+      continue
+    }
+    const aPiece = 'buf' in a
+    const bPiece = 'buf' in b
+    if (!aPiece) {
+      if (!bPiece && b.length > a.length) expandSpan(bStack, b)
+      else expandSpan(aStack, a)
+      continue
+    }
+    if (!bPiece) {
+      expandSpan(bStack, b)
+      continue
+    }
+    const length = Math.min(a.length - aOffset, b.length - bOffset)
+    const aFrom = a.from + aOffset
+    const bFrom = b.from + bOffset
+    if (!(aFrom === bFrom && a.buf === b.buf) &&
+      a.buf.text.slice(aFrom, aFrom + length) !== b.buf.text.slice(bFrom, bFrom + length)) return false
+    aOffset += length
+    bOffset += length
+    if (aOffset === a.length) {
+      aStack.pop()
+      aOffset = 0
+    }
+    if (bOffset === b.length) {
+      bStack.pop()
+      bOffset = 0
+    }
+  }
+  return true
+}
 
 function upperBound(arr: Uint32Array, value: number): number {
   let lo = 0
@@ -473,6 +525,19 @@ export class EditedText {
     if (text.length === 0) return new EditedText(null, 0, '')
     const piece = makePiece(new SourceBuffer(text, false), 0, text.length)
     return new EditedText(makeLeaf([piece]), text.length, text)
+  }
+
+  /** Exact equality without flattening either reader to compare it. */
+  static equals(a: SourceReader, b: SourceReader): boolean {
+    if (a === b) return true
+    if (a.length !== b.length) return false
+    if (a.length === 0) return true
+    const aFlat = typeof a === 'string' ? a : a.flat
+    const bFlat = typeof b === 'string' ? b : b.flat
+    if (aFlat !== undefined && bFlat !== undefined) return aFlat === bFlat
+    const left = typeof a === 'string' ? EditedText.from(a) : a
+    const right = typeof b === 'string' ? EditedText.from(b) : b
+    return sameRopeText(left.root!, right.root!)
   }
 
   /** Number of leaves/pieces currently stored in the tree (diagnostic / tests). */

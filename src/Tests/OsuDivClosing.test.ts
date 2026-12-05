@@ -22,6 +22,7 @@ import type { BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
 const DIALECTS: readonly BBCodeDialect[] = ['osu', 'miliastry']
 
 const strip = (html: string): string => html.replace(/ data-node-id="[^"]*"/g, '')
+const boxStyle = 'style="--box-accent:initial;--box-border:initial;--box-bg:initial;"'
 
 function renderOsuPaired(source: string, dialect: BBCodeDialect): string {
   const doc = new BBCodeDocumentModel({ source, dialect, pairing: 'osu', incremental: false })
@@ -58,7 +59,7 @@ describe('osu! div-count closing (pairing: osu, Parser.ts closeDivUnits)', () =>
         // in osu!'s own HTML (see `HTMLRenderer.renderBox`/`renderSpoilerbox`).
         expect(html).toBe(
           '<div style="text-align:center;">'
-          + '<details class="box"><summary><span class="bb-box-heading">a</span></summary>'
+          + `<details class="box" ${boxStyle}><summary><span class="bb-box-heading">a</span></summary>`
           + '<div class="bbcode-box-body">x</div></details>y</div>',
         )
       }
@@ -80,7 +81,7 @@ describe('osu! div-count closing (pairing: osu, Parser.ts closeDivUnits)', () =>
         )
       } else {
         expect(html).toBe(
-          '<div class="notice"><details class="box"><summary><span class="bb-box-heading">a</span></summary>'
+          `<div class="notice"><details class="box" ${boxStyle}><summary><span class="bb-box-heading">a</span></summary>`
           + '<div class="bbcode-box-body">x</div></details></div>',
         )
       }

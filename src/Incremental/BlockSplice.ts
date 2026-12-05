@@ -1,5 +1,6 @@
 import type { GreenNode } from '../Syntax/GreenNode'
-import type { RedNode } from '../Syntax/RedNode'
+import { isRedTreeMutated, shareRedOccurrenceIds, type RedNode } from '../Syntax/RedNode'
+import type { SharedChildRange } from '../Syntax/ChildSumTree'
 import type { TextChange } from './ChangeTracker'
 
 interface ChildSplice {
@@ -34,6 +35,8 @@ export interface BlockSplice extends ChildSplice {
 
 const edits = new WeakMap<RedNode, BlockSplice & { previous: GreenNode }>()
 const windows = new WeakMap<RedNode, BlockWindow>()
+const windowRoots = new WeakMap<RedNode, RedNode>()
+const replays = new WeakMap<RedNode, { previous: WeakRef<RedNode> | null; shared: readonly SharedChildRange[] }>()
 const versions = new WeakMap<GreenNode, object>()
 const exactSplices = new WeakMap<GreenNode, ChildSplice & { base: object }>()
 interface RevisionSplice extends ChildSplice { base: object; literal: boolean }
@@ -48,12 +51,103 @@ export interface BlockWindow {
 /** A painted root can expose only these children of its real parser root. */
 export function registerBlockWindow(slice: RedNode, root: RedNode, from: number, to: number): void {
   windows.set(slice, { from, to })
+  windowRoots.set(slice, root)
+  shareRedOccurrenceIds(slice, root)
   const edit = edits.get(root)
   if (edit !== undefined) edits.set(slice, edit)
 }
 
 export function getBlockWindow(root: RedNode): BlockWindow | undefined {
   return windows.get(root)
+}
+
+export function getBlockWindowRoot(root: RedNode): RedNode {
+  return windowRoots.get(root) ?? root
+}
+
+export function recordBlockReplay(root: RedNode, previous: RedNode | null, shared: readonly SharedChildRange[]): void {
+  replays.set(root, { previous: previous && new WeakRef(previous), shared })
+}
+
+export function isBlockReplay(root: RedNode): boolean {
+  return replays.has(windowRoots.get(root) ?? root)
+}
+
+function replayRanges(target: RedNode, base: RedNode): readonly SharedChildRange[] | undefined {
+  if (isRedTreeMutated(target) || isRedTreeMutated(base)) return
+  const replay = replays.get(target)
+  if (replay?.previous?.deref() === base && replay.shared.length > 0) return replay.shared
+}
+
+/** Move a mounted window with the same occurrences and their rendering context. */
+export function rebaseResidentBlockWindow(
+  target: RedNode, base: RedNode, window: BlockWindow, margin = 2,
+): BlockWindow | undefined {
+  const left = Math.max(0, window.from - margin)
+  const right = Math.min(base.childCount, window.to + margin)
+  const span = replayRanges(target, base)?.find(({ oldFrom, from, to }) =>
+    oldFrom <= left && oldFrom + to - from >= right)
+  if (!span) return
+  const shift = span.from - span.oldFrom
+  const from = window.from + shift
+  const to = window.to + shift
+  if (Math.min(window.from, margin) === Math.min(from, margin) &&
+    Math.min(base.childCount - window.to, margin) === Math.min(target.childCount - to, margin)) return { from, to }
+}
+
+/** Resolve the changed runs against the exact Red revision that painted the DOM. */
+export function getMountedBlockReplay(root: RedNode, painted: RedNode | null): BlockSplice[] | undefined {
+  if (!painted) return
+  const target = windowRoots.get(root) ?? root
+  const base = windowRoots.get(painted) ?? painted
+  const window = windows.get(root)
+  const oldWindow = windows.get(painted)
+  if (target === base && !isRedTreeMutated(target) &&
+    window?.from === oldWindow?.from && window?.to === oldWindow?.to) return []
+  const shared = replayRanges(target, base)
+  if (!shared) return
+  if (!!window !== !!oldWindow) return
+  const { from, to } = window ?? { from: 0, to: target.childCount }
+  const { from: oldFrom, to: oldTo } = oldWindow ?? { from: 0, to: base.childCount }
+
+  if (window && oldWindow) {
+    // Rendering a window still reads neighbouring blocks outside the window.
+    // Keep the fast path only when those neighbours are the same occurrences.
+    const margin = 2
+    const hasContext = (edge: number, oldEdge: number, length: number) =>
+      shared.some(span => span.from <= edge && span.to >= edge + length &&
+        span.oldFrom + edge - span.from === oldEdge)
+    const left = Math.min(from, margin)
+    const right = Math.min(target.childCount - to, margin)
+    if (left !== Math.min(oldFrom, margin) || right !== Math.min(base.childCount - oldTo, margin) ||
+      (left > 0 && !hasContext(from - left, oldFrom - left, left)) ||
+      (right > 0 && !hasContext(to, oldTo, right))) return
+  }
+
+  const splices: BlockSplice[] = []
+  let oldCursor = oldFrom
+  let cursor = from
+  let retained = false
+  for (const span of shared) {
+    const shift = span.oldFrom - span.from
+    const start = Math.max(span.from, from, oldFrom - shift)
+    const end = Math.min(span.to, to, oldTo - shift)
+    if (start >= end) continue
+    retained = true
+    if (start !== cursor || start + shift !== oldCursor) {
+      splices.push({ from: cursor - from, oldTo: start + shift - oldFrom, newTo: start - from })
+    }
+    cursor = end
+    oldCursor = end + shift
+  }
+  if (!retained) return
+  if (cursor !== to || oldCursor !== oldTo) {
+    splices.push({ from: cursor - from, oldTo: oldTo - oldFrom, newTo: to - from })
+  }
+  // Each splice has a common start rank. For disjoint changes we can apply
+  // them independently only if no splice shifts subsequent mounted ranks.
+  if (splices.length > 1 && splices.some(splice => splice.oldTo !== splice.newTo)) return
+  return splices
 }
 
 export function recordBlockSplice(root: RedNode, previous: GreenNode, splice: BlockSplice): void {

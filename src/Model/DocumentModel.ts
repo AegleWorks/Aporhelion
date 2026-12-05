@@ -32,7 +32,7 @@ import {
   type SourceSpan,
 } from '../Incremental/IncrementalParser'
 import { ChangeTracker } from '../Incremental/ChangeTracker'
-import { recordBlockSplice, type BlockSplice } from '../Incremental/BlockSplice'
+import { recordBlockReplay, recordBlockSplice, type BlockSplice } from '../Incremental/BlockSplice'
 import { isParsedRoot, markParsedRoot } from '../Syntax/PlainBlocks'
 import { commonPrefixSuffix } from '../Utils/textDiff'
 import { EditedText, type SourceReader } from '../Source/EditedText'
@@ -68,6 +68,8 @@ import type {
   FixAllTarget,
 } from '../Fixes/BatchFixer'
 import { applyEditsToSource } from '../Edits/applyEdits'
+import { rememberResidentSyntax, residentSyntaxFor, sharedResidentChildren, updateResidentSyntax, type ResidentSyntax } from '../Syntax/ResidentSyntax'
+import { projectSharedRedChildren, type SharedChildRange } from '../Syntax/ChildSumTree'
 
 
 /**
@@ -95,6 +97,14 @@ interface ReplayRevision {
   analysis?: SavedRevisionAnalysis
 }
 
+export interface ResidentDocumentRevision {
+  readonly source: SourceReader
+  readonly green: GreenNode
+  readonly syntax: ResidentSyntax
+  readonly registry: TagRegistry
+  readonly registryVersion: number
+}
+
 export interface DocumentModelOptions {
   /** Initial source text */
   source?: string
@@ -113,6 +123,8 @@ export interface DocumentModelOptions {
    * debugging aid, not a correctness one.
    */
   incremental?: boolean
+  /** Minimum document width at which to attempt an incremental repair. */
+  incrementalMinSourceLength?: number
   /**
    * Reuse red subtrees across incremental reparses. Default `true`.
    *
@@ -164,6 +176,7 @@ export class DocumentModel {
   private _language: string
   private _redRoot: RedNode | null = null
   private _greenRoot: GreenNode | null = null
+  private _rootRegistryVersion = 0
   private _version: number = 0
   private applyingChangeBatch = false
   /** One recent structural revision pair. Its trees share the untouched branches. */
@@ -205,7 +218,7 @@ export class DocumentModel {
    * `null` after a full rebuild, which is not an edit.
    */
   private _lastChangeRange: TextChangeRange | null = null
-  private _options: Required<DocumentModelOptions>
+  private _options: Required<Omit<DocumentModelOptions, 'incrementalMinSourceLength'>>
   private _analyzeTimeout: ReturnType<typeof setTimeout> | null = null
   /** The debounced post-edit work, kept so `ensureAnalyzed` can run it early. */
   private _pendingAnalyze: (() => void) | null = null
@@ -267,7 +280,7 @@ export class DocumentModel {
     this.treeBuilder = new TreeBuilder()
     this.nodeMatcher = new NodeMatcher()
     this.semanticAnalyzer = new SemanticAnalyzer()
-    this.incrementalParser = new IncrementalParser()
+    this.incrementalParser = new IncrementalParser({ minSourceLength: options.incrementalMinSourceLength })
     this.changeTracker = new ChangeTracker()
     this.undoManager = new UndoManager(this._options.maxUndo)
     this.queryEngine = new QueryEngine()
@@ -390,6 +403,27 @@ export class DocumentModel {
     this.rebuildFor(source, undefined, green)
   }
 
+  captureResidentRevision(): ResidentDocumentRevision | undefined {
+    const root = this._redRoot
+    const syntax = root && residentSyntaxFor(root)
+    if (!root || !syntax || !isParsedRoot(root) || this._rootRegistryVersion !== this.tagRegistry.version) return
+    return {
+      source: this.sourceValue,
+      green: root.green,
+      syntax,
+      registry: this.tagRegistry,
+      registryVersion: this.tagRegistry.version,
+    }
+  }
+
+  /** Restore the source and immutable syntax together under the same grammar. */
+  restoreResidentRevision(revision: ResidentDocumentRevision, expectedSource: SourceReader = revision.source): RedNode | undefined {
+    if (revision.registry !== this.tagRegistry || revision.registryVersion !== this.tagRegistry.version) return
+    if (!EditedText.equals(revision.source, expectedSource)) return
+    this.rebuildFor(revision.source, undefined, revision.green, revision.syntax)
+    return this._redRoot!
+  }
+
   /**
    * `rebuild`, saying why when an edit led here: an edit the incremental
    * parser could not splice (or a model built without it) still announces
@@ -397,7 +431,12 @@ export class DocumentModel {
    * echo apart whichever path the edit took. `kind` stays `'full_rebuild'`:
    * the tree was rebuilt, not spliced.
    */
-  private rebuildFor(source: string, cause?: { change: TextChange; origin: string }, green?: GreenNode): void {
+  private rebuildFor(
+    source: SourceReader,
+    cause?: { change: TextChange; origin: string },
+    green?: GreenNode,
+    resident?: ResidentSyntax,
+  ): void {
     this.replay = undefined
     this.restoredAnalysis = undefined
     const oldRoot = this._redRoot
@@ -410,12 +449,35 @@ export class DocumentModel {
     this._pendingAnalyze = null
 
     // Parse via the tree builder (overridable by language-specific parser)
-    this.sourceValue = source.length >= 8192 ? EditedText.from(source) : source
-    this._greenRoot = green ?? this.parseToGreen(source)
-    this._redRoot = this.buildRedFromGreen(this._greenRoot)
+    this.sourceValue = !resident && typeof source === 'string' && source.length >= 8192 ? EditedText.from(source) : source
+    this._greenRoot = green ?? this.parseToGreen(source.toString())
+    this._rootRegistryVersion = this.tagRegistry.version
+    this._redRoot = this.buildRedFromGreen(this._greenRoot, resident !== undefined)
+    if (resident) {
+      const root = this._redRoot
+      const before = oldRoot && residentSyntaxFor(oldRoot)
+      const tree = root.redTree
+      let shared: SharedChildRange[] = []
+      if (this._options.reuseRed && oldRoot?.redTree && before && tree && 'build' in tree && tree.build) {
+        shared = sharedResidentChildren(before, oldRoot.green, resident, root.green)
+        if (shared.length > 0) {
+          root.initSumTree(projectSharedRedChildren(tree.green, oldRoot.redTree, tree.build, shared))
+          root.id = oldRoot.id
+        }
+      }
+      recordBlockReplay(root, oldRoot, shared)
+      rememberResidentSyntax(this._redRoot, resident)
+      this.lastReparsePath = 'revision_replay'
+      this.lastReparseFallbackReason = null
+      this.lastReparseIsolation = null
+      this.lastReparseTimings = null
+      this.changeTracker.clear()
+      this._lastAnalyzeResult = null
+      this._diagnostics = null
+    }
     // A rebuild is not an edit: there is no "changed region" to reconcile
-    // incrementally, so the range is cleared and the preview falls back to its
-    // full reconcile (which is what it must do for undo/redo/load anyway).
+    // incrementally, so the range is cleared. A resident replay carries its
+    // own occurrence correspondence for the preview.
     this._lastChangeRange = null
     this.lastReparseWindow = null
     // A rebuild replaces every node in the tree, so nothing a previous
@@ -427,7 +489,7 @@ export class DocumentModel {
     // Unchanged nodes keep the identity they had before the rebuild, so the
     // HTML of untouched subtrees stays byte-identical between renders and the
     // DOMMorpher's isEqualNode fast path actually fires.
-    if (oldRoot) {
+    if (oldRoot && !resident) {
       preserveNodeIds(oldRoot, this._redRoot)
     }
     if (VALIDATE_TREES) this.validateTree('rebuild')
@@ -638,11 +700,14 @@ export class DocumentModel {
     const root = new RedNode(to.root.green, { kind: to.root.kind, metadata: to.root.metadata, start: 0, id: to.root.id })
     root.initSumTree(body)
     markParsedRoot(root)
+    const resident = residentSyntaxFor(to.root)
+    if (resident) rememberResidentSyntax(root, resident)
     const { from: block, oldTo, newTo } = replay.splice
     recordBlockSplice(root, live.green, { from: block, oldTo: forwards ? oldTo : newTo, newTo: forwards ? newTo : oldTo })
     this.sourceValue = source.length >= 8192 ? EditedText.from(source) : source
     this._greenRoot = root.green
     this._redRoot = root
+    this.onRevisionReplayed(root)
     this._lastChangeRange = { start: expected.start, end: expected.start + expected.text.length, endOld: expected.end }
     this._attachChangeRange(root)
     this.lastReparsePath = 'revision_replay'
@@ -667,6 +732,8 @@ export class DocumentModel {
     this.afterTextChange(live, expected, origin)
     return true
   }
+
+  protected onRevisionReplayed(_root: RedNode): void {}
 
   /** Offset edits are sequential, each relative to the version made by the previous edit. */
   protected applyChangeBatch(
@@ -819,9 +886,12 @@ export class DocumentModel {
         // below which mechanism preserved identity — the two must never both
         // run over the same tree.
         const reuse = { adopted: 0 }
-        const buildRed = this._options.reuseRed && oldRoot
-          ? (green: GreenNode) => this.buildRedFromGreenReusing(green, oldRoot, reuse)
-          : (green: GreenNode) => this.buildRedFromGreen(green)
+        // An independent parse may still share interned separators by reference.
+        // Let the structural ID walk match the whole tree in that case.
+        const buildRed = (green: GreenNode, fullRebuild?: boolean): RedNode =>
+          !fullRebuild && this._options.reuseRed && oldRoot
+            ? this.buildRedFromGreenReusing(green, oldRoot, reuse)
+            : this.buildRedFromGreen(green)
         const result = this.incrementalParser.reparse(
           this._redRoot,
           this._greenRoot,
@@ -855,6 +925,7 @@ export class DocumentModel {
         }
         this._greenRoot = result.green
         this._redRoot = result.red
+        if (oldRoot && result.blockSplice) updateResidentSyntax(oldRoot, result.red, result.blockSplice)
         // Identity across the edit, by whichever mechanism applies.
         //
         // When subtrees were reused, they ARE the previous nodes and already
@@ -1399,7 +1470,7 @@ export class DocumentModel {
   /**
    * Build a RedNode tree from a GreenNode.
    */
-  protected buildRedFromGreen(green: GreenNode): RedNode {
+  protected buildRedFromGreen(green: GreenNode, _deferWide = false): RedNode {
     return this.treeBuilder.buildRed(green)
   }
 

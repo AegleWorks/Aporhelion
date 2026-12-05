@@ -24,16 +24,35 @@ import type { TagRegistry } from '../Model/TagRegistry'
 import { RenderTree, engineHTML } from '../RenderPipeline/RenderTree'
 import { STYLE_PROP_WHITELIST, stripStyleValue, isDangerousStyleValue } from '../Utils/safeStyle'
 
-import { isBlockKind, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
-import type { BlockSplice } from '../Incremental/BlockSplice'
-import type { GreenNode } from '../Syntax/GreenNode'
+import { boxTitleAttributes, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
+import { residentTitleSyntax } from '../BBCode/ResidentTitle'
+import { getBlockWindowRoot, type BlockSplice } from '../Incremental/BlockSplice'
+import { GREEN_FLAG_HAS_DOLLAR, type GreenNode } from '../Syntax/GreenNode'
 import { isParsedRoot, isPlainDocument } from '../Syntax/PlainBlocks'
+import {
+  residentChildRow, residentRedAtRow, residentRowForNode, residentRowReader, residentRowShape, residentSyntaxFor,
+  visitResidentLiteral, type ResidentSyntax,
+} from '../Syntax/ResidentSyntax'
+import {
+  RESIDENT_INLINE_MARKUP, residentPreviewDataIfReady, residentPreviewFor, supportsResidentPreview, type ResidentPreviewIds,
+} from '../Syntax/ResidentPreview'
+import type { SourceReader } from '../Source/EditedText'
 import { OsuSemanticModel } from '../Semantic/osu/OsuSemanticModel'
+import { residentOsuListItems } from '../Semantic/osu/ResidentOsuLists'
+import { residentOsuNewlines } from '../Semantic/osu/ResidentOsuNewlines'
+import { OsuTitleClaimQueries, residentOsuTitleClaims } from '../Semantic/osu/OsuTitleClaims'
 import { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './domMarkers'
 import { isTerminalNewline } from './terminalLine'
 import { bearsLines, breaksLine, LINE_ID_PREFIX } from '../Semantic/lines'
 import { clampFontSizeForRender, maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { osuPurifiedHref } from '../Osu/osuUrl'
+import type { OsuPairingEvents } from '../Osu/OsuPairingEvents'
+import {
+  OSU_LINK_CONTEXT_MAX, OSU_LINK_NEWLINE_KINDS, OSU_LINK_RE, OSU_LINK_TRANSPARENT_KINDS,
+  mayLinkifyOsuText, osuForwardContexts, osuSpanningLinks, type OsuLinkNodes, type OsuSpanLink,
+} from './OsuLinkProjection'
+import { OsuInlineMarkup } from './OsuInlineMarkup'
+import { OsuListMarkup } from './OsuListMarkup'
 import { compileCompositionText } from '../Composition/compileText'
 import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/compositionSpec'
 import { OSU_BASE_PX } from '../Composition/OsuTextMeasurer'
@@ -46,11 +65,20 @@ import {
   type TokenSource,
 } from '../Tokens'
 
+const redLinkNodes: OsuLinkNodes<RedNode> = {
+  kind: node => node.kind,
+  text: node => node.text,
+  hasChildren: node => node.childCount > 0,
+  children: node => node.children,
+}
+
 export interface HTMLRendererOptions {
   /** Registry for resolving custom tags */
   registry?: TagRegistry
   /** BBCode dialect to render for ('osu' | 'miliastry' | 'lyne') */
   dialect?: BBCodeDialect
+  /** Override contextual osu! row rendering. By default only compatible box windows use it. */
+  residentOsuMarkup?: boolean
   /** Visual theme for markup classes ('osu' | 'lyne' | 'miliastry') */
   theme?: 'osu' | 'lyne' | 'miliastry'
   /** Safe media proxy callback to rewrite image and media URLs */
@@ -233,6 +261,10 @@ const CUT_CLOSE: Readonly<Record<string, string>> = {
 
 /** A rendered line with nothing to show: empty, or spaces and tabs only. */
 const BLANK_LINE_RE = /^[\t ]*$/
+const RESIDENT_COLOR_OPEN = /^\[color=(#[0-9a-f]{3,8})\]$/i
+const RESIDENT_SIZE_OPEN = /^\[size=(\d+(?:\.\d+)?)\]$/i
+const RESIDENT_URL_OPEN = /^\[url(?:=(https?:\/\/[^\s"'\[\]\\]+))?\]$/i
+const RESIDENT_MEDIA_URL = /^https?:\/\/[^\s"'\[\]\\]+$/
 
 /**
  * The lines of `text`, trimmed and without the blank ones.
@@ -264,27 +296,15 @@ const TOKEN_REF_RE = /\$([\p{L}_][\p{L}\p{M}\p{N}_-]*)/gu
  * el primer elemento, y el ancla se queda abierta con todo lo demás hasta el
  * final del target.
  */
-interface OsuSpanLink {
-  /** Desplazamiento dentro de la hoja donde empieza la URL. */
-  offset: number
-  /** El `href` publicado (el texto hasta el primer tag), o `null` si el purificador lo quita. */
-  href: string | null
-  /** Índice del último hijo de la línea que queda DENTRO del ancla. */
-  endsAt: number
-  /**
-   * Si el target acaba en MEDIO de esa hoja: desplazamiento donde se cierra el
-   * ancla. Sin esto, el cierre cae al final de la hoja entera.
-   */
-  endOffset?: number
-}
 
 export class HTMLRenderer extends Visitor<string> {
   private tokenResolver?: TokenResolverFn
-  private options: Required<Omit<HTMLRendererOptions, 'registry' | 'mediaProxy' | 'entityLinkResolver' | 'mentionResolver' | 'timestampResolver' | 'tokens' | 'idMode' | 'lineHandles' | 'terminalLines' | 'textLeafIds'>> & {
+  private options: Required<Omit<HTMLRendererOptions, 'registry' | 'mediaProxy' | 'entityLinkResolver' | 'mentionResolver' | 'timestampResolver' | 'tokens' | 'idMode' | 'lineHandles' | 'terminalLines' | 'textLeafIds' | 'residentOsuMarkup'>> & {
     idMode?: 'blocks' | 'all' | 'none'
     lineHandles?: boolean
     terminalLines?: boolean
     textLeafIds?: boolean
+    residentOsuMarkup?: boolean
     registry?: TagRegistry
     mediaProxy?: (url: string) => string
     entityLinkResolver?: (kind: string, value: string) => { href: string; external?: boolean } | null
@@ -305,6 +325,7 @@ export class HTMLRenderer extends Visitor<string> {
       options.idMode === 'none' && options.lineHandles !== true
     this.tokenResolver = toTokenResolver(options.tokens)
     this.options = {
+      residentOsuMarkup: options.residentOsuMarkup,
       registry: options.registry,
       dialect: options.dialect ?? (options.theme === 'lyne' ? 'lyne' : 'miliastry'),
       theme: options.theme ?? (options.dialect === 'lyne' ? 'lyne' : 'osu'),
@@ -356,6 +377,7 @@ export class HTMLRenderer extends Visitor<string> {
   private semantic: OsuSemanticModel
   /** One model per document snapshot, by root green; dropped with the snapshot. */
   private readonly semanticBySnapshot = new WeakMap<object, OsuSemanticModel>()
+  private residentOsu?: { syntax: ResidentSyntax; source: SourceReader; read: ReturnType<typeof residentRowReader> }
   /** Structural-sharing HTML cache for immutable `'group'` subtrees (Studio runs). */
   private groupHtmlCache = new WeakMap<RedNode, string>()
   private groupHtmlCacheIdMode = ''
@@ -507,13 +529,7 @@ export class HTMLRenderer extends Visitor<string> {
    * pila se toca una vez por etiqueta inline del documento, y en el corpus eso
    * era un objeto (y su basura) por cada `[b]`.
    */
-  private cutOpens: string[] = []
-  private cutCloses: string[] = []
-  /** `1` en los envoltorios que HTMLPurifier reabre dentro del bloque. */
-  private cutReopens: number[] = []
-  /** Los primeros N envoltorios ya emitieron su cierre (ver `renderCutBlock`). */
-  private cutClosed = 0
-
+  private readonly inlineMarkup = new OsuInlineMarkup()
   /** Cuántos `[youtube]` van incrustados en este render (ver `renderVideo`). */
   private youtubeEmbeds = 0
 
@@ -537,20 +553,26 @@ export class HTMLRenderer extends Visitor<string> {
     return this.options.dialect === 'osu'
   }
 
-  /**
-   * Los `[*]` que una lista está sacando de su bloque mientras pinta: su lugar
-   * en el árbol ya no es donde se ven. Ver `renderOsuListBody`.
-   */
-  private readonly osuPruned = new Set<RedNode>()
+  private osuListMarkup?: OsuListMarkup<RedNode>
+  private readonly osuTitleQueries = new OsuTitleClaimQueries('osu')
+
+  private get osuList(): OsuListMarkup<RedNode> {
+    return this.osuListMarkup ??= new OsuListMarkup<RedNode>({
+      kind: node => node.kind,
+      text: node => node.text,
+      parent: node => node.parent ?? undefined,
+      children: node => node.children,
+      sealed: node => node.green.trailingWidth > 0,
+      ordered: node => this.osuListOrdered(node),
+      strays: (node, checkTail) => this.osuStrays(node, checkTail),
+      id: node => this.idAttr(node),
+      paint: node => this.renderNode(node),
+      body: node => this.renderChildren(node),
+    })
+  }
 
   /** Ver `HTMLRendererOptions.collapseBlankRuns`. */
   private readonly collapseBlankRuns: boolean
-
-  /**
-   * Cuántas listas aplanadas se están pintando (ver `renderOsuFlatList`):
-   * mientras haya una, un `[*]` de dentro no abre `<li>`.
-   */
-  private osuFlatListDepth = 0
 
   /** osu recorta los saltos pegados a la apertura y al cierre de box/notice. */
   private static trimOsuEdges(html: string, trimStart = true, trimEnd = true): string {
@@ -708,14 +730,13 @@ export class HTMLRenderer extends Visitor<string> {
   private beginRender(root: RedNode): void {
     this.maxColsStack.length = 0
     this.youtubeEmbeds = 0
-    this.cutOpens.length = 0
-    this.cutCloses.length = 0
-    this.cutReopens.length = 0
-    this.cutClosed = 0
+    this.inlineMarkup.reset()
     this.osuLinkContext = ''
     this.osuLinkForward = ''
     this.osuLinkSwallow = ''
     const document = root.root
+    const resident = this.isOsu() ? residentPreviewDataIfReady(getBlockWindowRoot(document)) : undefined
+    this.residentOsu = resident ? { ...resident, read: residentRowReader(resident.syntax) } : undefined
     const snapshot = document.green
     const literal = isParsedRoot(document) && isPlainDocument(snapshot)
     let semantic = this.semanticBySnapshot.get(snapshot)
@@ -726,9 +747,432 @@ export class HTMLRenderer extends Visitor<string> {
     this.semantic = semantic
   }
 
-  render(root: RedNode): string {
+  private renderResidentInline(
+    syntax: ResidentSyntax, source: SourceReader, from: number, to: number, ids?: ResidentPreviewIds,
+    allowBreaks = true, osuBox = false,
+  ): string | undefined {
+    const at = residentRowReader(syntax)
+    const marker = ids?.reader(syntax, from)
+    const closes: { end: number; text: string }[] = []
+    const mode = this.options.idMode ?? HTMLRenderer.idMode
+    let html = ''
+    for (let row = from; row <= to; row++) {
+      while (closes.at(-1)?.end === row) html += closes.pop()!.text
+      if (row === to) return closes.length ? undefined : html
+      const node = at(row)
+      if (!node || row + node.size > to) return
+      const { kind, start, width, leading, size } = node
+      if (kind === 'document') continue
+      if (kind === 'text') {
+        const value = source.slice(start, start + width)
+        if (/[\[\]\\]/.test(value) || osuBox && /[@:.\r\n]/.test(value)) return
+        const escaped = this.escapeHtml(value)
+        if (marker && this.options.textLeafIds && escaped !== '') {
+          const id = marker(row)
+          if (id === undefined) return
+          html += `<span ${TEXT_LEAF_ATTR}="${id}">${escaped}</span>`
+        } else html += escaped
+        continue
+      }
+      let idAttr = ''
+      if (marker && (mode === 'all' || (mode === 'blocks' && HTMLRenderer.ID_BEARING_KINDS.has(kind)))) {
+        const id = width > 0 ? marker(row) : undefined
+        if (id === undefined) return
+        idAttr = ` data-node-id="${id}"`
+      }
+      if (!allowBreaks && (kind === 'spacing' || kind === 'empty_line')) return
+      if (kind === 'spacing') {
+        html += `<br${idAttr}>`
+      } else if (kind === 'empty_line') {
+        html += `<div class="bb-empty-line"${idAttr}><br></div>`
+      } else if (kind === 'url' || kind === 'image') {
+        if (osuBox) return
+        // Exact single-text-child forms have no line, nested anchor, or image-link context.
+        const child = size === 2 ? at(row + 1) : undefined
+        if (!child || child.kind !== 'text' || child.width === 0 || child.start !== start + leading ||
+          child.start + child.width !== start + width - node.trailing) return
+        const opening = source.slice(start, start + leading)
+        const value = source.slice(child.start, child.start + child.width)
+        const closing = source.slice(start + width - node.trailing, start + width).toLowerCase()
+        if (kind === 'image') {
+          if (opening.toLowerCase() !== '[img]' || closing !== '[/img]' || !RESIDENT_MEDIA_URL.test(value)) return
+          html += this.imageMarkup(value, '', idAttr)
+          row++
+        } else {
+          const match = RESIDENT_URL_OPEN.exec(opening)
+          const href = match?.[1] ?? value
+          if (!match || closing !== '[/url]' || !RESIDENT_MEDIA_URL.test(href)) return
+          html += this.linkOpening(href, idAttr, false)
+          closes.push({ end: row + size, text: '</a>' })
+        }
+      } else if (kind === 'color' || kind === 'font_size') {
+        const opening = source.slice(start, start + leading)
+        const pattern = kind === 'color' ? RESIDENT_COLOR_OPEN : RESIDENT_SIZE_OPEN
+        const value = pattern.exec(opening)?.[1]
+        if (!value) return
+        const style = kind === 'color' ? this.colorStyleValue(value) : this.fontSizeStyleValue(value)
+        html += `<span${idAttr}${style ? ' ' + style : ''}>`
+        closes.push({ end: row + size, text: '</span>' })
+      } else {
+        const frame = RESIDENT_INLINE_MARKUP.get(kind)
+        if (!frame) return
+        const [tag, attr] = osuBox && kind === 'inline_code' ? ['code', ''] : frame
+        html += `<${tag}${idAttr}${attr ? ' ' + attr : ''}>`
+        closes.push({ end: row + size, text: `</${tag}>` })
+      }
+    }
+  }
+
+  /** A top-level editor slice with the same marker ids as its compatibility view. */
+  renderResidentBlocks(root: RedNode, from = 0, to = root.childCount): string | undefined {
+    if (!this.supportsResidentBlocks(root) || from < 0 || to > root.childCount || from > to) return
+    const resident = residentPreviewFor(root)
+    if (!resident) return
+    const { syntax, source, ids } = resident
+    return this.renderResidentInline(syntax, source, residentChildRow(root.green, from), residentChildRow(root.green, to), ids)
+  }
+
+  supportsResidentBlocks(root: RedNode): boolean {
+    return this.options.textLeafIds === true && this.supportsPlainBlockSplices() &&
+      (!this.tokenResolver || (root.green.syntaxFlags & GREEN_FLAG_HAS_DOLLAR) === 0)
+  }
+
+  render(root: RedNode, source?: SourceReader): string {
+    if (this.options.residentOsuMarkup === true && this.constructor === HTMLRenderer && this.isOsu() && this.noIds && !this.options.textLeafIds &&
+      !this.options.terminalLines && !this.collapseBlankRuns && !this.mentionResolver &&
+      !this.options.timestampResolver && !this.options.registry?.customTags() && this.options.theme !== 'lyne' &&
+      this.tokenResolver === undefined && root.kind === 'document' && root.parent === null) {
+      const resident = residentPreviewDataIfReady(root)
+      if (resident && (source === undefined || source === resident.source)) {
+        const html = this.renderOsuRows(resident.syntax, resident.source, undefined, undefined, resident.events)
+        if (html !== undefined) return html
+      }
+    }
+    const interactive = this.renderResidentBlocks(root)
+    if (interactive !== undefined) return interactive
+    if (source?.length === root.green.width && this.noIds && !this.options.textLeafIds &&
+      this.supportsPlainBlockSplices() && this.tokenResolver === undefined) {
+      const resident = residentSyntaxFor(root)
+      if (resident) {
+        let html = ''
+        const rendered = visitResidentLiteral(resident, (kind, start, end) => {
+          if (kind === 0) html += '<span class="bb-paragraph">' + this.escapeHtml(source.slice(start, end)) + '</span>'
+          else html += kind === 1 ? '<br>' : '<div class="bb-empty-line"><br></div>'
+        })
+        if (rendered) return html
+        const inline = supportsResidentPreview(resident)
+          ? this.renderResidentInline(resident, source, 1, resident.rowCount) : undefined
+        if (inline !== undefined) return inline
+      }
+    }
     this.beginRender(root)
     return this.renderNode(root)
+  }
+
+  /** Paint a supported contextual document from preorder rows and source spans. */
+  private renderOsuRows(
+    syntax: ResidentSyntax, source: SourceReader,
+    window?: { parent: number; from: number; to: number; ids: ResidentPreviewIds; followsLine: boolean },
+    title?: { inline: OsuInlineMarkup; fragments: Map<string, ResidentSyntax> },
+    events?: OsuPairingEvents,
+  ): string | undefined {
+    const read = residentRowReader(syntax)
+    const shape = residentRowShape(syntax, read)
+    const semantic = residentOsuNewlines(syntax, source, 'osu', read)
+    const inline = title?.inline ?? new OsuInlineMarkup()
+    const fragments = title?.fragments ?? new Map<string, ResidentSyntax>()
+    const claims = new Map<number, string>()
+    const children = (row: number): number[] => {
+      const result: number[] = []
+      const end = row + shape.size(row)
+      for (let child = row + 1; child < end; child += shape.size(child)) result.push(child)
+      return result
+    }
+    const nodes: OsuLinkNodes<number> = {
+      kind: shape.kind,
+      text: row => {
+        const entry = read(row)!
+        return source.slice(entry.start, entry.start + entry.width)
+      },
+      hasChildren: row => shape.size(row) > 1,
+      children,
+    }
+    let valid = true
+    let context = window?.followsLine ? '\n' : ''
+    if (!title) this.osuLinkSwallow = ''
+    const mode = this.options.idMode ?? HTMLRenderer.idMode
+    const marker = window ? window.ids.reader(syntax, window.from) : undefined
+    const idAttr = (row: number, kind: string): string => {
+      if (!marker || mode === 'none' || (mode === 'blocks' && !HTMLRenderer.ID_BEARING_KINDS.has(kind))) return ''
+      const id = marker(row)
+      if (id === undefined) valid = false
+      return ` data-node-id="${id}"`
+    }
+
+    const sequence = (
+      parent: number, rows = children(parent), plan = rows.length > 1 && this.linkifiesOsuUrls ? osuSpanningLinks(parent, rows, nodes) : null,
+      from = 0, to = rows.length,
+      forwardContexts?: () => string[],
+    ): string => {
+      let out = ''
+      let open: OsuSpanLink | undefined
+      let forwards: string[] | undefined
+      for (let rank = from; rank < to; rank++) {
+        if (!valid) break
+        const row = rows[rank]
+        const span = plan?.get(rank)
+        if (open?.endsAt === rank && open.endOffset !== undefined && span === undefined) {
+          const text = nodes.text(row)
+          forwards ??= forwardContexts?.() ?? osuForwardContexts(rows, nodes)
+          out += this.renderSpanEndText(text, open.endOffset, forwards[rank], context)
+          context = text.slice(-OSU_LINK_CONTEXT_MAX)
+          open = undefined
+          continue
+        }
+        if (span && !claims.has(row) && !semantic.isOrphanBoxCloseText(row)) {
+          if (open) out += '</a>'
+          out += this.renderSpanStartText(nodes.text(row), span.offset, span.href, context)
+          context = ''
+          open = span
+        } else {
+          if (!forwards && rows.length > 1 && this.linkifiesOsuUrls && nodes.kind(row) === 'text' && mayLinkifyOsuText(nodes.text(row))) {
+            forwards = forwardContexts?.() ?? osuForwardContexts(rows, nodes)
+          }
+          out += render(row, forwards?.[rank] ?? '')
+        }
+        if (open?.endsAt === rank) {
+          out += '</a>'
+          open = undefined
+        }
+      }
+      return open ? out + '</a>' : out
+    }
+    const render = (row: number, forward: string): string => {
+      const entry = read(row)!
+      const kind = entry.kind
+      const isText = kind === 'text' && entry.size === 1
+      const before = isText ? context : ''
+      const transparent = OSU_LINK_TRANSPARENT_KINDS.has(kind)
+      if (!transparent) context = ''
+      if (isText) {
+        if (claims.has(row)) { context = ''; return '' }
+        const text = source.slice(entry.start, entry.start + entry.width)
+        context = text.slice(-OSU_LINK_CONTEXT_MAX)
+        if (text.startsWith('[/') && semantic.isOrphanBoxCloseText(row)) return ''
+        let raw = text
+        if (this.osuLinkSwallow) {
+          const count = HTMLRenderer.swallowedPrefixLength(raw, this.osuLinkSwallow)
+          this.osuLinkSwallow = count === raw.length ? this.osuLinkSwallow.slice(count) : ''
+          raw = raw.slice(count)
+          if (!raw) return ''
+        }
+        const html = this.renderTextLeafInner(raw, before, forward, true)
+        if (!marker || !html || html.includes('<a') || html.includes('</a>')) return html
+        const id = marker(row)
+        if (id === undefined) valid = false
+        return `<span ${TEXT_LEAF_ATTR}="${id}">${html}</span>`
+      }
+
+      const markup = (): string => {
+        const claim = claims.get(row)
+        if (claim && entry.leading > 0 && entry.trailing > 0) {
+          const opener = source.slice(entry.start, entry.start + entry.leading)
+          const attribute = /^\[[a-z0-9_*]+([\s\S]*)\]$/i.exec(opener)?.[1]
+          if (attribute === undefined) { valid = false; return '' }
+          return this.escapeHtml(`[${claim}${attribute.trim()}]`) + sequence(row)
+        }
+        if (marker && (HTMLRenderer.OSU_BLOCK_KINDS.has(kind) || kind === 'box_tail')) {
+          valid = false
+          return ''
+        }
+        if (kind === 'document' || kind === 'box_tail') return sequence(row)
+        if (OSU_LINK_NEWLINE_KINDS.has(kind)) {
+          const id = idAttr(row, kind)
+          if (semantic.isNewlineSwallowed(row)) return `<span ${SWALLOWED_NEWLINE_ATTR} hidden${id}></span>`
+          return kind === 'spacing' || semantic.isBareLineBreak(row) ? `<br${id}>` : `<div class="bb-empty-line"${id}><br></div>`
+        }
+        if (kind === 'discarded_tag' || kind === 'discarded_box_close') return ''
+        if (kind === 'list') return lists.list(row, orderedList(row) ? 'ol' : 'ul')
+        if (kind === 'list_item') return lists.item(row)
+        if (kind === 'paragraph' || kind === 'group') {
+          return `<span${idAttr(row, kind)} class="${kind === 'group' ? 'group' : 'bb-paragraph'}">${sequence(row)}</span>`
+        }
+        if (kind === 'bold' || kind === 'italic' || kind === 'underline' || kind === 'strikethrough' || kind === 'inline_code') {
+          const tag = kind === 'inline_code' ? 'code' : RESIDENT_INLINE_MARKUP.get(kind)![0]
+          return inline.inline(`<${tag}${idAttr(row, kind)}>`, CUT_CLOSE[tag], true, () => sequence(row))
+        }
+        const opener = source.slice(entry.start, entry.start + entry.leading)
+        if (kind === 'url') {
+          const match = /^\[url(?:=(https?:\/\/[^\s\[\]'\"]+))?\]$/i.exec(opener)
+          if (match) {
+            const rows = children(row)
+            const first = rows[0]
+            const href = match[1] ?? (first !== undefined && nodes.kind(first) === 'text' ? nodes.text(first) : '')
+            if (href.includes(']')) { valid = false; return '' }
+            const suppressed = this.linkifySuppressed
+            let content: string
+            if (!match[1]) this.linkifySuppressed = true
+            try { content = sequence(row, rows) } finally { this.linkifySuppressed = suppressed }
+            return this.finishLinkMarkup(href, idAttr(row, kind), content,
+              rows.some(child => HTMLRenderer.LINK_MEDIA_KINDS.has(nodes.kind(child))))
+          }
+        }
+        if (kind === 'image' && /^\[img\]$/i.test(opener) && entry.size === 2 && nodes.kind(row + 1) === 'text') {
+          const src = nodes.text(row + 1).trim()
+          if (RESIDENT_MEDIA_URL.test(src)) return this.imageMarkup(src, '', idAttr(row, kind))
+        }
+        if (kind === 'code' && /^\[code\]$/i.test(opener)) {
+          const rows = children(row)
+          if (rows.every(child => nodes.kind(child) === 'text')) {
+            return this.codeMarkup(rows.map(child => nodes.text(child)).join(''), idAttr(row, kind))
+          }
+        }
+        if (kind === 'spoiler') return inline.inline(`<span${idAttr(row, kind)} class="spoiler">`, '</span>', false, () => sequence(row))
+        if (kind === 'heading' && /^\[heading\]$/i.test(opener)) {
+          return inline.inline('<h2 data-bare-level="1">', '</h2>', false, () => sequence(row))
+        }
+        if (kind === 'font_size' || kind === 'color') {
+          const match = (kind === 'color' ? /^\[color=(#[a-f0-9]{6}|[a-z]+)\]$/i : RESIDENT_SIZE_OPEN).exec(opener)
+          if (match) {
+            const style = kind === 'color' ? this.colorStyleValue(match[1]) : this.fontSizeStyleValue(match[1])
+            return inline.inline(`<span${idAttr(row, kind)}${style ? ' ' + style : ''}>`, '</span>', false, () => sequence(row))
+          }
+        }
+        if (kind === 'center' || kind === 'left' || kind === 'right') {
+          return `<div class="bbcode__align-${kind === 'center' ? 'centre' : kind}">${sequence(row)}</div>`
+        }
+        if (kind === 'notice') return `<div class="well">${HTMLRenderer.trimOsuEdges(sequence(row))}</div>`
+        if (kind === 'quote' && /^\[quote\]$/i.test(opener)) return `<blockquote>${sequence(row)}</blockquote>`
+        if (kind === 'box' || kind === 'boxw' || kind === 'spoilerbox') {
+          const match = /^\[(?:boxw?|spoilerbox)(\s*(?:=[\s\S]*)?)\]$/i.exec(opener)
+          if (match) {
+            const rows = children(row)
+            const attributes = boxTitleAttributes(match[1].trimStart())
+            const { rawTitle, rawAttr, emptyTitle } = attributes
+            let label = emptyTitle ? '' : this.breakTitleLines(this.escapeHtml(rawAttr || 'SPOILER'))
+            if (rawTitle.includes('[')) {
+              const fragment = residentTitleSyntax(rawTitle, fragments)
+              if (fragment.rowCount > 1) {
+                const rendered = this.renderOsuRows(fragment, rawTitle, undefined, { inline, fragments })
+                if (rendered === undefined) { valid = false; return '' }
+                label = this.breakTitleLines(rendered)
+                context = ''
+              }
+              if (kind !== 'boxw') {
+                const query = this.osuTitleQueries.query(rawTitle)
+                if (query.remaining) {
+                  for (const [claimed, tag] of residentOsuTitleClaims(row, entry.size, read, source, query)) claims.set(claimed, tag)
+                }
+              }
+            }
+            const closer = this.osuTitleAncestorCloser(rawTitle, accepted => {
+              for (let parent = entry.parent; parent !== undefined; parent = read(parent)!.parent) {
+                if (accepted.has(nodes.kind(parent))) return true
+              }
+              return false
+            })
+            if (closer) label = label.split(closer).join('')
+            const head = this.osuSpoilerHead(label, rawTitle ? '' : ' data-bare-title="1"', '')
+            if (rows.length && nodes.kind(rows[0]) === 'title_div') {
+              const names = events?.titleEvents.get(entry.start)?.filter(event => event.open).map(event => event.tag)
+              if (!names?.length) { valid = false; return '' }
+              let frame = rows[0]
+              let count = 1
+              while (read(frame)!.size > 1 && nodes.kind(frame + 1) === 'title_div') { frame++; count++ }
+              if (count !== names.length) { valid = false; return '' }
+              let content = this.osuSpoilerBody(HTMLRenderer.trimOsuEdges(sequence(frame)))
+              for (let i = 1; i < rows.length; i++) content += render(rows[i], '')
+              for (let i = names.length - 1; i >= 0; i--) content = this.osuTitleDivMarkup(names[i]) + content + '</div>'
+              const after = this.breakTitleLines(this.escapeHtml(this.osuTitleTailText(rawTitle, closer, names)))
+              return closer ? head + '</div>' + after + content : head + after + content + '</div>'
+            }
+            const last = rows.at(-1)
+            const crossed = last !== undefined && nodes.kind(last) === 'box_tail'
+            if (crossed) rows.pop()
+            let body = ''
+            if (crossed) {
+              for (const child of rows) body += render(child, '')
+            } else body = sequence(row, rows)
+            const tail = crossed ? HTMLRenderer.trimOsuEdges(sequence(last)) : ''
+            const bodyDiv = this.osuSpoilerBody(HTMLRenderer.trimOsuEdges(body))
+            if (!closer) return head + bodyDiv + tail + '</div>'
+            const after = this.osuTitleTailText(rawTitle, closer, [])
+            return head + '</div>' + this.breakTitleLines(this.escapeHtml(after)) + bodyDiv + tail
+          }
+        }
+        valid = false
+        return ''
+      }
+      const cuts = inline.depth && HTMLRenderer.OSU_BLOCK_KINDS.has(kind) &&
+        (kind !== 'list_item' || lists.nearestList(row) !== undefined)
+      const out = cuts ? inline.block(markup) : markup()
+      if (OSU_LINK_NEWLINE_KINDS.has(kind)) context = '\n'
+      else if (!transparent) context = ''
+      return out
+    }
+    const orderedList = (row: number): boolean => {
+      const entry = read(row)!
+      if (entry.leading === 0 && events) {
+        const item = children(row).find(child => nodes.kind(child) === 'list_item')
+        const head = item === undefined ? undefined : events.listHeadItems.get(read(item)!.start)
+        if (head) return head.ordered
+        const parent = entry.parent === undefined ? undefined : read(entry.parent)
+        const carrier = parent?.kind === 'list_item' && parent.parent !== undefined ? read(parent.parent) : undefined
+        const original = carrier?.kind === 'list' ? events.listCarriers.get(carrier.start) : undefined
+        if (original) return original.ordered
+      }
+      const attributes = /^\[list(?:=([^\]]*))?\]$/i.exec(source.slice(entry.start, entry.start + entry.leading))
+      if (!attributes) valid = false
+      const value = attributes?.[1]
+      return !!value && value !== '""' && value !== "''"
+    }
+    const lists = new OsuListMarkup<number>({
+      ...nodes, children, parent: row => read(row)!.parent,
+      sealed: row => read(row)!.trailing > 0, ordered: orderedList,
+      strays: (row, checkTail) => residentOsuListItems(read, source, row, checkTail) ?? [],
+      id: row => idAttr(row, nodes.kind(row)), paint: row => render(row, ''), body: row => sequence(row),
+    })
+    if (!window) {
+      let result = ''
+      if (title) {
+        for (const row of children(0)) result += render(row, '')
+      } else result = sequence(0)
+      return valid ? result : undefined
+    }
+    const rows: number[] = []
+    for (let row = window.from; row < window.to; row += shape.size(row)) rows.push(row)
+    const spans = osuSpanningLinks(window.parent, rows, nodes)
+    let forwards: string[] | undefined
+    const forwardContexts = () => forwards ??= osuForwardContexts(rows, nodes)
+    let result = ''
+    for (let rank = 0; valid && rank < rows.length;) {
+      const first = rows[rank]
+      if (breaksLine(nodes.kind(first))) {
+        result += render(first, '')
+        rank++
+        continue
+      }
+      let end = rank + 1
+      while (end < rows.length && !breaksLine(nodes.kind(rows[end]))) end++
+      const id = marker?.(first)
+      if (id === undefined) return
+      const html = sequence(window.parent, rows, spans, rank, end, forwardContexts)
+      result += BLANK_LINE_RE.test(html) ? html : `<span class="bb-line" data-node-id="${LINE_ID_PREFIX}${id}">${html}</span>`
+      rank = end
+    }
+    return valid ? result : undefined
+  }
+
+  /**
+   * Render independent top-level blocks once for both the initial DOM and the
+   * patch cache. osu! autolinks and blank-run collapsing can span siblings.
+   */
+  renderDocumentBlocks(root: RedNode): string[] | undefined {
+    if (root.kind !== 'document' || !this.supportsPlainBlockSplices() ||
+      this.renderChildren !== HTMLRenderer.prototype.renderChildren ||
+      (this.supportsResidentBlocks(root) && residentPreviewFor(root))) return
+    this.beginRender(root)
+    return root.children.map(child => this.renderNode(child))
   }
 
   /** Whether text and line breaks in a plain document render in isolation. */
@@ -793,7 +1237,7 @@ export class HTMLRenderer extends Visitor<string> {
           return null
         }
       }
-      initialLinkContext = HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(parent.green.childAt(from - 1)!.kind) ? '\n' : ''
+      initialLinkContext = OSU_LINK_NEWLINE_KINDS.has(parent.green.childAt(from - 1)!.kind) ? '\n' : ''
     }
     this.beginRender(parent)
     const slice = parent.sliceChildren(from, to)
@@ -804,12 +1248,74 @@ export class HTMLRenderer extends Visitor<string> {
   renderWindowedBox(box: RedNode, from: number, to: number, gapTop: number, gapBottom: number): string {
     this.beginRender(box)
     const linkContext = this.isOsu() && from > 0 ? '\n' : ''
-    let body = this.renderLines(box, box.sliceChildren(from, to), linkContext)
+    let body = this.renderResidentBoxLines(box, from, to) ?? this.renderLines(box, box.sliceChildren(from, to), linkContext)
     if (this.isOsu()) body = HTMLRenderer.trimOsuEdges(body, from === 0, to === box.childCount)
     const gap = (side: 'top' | 'bottom', height: number) => height > 0
       ? `<div data-preview-box-gap="${side}" aria-hidden="true" style="height:${height}px"></div>` : ''
     body = gap('top', gapTop) + body + gap('bottom', gapBottom)
     return box.kind === 'spoilerbox' ? this.renderSpoilerbox(box, body) : this.renderBox(box, body)
+  }
+
+  private renderResidentBoxLines(box: RedNode, from: number, to: number): string | undefined {
+    const root = box.parent
+    const osu = this.isOsu()
+    if (!root || (this.options.idMode ?? HTMLRenderer.idMode) === 'none') return
+    if (osu
+      ? !this.supportsHierarchicalContainerPatch() || !this.options.textLeafIds || this.options.terminalLines ||
+        this.options.mentionResolver || this.options.timestampResolver ||
+        (this.tokenResolver && (box.green.syntaxFlags & GREEN_FLAG_HAS_DOLLAR) !== 0) || !residentPreviewDataIfReady(root)
+      : !this.supportsResidentBlocks(root)) return
+    const resident = residentPreviewFor(root, true)
+    if (!resident || root.green.childAt(0) !== box.green) return
+    const title = box.metadata?.rawTitle
+    if (typeof title === 'string' && title.includes('[') && (!osu || this.osuTitleQueries.query(title).remaining > 0)) return
+    const { source, syntax, ids } = resident
+    const read = residentRowReader(syntax)
+    const semantic = residentOsuNewlines(syntax, source, this.options.dialect, read)
+    const firstRow = 1 + residentChildRow(box.green, from)
+    let row = firstRow
+    const end = 1 + residentChildRow(box.green, to)
+    let rank = from
+    let html = ''
+    while (row < end && rank < to) {
+      const first = read(row)
+      if (!first || first.size <= 0) return
+      if (first.kind === 'spacing' || first.kind === 'empty_line') {
+        const id = ids.idAt(syntax, row)
+        if (id === undefined) return
+        const attr = ` data-node-id="${id}"`
+        if (semantic.isNewlineSwallowed(row)) html += `<span ${SWALLOWED_NEWLINE_ATTR} hidden${attr}></span>`
+        else if (first.kind === 'spacing' || semantic.isBareLineBreak(row)) html += `<br${attr}>`
+        else html += `<div class="bb-empty-line"${attr}><br></div>`
+        rank++
+        row += first.size
+        continue
+      }
+      if (breaksLine(first.kind)) return
+      const start = row
+      while (row < end && rank < to) {
+        const entry = read(row)
+        if (!entry || !entry.size || row + entry.size > end) return
+        if (entry.kind === 'spacing' || entry.kind === 'empty_line' || breaksLine(entry.kind)) break
+        row += entry.size
+        rank++
+      }
+      if (row <= start) return
+      const body = this.renderResidentInline(syntax, source, start, row, ids, false, osu)
+      if (body === undefined && osu && this.options.residentOsuMarkup !== false && this.options.theme !== 'lyne' &&
+        !this.options.registry?.customTags()) {
+        const previous = this.osuLinkSwallow
+        try {
+          return this.renderOsuRows(syntax, source, { parent: 1, from: firstRow, to: end, ids, followsLine: from > 0 })
+        } finally {
+          this.osuLinkSwallow = previous
+        }
+      }
+      const id = ids.idAt(syntax, start)
+      if (body === undefined || id === undefined) return
+      html += BLANK_LINE_RE.test(body) ? body : `<span class="bb-line" data-node-id="${LINE_ID_PREFIX}${id}">${body}</span>`
+    }
+    return row === end && rank === to ? html : undefined
   }
 
   /** Markup wrapping an unescaped literal paragraph, independent of its text. */
@@ -953,6 +1459,7 @@ export class HTMLRenderer extends Visitor<string> {
     from: number,
     to: number,
     plan?: Map<number, OsuSpanLink> | null,
+    forwardContexts?: () => string[],
   ): string {
     const spans = plan === undefined
       ? (this.linkifiesOsuUrls ? HTMLRenderer.osuSpanningLinks(parent, children) : null)
@@ -992,10 +1499,10 @@ export class HTMLRenderer extends Visitor<string> {
         // El target acaba en medio de una hoja (una segunda URL detrás): el
         // cierre del ancla cae dentro de su texto, y lo de después se pinta
         // como una hoja normal.
-        forwards ??= HTMLRenderer.osuForwardContexts(children)
+        forwards ??= forwardContexts?.() ?? HTMLRenderer.osuForwardContexts(children)
         out += this.renderSpanEnd(child, open.endOffset, forwards[i])
         this.osuLinkForward = ''
-        this.osuLinkContext = String(child.text ?? '').slice(-HTMLRenderer.OSU_LINK_CONTEXT_MAX)
+        this.osuLinkContext = String(child.text ?? '').slice(-OSU_LINK_CONTEXT_MAX)
         open = null
         continue
       }
@@ -1015,8 +1522,9 @@ export class HTMLRenderer extends Visitor<string> {
       } else {
         // La otra mitad de la vecindad (ver `osuLinkForward`): la cola que el
         // texto de osu! ve DETRÁS de esta hoja. Se calcula una vez por padre.
-        if (this.linkifiesOsuUrls && child.kind === 'text' && child.childCount === 0) {
-          forwards ??= HTMLRenderer.osuForwardContexts(children)
+        if (this.linkifiesOsuUrls && child.kind === 'text' && child.childCount === 0 &&
+          (this.tokenResolver !== undefined || mayLinkifyOsuText(child.text))) {
+          forwards ??= forwardContexts?.() ?? HTMLRenderer.osuForwardContexts(children)
           this.osuLinkForward = forwards[i]
         } else {
           this.osuLinkForward = ''
@@ -1057,6 +1565,8 @@ export class HTMLRenderer extends Visitor<string> {
     // El plan se calcula una vez para toda la lista: sus índices son globales a
     // los hijos, no a la línea, y un target nunca cruza un bloque.
     const spans = this.linkifiesOsuUrls ? HTMLRenderer.osuSpanningLinks(node, children) : null
+    let forwards: string[] | undefined
+    const forwardContexts = () => forwards ??= HTMLRenderer.osuForwardContexts(children)
     let out = ''
     let i = 0
     while (i < children.length) {
@@ -1069,7 +1579,7 @@ export class HTMLRenderer extends Visitor<string> {
       const first = children[i]
       let j = i
       while (j < children.length && !breaksLine(children[j].kind)) j++
-      const line = this.renderChildSequence(node, children, i, j, spans)
+      const line = this.renderChildSequence(node, children, i, j, spans, forwardContexts)
       out += BLANK_LINE_RE.test(line) ? line : `<span class="bb-line" data-node-id="${LINE_ID_PREFIX}${first.id}">${line}</span>`
       i = j
     }
@@ -1102,16 +1612,16 @@ export class HTMLRenderer extends Visitor<string> {
     // ve lo de fuera (su tag la separa) y lo de después no ve lo de dentro. Un
     // `paragraph` no es un elemento —es una línea que el parser agrupa, sin tag
     // en el texto— así que la vecindad lo atraviesa (`Semantic/lines.ts`).
-    const transparent = HTMLRenderer.OSU_LINK_TRANSPARENT_KINDS.has(node.kind)
+    const transparent = OSU_LINK_TRANSPARENT_KINDS.has(node.kind)
     if (!transparent) this.osuLinkContext = ''
-    const html = this.cutOpens.length > 0 && this.cutsOsuBlock(node)
+    const html = this.inlineMarkup.depth > 0 && this.cutsOsuBlock(node)
       ? this.renderCutBlock(node)
       : this.renderNodeInner(node, context, forward)
     if (leaf) {
       this.osuLinkContext = this.linkifiesOsuUrls && !this.semantic.isClaimedByBoxTitle(node)
-        ? String(node.text ?? '').slice(-HTMLRenderer.OSU_LINK_CONTEXT_MAX)
+        ? String(node.text ?? '').slice(-OSU_LINK_CONTEXT_MAX)
         : ''
-    } else if (HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(node.kind)) {
+    } else if (OSU_LINK_NEWLINE_KINDS.has(node.kind)) {
       this.osuLinkContext = '\n'
     } else if (!transparent) {
       this.osuLinkContext = ''
@@ -1135,7 +1645,7 @@ export class HTMLRenderer extends Visitor<string> {
   private cutsOsuBlock(node: RedNode): boolean {
     if (!HTMLRenderer.OSU_BLOCK_KINDS.has(node.kind)) return false
     if (node.kind !== 'list_item') return true
-    return this.hasListAncestor(node)
+    return this.osuList.nearestList(node) !== undefined
   }
 
   private renderNodeInner(node: RedNode, context = '', forward = ''): string {
@@ -1166,7 +1676,7 @@ export class HTMLRenderer extends Visitor<string> {
       return this.escapeHtml(`[${tag}${node.text}]`) + this.renderChildren(node)
     }
     // Leaf nodes
-    if (node.children.length === 0 && node.kind === 'text') {
+    if (node.kind === 'text' && node.children.length === 0) {
       if (this.semantic.isClaimedByBoxTitle(node) || this.semantic.isOrphanBoxCloseText(node)) return ''
       let rawText = node.text
       // La URL de la hoja anterior puede haberse tragado el principio de esta
@@ -1224,9 +1734,10 @@ export class HTMLRenderer extends Visitor<string> {
         ? this.wrapOsuInlineSpan(node, 'class="spoiler"')
         : this.wrapInline('span', node, 'class="spoiler"')
       case 'color': return this.renderColor(node)
-      case 'font_size': return this.isOsu()
-        ? this.wrapOsuInlineSpan(node, this.fontSizeStyle(node))
-        : this.wrapInline('span', node, this.fontSizeStyle(node))
+      case 'font_size': {
+        const style = this.fontSizeStyleValue(nodeAttrValue(node, 'size'))
+        return this.isOsu() ? this.wrapOsuInlineSpan(node, style) : this.wrapInline('span', node, style)
+      }
       case 'font': return this.isOsu()
         ? this.wrapOsuInlineSpan(node, this.fontStyle(node))
         : this.wrapInline('span', node, this.fontStyle(node))
@@ -1360,7 +1871,7 @@ export class HTMLRenderer extends Visitor<string> {
       case 'group': {
         if (
           this.effectPaint === null &&
-          this.cutOpens.length === 0 &&
+          this.inlineMarkup.depth === 0 &&
           this.tokenResolver === undefined &&
           this.osuLinkSwallow === '' &&
           !this.options.textLeafIds &&
@@ -1461,7 +1972,7 @@ export class HTMLRenderer extends Visitor<string> {
     // así que una página con `https://…` escrito a mano se ve allí como
     // enlace y aquí como texto plano. El render de otros dialectos no lo
     // hace: su contenido no pasó nunca por esa pasada.
-    if (autolink && this.linkifiesOsuUrls) {
+    if (autolink && this.linkifiesOsuUrls && mayLinkifyOsuText(out)) {
       const linked = HTMLRenderer.linkifyOsuUrls(out, this.escapeHtml(context), this.escapeHtml(forward))
       out = linked.html
       if (linked.swallow > 0) this.osuLinkSwallow = HTMLRenderer.rawEscapePrefix(forward, linked.swallow)
@@ -1508,12 +2019,14 @@ export class HTMLRenderer extends Visitor<string> {
    * la hoja (que ya es contenido del ancla).
    */
   private renderSpanStart(node: RedNode, offset: number, href: string | null): string {
-    const raw = String(node.text ?? '')
+    return this.wrapTextLeaf(node, this.renderSpanStartText(String(node.text ?? ''), offset, href, this.osuLinkContext))
+  }
+
+  private renderSpanStartText(raw: string, offset: number, href: string | null, context: string): string {
     const open = href === null ? '<a rel="nofollow">' : `<a href="${href}" rel="nofollow">`
-    const inner = this.renderTextLeafInner(raw.slice(0, offset), this.osuLinkContext, '', true)
+    return this.renderTextLeafInner(raw.slice(0, offset), context, '', true)
       + open
       + this.renderTextLeafInner(raw.slice(offset), '', '', false)
-    return this.wrapTextLeaf(node, inner)
   }
 
   /**
@@ -1521,13 +2034,15 @@ export class HTMLRenderer extends Visitor<string> {
    * que queda dentro del ancla, el cierre y el resto de la hoja, ya fuera.
    */
   private renderSpanEnd(node: RedNode, endOffset: number, forward: string): string {
-    const raw = String(node.text ?? '')
+    return this.wrapTextLeaf(node, this.renderSpanEndText(String(node.text ?? ''), endOffset, forward, this.osuLinkContext))
+  }
+
+  private renderSpanEndText(raw: string, endOffset: number, forward: string, context: string): string {
     const head = raw.slice(0, endOffset)
     const tail = raw.slice(endOffset)
-    const inner = this.renderTextLeafInner(head, this.osuLinkContext, '', false)
+    return this.renderTextLeafInner(head, context, '', false)
       + '</a>'
-      + this.renderTextLeafInner(tail, head.slice(-HTMLRenderer.OSU_LINK_CONTEXT_MAX), forward, true)
-    return this.wrapTextLeaf(node, inner)
+      + this.renderTextLeafInner(tail, head.slice(-OSU_LINK_CONTEXT_MAX), forward, true)
   }
 
   // ─── Render Helpers ─────────────────────────────────────
@@ -1569,19 +2084,7 @@ export class HTMLRenderer extends Visitor<string> {
    */
   private wrapOsuSplittingBlocks(tag: string, node: RedNode, extra: string = ''): string {
     const open = `<${tag}${this.idAttr(node)}${extra ? ` ${extra}` : ''}>`
-    const depth = this.cutOpens.length
-    this.cutOpens.push(open)
-    this.cutCloses.push(CUT_CLOSE[tag])
-    this.cutReopens.push(0)
-    const content = this.renderChildren(node)
-    // Si un bloque cerró este elemento por dentro, su cierre ya se emitió: el
-    // que queda al final cerraría otra cosa (el span de al lado, el párrafo).
-    const closed = depth < this.cutClosed
-    this.cutOpens.length = depth
-    this.cutCloses.length = depth
-    this.cutReopens.length = depth
-    if (this.cutClosed > depth) this.cutClosed = depth
-    return closed ? `${open}${content}` : `${open}${content}${CUT_CLOSE[tag]}`
+    return this.inlineMarkup.inline(open, CUT_CLOSE[tag], false, () => this.renderChildren(node))
   }
 
   /**
@@ -1597,16 +2100,7 @@ export class HTMLRenderer extends Visitor<string> {
   private wrapOsuFormatting(tag: string, node: RedNode): string {
     if (!this.isOsu()) return this.wrapInline(tag, node)
     const open = `<${tag}${this.idAttr(node)}>`
-    const depth = this.cutOpens.length
-    this.cutOpens.push(open)
-    this.cutCloses.push(CUT_CLOSE[tag])
-    this.cutReopens.push(1)
-    const content = this.renderChildren(node)
-    this.cutOpens.length = depth
-    this.cutCloses.length = depth
-    this.cutReopens.length = depth
-    if (this.cutClosed > depth) this.cutClosed = depth
-    return `${open}${content}${CUT_CLOSE[tag]}`
+    return this.inlineMarkup.inline(open, CUT_CLOSE[tag], true, () => this.renderChildren(node))
   }
 
   /**
@@ -1624,28 +2118,7 @@ export class HTMLRenderer extends Visitor<string> {
    * sin nada que lo envuelva, se pinta tal cual.
    */
   private renderCutBlock(node: RedNode): string {
-    const n = this.cutOpens.length
-    let closers = ''
-    // `cutClosed` marca hasta dónde llegó un corte anterior: los envoltorios
-    // que NO se reabren (`<span>`, `<h2>`) por debajo de esa marca ya emitieron
-    // su cierre y no se cierran otra vez; repetirlo dejaba `</h2>` sueltos en
-    // un `[heading]` anidado (`osu/20778568`). Los de formato sí se cierran
-    // siempre: el corte anterior los reabrió alrededor de su bloque.
-    for (let i = n - 1; i >= 0; i--) {
-      if (i < this.cutClosed && this.cutReopens[i] === 0) continue
-      closers += this.cutCloses[i]
-    }
-    // Los que no reabren quedan cerrados para siempre; a los de formato no les
-    // afecta, porque vuelven a abrirse aquí mismo.
-    this.cutClosed = n
-    let reopens = ''
-    let reopensClose = ''
-    for (let i = 0; i < n; i++) {
-      if (this.cutReopens[i] === 0) continue
-      reopens += this.cutOpens[i]
-      reopensClose = this.cutCloses[i] + reopensClose
-    }
-    return closers + reopens + this.renderNodeInner(node) + reopensClose + reopens
+    return this.inlineMarkup.block(() => this.renderNodeInner(node))
   }
 
   /**
@@ -1775,7 +2248,10 @@ export class HTMLRenderer extends Visitor<string> {
     // en su tabla deja el `<span>` SIN `style` (`[color=rose]`), y `abc`/
     // `abcdef` se publican como `#abc`/`#abcdef`. Un `$token` se resuelve
     // antes, como en `renderColor`.
-    const raw = nodeAttrValue(node, 'color')
+    return this.colorStyleValue(nodeAttrValue(node, 'color'))
+  }
+
+  private colorStyleValue(raw: string): string {
     const cached = this.colorStyleByValue.get(raw)
     if (cached !== undefined) return cached
     const color = this.options.dialect === 'osu'
@@ -1788,11 +2264,11 @@ export class HTMLRenderer extends Visitor<string> {
     return style
   }
 
-  private fontSizeStyle(node: RedNode): string {
+  private fontSizeStyleValue(raw: string): string {
     // Clamped per dialect BEFORE sanitizing (see `FontSizeLimits`): osu! prints
     // 200 % for `[size=100000]`, and the sanitizer's 4-digit bound would rather
     // drop it than show a size the published page does have.
-    const capped = clampFontSizeForRender(nodeAttrValue(node, 'size'), this.options.dialect)
+    const capped = clampFontSizeForRender(raw, this.options.dialect)
     const cached = this.fontSizeStyleByValue.get(capped)
     if (cached !== undefined) return cached
     const size = sanitizeFontSize(capped, this.tokenResolver)
@@ -1857,7 +2333,14 @@ export class HTMLRenderer extends Visitor<string> {
     // texto que el preview ponía de relleno (la propia dirección) es una
     // invención del editor. Medido en `osu/8525223`: el `[/centre]` cruza un
     // `[url=…]` y el árbol lo cierra vacío; osu! publica el ancla sin texto.
-    let content = leaked + (inner || (this.isOsu() ? '' : href))
+    const content = leaked + (inner || (this.isOsu() ? '' : href))
+    return this.finishLinkMarkup(href, this.idAttr(node), content,
+      node.children.some(child => HTMLRenderer.LINK_MEDIA_KINDS.has(child.kind)))
+  }
+
+  private static readonly LINK_MEDIA_KINDS = new Set(['image', 'svg', 'video'])
+
+  private finishLinkMarkup(href: string, id: string, content: string, hasMediaChild: boolean): string {
     // El purificador no admite anclas anidadas, y lo que hace con la de dentro
     // depende de dónde caiga. `<a ` y no `<a`: un `<audio>` del contenido no
     // es un ancla. Medido con el harness:
@@ -1881,10 +2364,13 @@ export class HTMLRenderer extends Visitor<string> {
     // osu! publica el href que deja su purificador, no el que se escribió: sin
     // esto cada URL con espacio, acento o comilla diverge.
     const published = this.isOsu() ? osuPurifiedHref(href) : href
-    const h = published ? ` href="${this.escapeHtml(published)}"` : ''    
-    const hasMediaChild = node.children.some(c => c.kind === 'image' || c.kind === 'svg' || c.kind === 'video')
+    return this.linkOpening(published, id, hasMediaChild) + content + '</a>' + afterLink
+  }
+
+  private linkOpening(href: string | null, idAttr: string, hasMediaChild: boolean): string {
+    const h = href ? ` href="${this.escapeHtml(href)}"` : ''
     const imgCls = hasMediaChild ? ' class="bb-link-img"' : ''
-    return `<a${this.idAttr(node)}${imgCls}${h} target="_blank" rel="noopener">${content}</a>${afterLink}`
+    return `<a${idAttr}${imgCls}${h} target="_blank" rel="noopener">`
   }
 
   private renderProfile(node: RedNode): string {
@@ -1974,7 +2460,7 @@ export class HTMLRenderer extends Visitor<string> {
     // `[img]url[/img]` carries its source as text content, not as a value
     // attribute. Trying only metadata/attrs rendered the URL as prose on every
     // pasted userpage image.
-    let src = String(node.metadata?.src ?? '') || nodeAttrValue(node) || this.collectNodeText(node).trim()
+    const src = String(node.metadata?.src ?? '') || nodeAttrValue(node) || this.collectNodeText(node).trim()
     if (!src) {
       // osu! publica `<img alt="" src="" loading="lazy" />` para un `[img]`
       // que se guardó vacío (`[img]\n[/img]`, `[img] [/img]`, medido con el
@@ -1984,10 +2470,12 @@ export class HTMLRenderer extends Visitor<string> {
       if (this.isOsu()) return `<img${this.idAttr(node)} class="bb-img" src="" alt="">`
       return this.mediaError('img', '[img] missing source URL')
     }
-    if (this.options.mediaProxy) {
-      src = this.options.mediaProxy(src)
-    }
-    const imgAttr = parseImgAttr(nodeAttrValue(node))
+    return this.imageMarkup(src, nodeAttrValue(node), this.idAttr(node))
+  }
+
+  private imageMarkup(src: string, rawAttr: string, idAttr: string): string {
+    if (this.options.mediaProxy) src = this.options.mediaProxy(src)
+    const imgAttr = parseImgAttr(rawAttr)
     const styles: string[] = []
     if (imgAttr.w) styles.push(`width:${imgAttr.w}px`)
     if (imgAttr.h) styles.push(`height:${imgAttr.h}px`)
@@ -2004,9 +2492,8 @@ export class HTMLRenderer extends Visitor<string> {
     const cls = imgAttr.round ? '' : ' class="bb-img"'
     // El modificador no se puede reconstruir desde el `style` resultante
     // (`round` y `120x120` producen el mismo CSS), así que viaja literal.
-    const rawAttr = nodeAttrValue(node)
     const attr = rawAttr ? ` data-img-attr="${this.escapeHtml(rawAttr)}"` : ''
-    return `<img${this.idAttr(node)}${cls}${attr} src="${this.escapeHtml(src)}" alt="" style="${styles.join(';')};">`
+    return `<img${idAttr}${cls}${attr} src="${this.escapeHtml(src)}" alt="" style="${styles.join(';')};">`
   }
 
   private renderVideo(node: RedNode): string {
@@ -2183,10 +2670,10 @@ export class HTMLRenderer extends Visitor<string> {
     const content = this.renderChildren(node)
     // `[columns=2:#hex]`: con color se añade la superficie (borde + fondo
     // derivados del acento) para que el color se vea; sin color, grid limpio.
-    const accent = this.boxAccentStyle(node, 'columns')
+    const accent = sanitizeColor(String(node.metadata?.color ?? ''), this.tokenResolver)
     const surfaceCls = accent ? ' bb-columns-surface' : ''
-    const styleBase = `column-count:${numCols};`
-    return `<div${this.idAttr(node)} class="bb-columns${surfaceCls}" style="${styleBase}">${content}</div>`
+    const style = `column-count:${numCols};${accent ? `--columns-accent:${accent};` : ''}`
+    return `<div${this.idAttr(node)} class="bb-columns${surfaceCls}" style="${style}">${content}</div>`
   }
 
   /**
@@ -2524,6 +3011,10 @@ export class HTMLRenderer extends Visitor<string> {
    * <div body>x</div>y</div>`).
    */
   private splitBoxTail(node: RedNode): { body: string; tail: string | null } {
+    if (this.options.lineHandles) {
+      const body = this.renderResidentBoxLines(node, 0, node.childCount)
+      if (body !== undefined) return { body, tail: null }
+    }
     const children = node.children
     const last = children.length > 0 ? children[children.length - 1] : null
     if (!last || last.kind !== 'box_tail') {
@@ -2552,22 +3043,20 @@ export class HTMLRenderer extends Visitor<string> {
     const closer = this.osuTitleCloser(node)
     if (closer) title = title.split(closer).join('')
     const frames = this.osuTitleFrames(node)
-    const head = `<div${this.idAttr(node)} class="js-spoilerbox bbcode-spoilerbox"${extra}>` +
-      `<a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#">` +
-      `<span class="bbcode-spoilerbox__link-icon"></span>` +
-      `<span class="bbcode-spoilerbox__link-text">${title}</span></a>`
+    const head = this.osuSpoilerHead(title, extra, this.idAttr(node))
     if (windowedBody !== undefined) {
-      return `${head}<div class="js-spoilerbox__body bbcode-spoilerbox__body">${windowedBody}</div></div>`
+      return head + this.osuSpoilerBody(windowedBody) + '</div>'
     }
     // Lo que el título publica DESPUÉS del `</div>` del wrapper: sólo texto, y
     // sólo cuando algo del título lo partió (ver `osuTitleTailText`).
     const tailText = frames === null && closer === null
       ? ''
-      : this.breakTitleLines(this.escapeHtml(this.osuTitleTailText(node, closer, frames)))
+      : this.breakTitleLines(this.escapeHtml(this.osuTitleTailText(String(node.metadata?.rawTitle ?? ''), closer,
+        frames?.map(frame => frame.text) ?? [])))
 
     if (frames === null) {
       const { body, tail } = this.splitBoxTail(node)
-      const bodyDiv = `<div class="js-spoilerbox__body bbcode-spoilerbox__body">${HTMLRenderer.trimOsuEdges(body)}</div>`
+      const bodyDiv = this.osuSpoilerBody(HTMLRenderer.trimOsuEdges(body))
       const tailHtml = tail !== null ? HTMLRenderer.trimOsuEdges(tail) : ''
       // Un cierre de ancestro dentro del título termina el box tras su link: el
       // cuerpo sale como HERMANO del box, todavía dentro del ancestro (ver
@@ -2588,13 +3077,24 @@ export class HTMLRenderer extends Visitor<string> {
     // (`[centre][box=X[/centre][centre]]A[/centre]B[/box]`), que osu! publica
     // como `<div centre><div body>A</div>B</div>`, no como un cuerpo `AB`.
     const body = HTMLRenderer.trimOsuEdges(this.renderChildren(inner))
-    let content = `<div class="js-spoilerbox__body bbcode-spoilerbox__body">${body}</div>`
+    let content = this.osuSpoilerBody(body)
     for (let i = 1; i < node.children.length; i++) content += this.renderNode(node.children[i])
     let html = content
-    for (let i = frames.length - 1; i >= 0; i--) html = this.osuTitleDivOpen(frames[i]) + html + '</div>'
+    for (let i = frames.length - 1; i >= 0; i--) html = this.osuTitleDivMarkup(frames[i].text) + html + '</div>'
     // Sin cierre en el título el wrapper sigue abierto hasta el final del box,
     // e envuelve también a esos divs.
     return closer ? `${head}</div>${tailText}${html}` : `${head}${tailText}${html}</div>`
+  }
+
+  private osuSpoilerHead(title: string, extra: string, id: string): string {
+    return `<div${id} class="js-spoilerbox bbcode-spoilerbox"${extra}>` +
+      '<a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#">' +
+      '<span class="bbcode-spoilerbox__link-icon"></span>' +
+      `<span class="bbcode-spoilerbox__link-text">${title}</span></a>`
+  }
+
+  private osuSpoilerBody(html: string): string {
+    return `<div class="js-spoilerbox__body bbcode-spoilerbox__body">${html}</div>`
   }
 
   /**
@@ -2620,8 +3120,7 @@ export class HTMLRenderer extends Visitor<string> {
   }
 
   /** El `<div>` con que osu! publica un tag de bloque abierto en un título. */
-  private osuTitleDivOpen(frame: RedNode): string {
-    const tag = frame.text
+  private osuTitleDivMarkup(tag: string): string {
     if (tag === 'notice') return '<div class="well">'
     return `<div class="bbcode__align-${tag}">`
   }
@@ -2662,21 +3161,18 @@ export class HTMLRenderer extends Visitor<string> {
    * renderer no ve las posiciones del emparejado, sólo sus consecuencias — el
    * cierre que `osuTitleCloser` encontró y los nodos que el árbol abrió.
    */
-  private osuTitleTailText(node: RedNode, closer: string | null, frames: RedNode[] | null): string {
-    const raw = node.metadata?.rawTitle
-    if (typeof raw !== 'string' || raw === '') return ''
+  private osuTitleTailText(raw: string, closer: string | null, frames: readonly string[]): string {
+    if (!raw) return ''
     let tail = raw
     if (closer !== null) {
       const at = raw.indexOf(closer)
       if (at < 0) return ''
       tail = raw.slice(at + closer.length)
     }
-    if (frames !== null) {
-      for (const frame of frames) {
-        const tag = frame.text === 'center' ? '[centre]' : `[${frame.text}]`
-        const at = tail.indexOf(tag)
-        if (at >= 0) tail = tail.slice(0, at) + tail.slice(at + tag.length)
-      }
+    for (const frame of frames) {
+      const tag = frame === 'center' ? '[centre]' : `[${frame}]`
+      const at = tail.indexOf(tag)
+      if (at >= 0) tail = tail.slice(0, at) + tail.slice(at + tag.length)
     }
     return tail
   }
@@ -2696,15 +3192,21 @@ export class HTMLRenderer extends Visitor<string> {
    */
   private osuTitleCloser(node: RedNode): string | null {
     const raw = node.metadata?.rawTitle
-    if (typeof raw !== 'string' || !raw.includes('[/')) return null
+    if (typeof raw !== 'string') return null
+    return this.osuTitleAncestorCloser(raw, accepted => {
+      for (let parent = node.parent; parent; parent = parent.parent) {
+        if (accepted.has(parent.kind)) return true
+      }
+      return false
+    })
+  }
+
+  private osuTitleAncestorCloser(raw: string, hasAncestor: (kinds: ReadonlySet<string>) => boolean): string | null {
+    if (!raw.includes('[/')) return null
     const m = /\[\/(centre|center|notice|wnotice|box|boxw|spoilerbox|quote|list)\]/i.exec(raw)
     if (!m) return null
     const kinds = HTMLRenderer.OSU_TITLE_CLOSER_KINDS[m[1].toLowerCase()]
-    if (!kinds) return null
-    for (let p = node.parent; p; p = p.parent) {
-      if (kinds.has(p.kind)) return m[0]
-    }
-    return null
+    return kinds && hasAncestor(kinds) ? m[0] : null
   }
 
   private static readonly OSU_TITLE_CLOSER_KINDS: Record<string, ReadonlySet<string>> = {
@@ -2864,12 +3366,12 @@ export class HTMLRenderer extends Visitor<string> {
   }
 
   /**
-   * `[box=Title:#hex]`, `[tables=striped:#hex]`, `[columns=2:#hex]` → un
+   * `[box=Title:#hex]`, `[tables=striped:#hex]` → un
    * ` style="--<suffix>-accent:#hex;"` del que el CSS deriva la paleta
-   * (título + chevron y borde en boxw; gradientes/header/hover en tables;
-   * borde + fondo en columns). Devuelve '' si no hay color válido.
+   * (título, chevron y borde en boxw, y gradientes y cabecera en tables).
+   * Sin color válido, restablece las propiedades heredadas.
    */
-  private boxAccentStyle(node: RedNode, suffix: 'box' | 'table' | 'columns' = 'box'): string {
+  private boxAccentStyle(node: RedNode, suffix: 'box' | 'table' = 'box'): string {
     const color = sanitizeColor(String(node.metadata?.color ?? ''), this.tokenResolver)
     // Accent custom properties inherit. Without a local reset, a nested box
     // with no explicit accent accidentally borrows its parent's title color,
@@ -2886,168 +3388,9 @@ export class HTMLRenderer extends Visitor<string> {
   private renderList(node: RedNode): string {
     const isOrdered = this.osuListOrdered(node)
     const tag = isOrdered ? 'ol' : 'ul'
-    if (this.isOsu()) return this.renderOsuList(node, tag)
+    if (this.isOsu()) return this.osuList.list(node, tag)
     const content = node.children.map(c => this.renderNode(c)).join('\n')
     return `<${tag}${this.idAttr(node)}>${content}</${tag}>`
-  }
-
-  /**
-   * `[list]` como lo publica osu!.
-   *
-   * osu! sólo abre la lista (`<ol…><li>`) si el `[*]` viene pegado a la
-   * apertura; si hay texto antes del primer ítem, ese texto se convierte en
-   * un `<ul class="bbcode__list-title"><li>` — la "lista con título" — y la
-   * lista real empieza en el primer ítem, aunque no quede ninguno
-   * (`<ol…></ol>` vacío). Quasar lo pintaba como texto suelto dentro de la
-   * lista, un ítem menos y sin el bloque de título.
-   */
-  private renderOsuList(node: RedNode, tag: 'ol' | 'ul'): string {
-    // Dentro de un FORMATO sellado no hay lista: osu! publica el texto de los
-    // ítems corrido (ver `osuFlattensList`).
-    if (HTMLRenderer.osuFlattensList(node)) return this.renderOsuFlatList(node)
-    const children = node.children
-    const first = children.findIndex(c => c.kind === 'list_item')
-    const open = `<${tag}${this.idAttr(node)}>`
-    // osu!'s first regex is `\[list:uid\]\s*\[\*:uid\]`: whitespace before the
-    // first `[*]` is part of the ordinary list — and swallowed by it — not a
-    // title. Only real content there opens the `bbcode__list-title` block.
-    let firstContent = first
-    while (firstContent > 0) {
-      const c = children[firstContent - 1]
-      if (c.kind === 'spacing' || c.kind === 'empty_line' || (c.kind === 'text' && c.text.trim() === '')) firstContent -= 1
-      else break
-    }
-    if (firstContent === 0) return `${open}${this.renderOsuListBody(children)}</${tag}>`
-    // Ningún ítem es hijo DIRECT de la lista, pero uno o varios viven dentro
-    // de un envoltorio inline (`[list][color=#000]\n[*]…[/list]`,
-    // `osu/2814070`): osu! no anida ahí. Su paso de título corta en el primer
-    // `<li>`, deja el envoltorio vacío en el `<li>` del título y abre el
-    // `<ol>` fuera, con todos los ítems dentro. Sin esto el envoltorio entero
-    // se publicaba como título y cada ítem abría su propio `<ol>` dentro del
-    // `<span>`.
-    if (first === -1) {
-      const items: RedNode[] = []
-      for (const child of children) {
-        if (isBlockKind(child.kind)) continue
-        HTMLRenderer.collectOsuStrays(child, items)
-      }
-      if (items.length > 0) {
-        const pruned = this.osuPruned
-        for (const item of items) pruned.add(item)
-        let title = ''
-        try {
-          for (const child of children) title += this.renderNode(child)
-        } finally {
-          for (const item of items) pruned.delete(item)
-        }
-        let body = open
-        for (const item of items) body += this.renderOsuItem(item)
-        return `<ul class="bbcode__list-title"><li>${title}</li></ul>${body}</${tag}>`
-      }
-    }
-    const upto = first === -1 ? children.length : first
-    // Una `[list]` anidada corta el título igual que un ítem: el paso de título
-    // de osu! termina en el primer `<li>`, que es el de la lista anidada, así
-    // que el `<ul class="bbcode__list-title"><li>` queda con el texto de delante
-    // y VACÍO de lista, y los ítems de la anidada salen en un `<ol>` propio con
-    // la clase de la lista EXTERIOR (la que escribe el reemplazo). Medido: d4,
-    // d6, d9, d10, d11; los ítems que la exterior tenga después de la anidada
-    // se publican fuera de la lista, como texto (d8).
-    let nested = -1
-    for (let i = 0; i < upto; i++) {
-      const c = children[i]
-      if (c.kind !== 'list' || !HTMLRenderer.osuListStartsAtItem(c)) continue
-      nested = i
-      break
-    }
-    if (nested !== -1) {
-      let title = ''
-      for (let i = 0; i < nested; i++) title += this.renderNode(children[i])
-      let out = `<ul class="bbcode__list-title"><li>${title}</li></ul>${open}`
-      out += this.renderOsuListBody(children[nested].children)
-      out += `</${tag}>`
-      for (let i = nested + 1; i < children.length; i++) {
-        const c = children[i]
-        out += c.kind === 'list_item' ? this.renderChildren(c) : this.renderNode(c)
-      }
-      return out
-    }
-    let title = ''
-    for (let i = 0; i < upto; i++) title += this.renderNode(children[i])
-    const items = this.renderOsuListBody(children.slice(upto))
-    return `<ul class="bbcode__list-title"><li>${title}</li></ul>${open}${items}</${tag}>`
-  }
-
-  /**
-   * El cuerpo de una `[list]`: sus ítems, todos hermanos del mismo `<ol>`.
-   *
-   * osu! convierte `[*]` en `<li>` allá donde caiga el texto — no mira el
-   * anidamiento — y HTMLPurifier lo saca del bloque que lo envolvía, dejándolo
-   * vacío: `[list][*]a[box=x][*]b[/box][/list]` publica `<ol><li>a…box sin
-   * cuerpo</li><li>b</li></ol>`, los dos ítems hermanos. Un `[*]` que el árbol
-   * dejó dentro de un box, un notice o el ítem anterior se pinta por tanto
-   * FUERA, en el punto donde el árbol lo tenía: se marca mientras se pinta su
-   * contenedor (para que no salga también ahí dentro) y se emite después, ya
-   * como `<li>` de esta lista. Medido con el harness: `osu-cases/list-items-in-
-   * box` es la mitad del caso (la lista entera en zona de título) y
-   * `osu/11231432` la otra.
-   *
-   * Las listas anidadas no entran: una `[list]` hija reclama los suyos, y el
-   * `[*]` de dentro es ítem suyo, no de esta.
-   */
-  /**
-   * ¿La lista es de las normales (su contenido empieza en un ítem) o de las que
-   * tienen título? Es la misma condición que abre el `<ul
-   * class="bbcode__list-title">`, y la que distingue la lista anidada que corta
-   * el título de la que se pinta dentro (una lista con título propio, medida en
-   * `osu/5724103`: el `<ul>` anidado también cuenta como contenido).
-   */
-  private static osuListStartsAtItem(node: RedNode): boolean {
-    const i = HTMLRenderer.firstContentIndex(node.children)
-    return i !== -1 && node.children[i].kind === 'list_item'
-  }
-
-  /** Índice del primer hijo que no es espaciado, línea vacía ni texto en blanco. */
-  private static firstContentIndex(children: readonly RedNode[]): number {
-    for (let i = 0; i < children.length; i++) {
-      const c = children[i]
-      if (c.kind === 'spacing' || c.kind === 'empty_line' || (c.kind === 'text' && c.text.trim() === '')) continue
-      return i
-    }
-    return -1
-  }
-
-  private renderOsuListBody(children: readonly RedNode[]): string {
-    const pruned = this.osuPruned
-    const added: RedNode[] = []
-    let out = ''
-    try {
-      for (const child of children) {
-        if (child.kind === 'list') {
-          out += this.renderNode(child)
-          continue
-        }
-        const strays: RedNode[] = []
-        HTMLRenderer.collectOsuStrays(child, strays)
-        // Sólo se saca el ítem si el bloque se queda sin nada detrás de él. osu!
-        // cierra el `<li>` en el siguiente `[*]`, así que el bloque del que sale
-        // se cierra justo ahí y lo que viniera después se publica fuera de la
-        // lista: sacarlo con contenido detrás mudaba ese contenido de sitio
-        // (`osu/13972931`, un box cruzado: 59 líneas de desplazamiento).
-        if (strays.length === 0 || !HTMLRenderer.osuTailIsEmpty(child, strays[strays.length - 1])) {
-          out += this.renderNode(child)
-          continue
-        }
-        for (const s of strays) { pruned.add(s); added.push(s) }
-        out += this.renderNode(child)
-        for (const s of strays) out += this.renderOsuItem(s)
-      }
-    } finally {
-      // Un render que lance a mitad no puede dejar ítems podados para el
-      // siguiente: el reconciliador vuelve a pintar bloques sueltos.
-      for (const s of added) pruned.delete(s)
-    }
-    return out
   }
 
   /**
@@ -3091,131 +3434,22 @@ export class HTMLRenderer extends Visitor<string> {
     }
   }
 
-  /** El `<li>` de un ítem: el `<ol>` que lo abre es de quien lo pinta. */
-  private renderOsuItem(node: RedNode): string {
-    return `<li${this.idAttr(node)}>${this.renderChildren(node)}</li>`
-  }
-
-  /**
-   * ¿La lista cae dentro de un formato que osu! deja viajar por los bloques?
-   *
-   * `[b]`, `[i]`, `[u]` y `[c]` son los que HTMLPurifier cierra antes de un
-   * bloque y REABRE dentro y después (ver `wrapOsuFormatting`). Dentro de uno
-   * de ellos osu! no abre lista: `[b][list][*]a[*]b[/list][/b]` publica
-   * `<strong>ab</strong>` — sin `<ol>`, sin `<li>`, sin `<br>` entre ítems —
-   * y lo mismo con el bloque que sea: `[i][notice]n[list]…[/list][/notice][/i]`
-   * deja `n` y los ítems dentro del MISMO `<em>`, y `[b][quote][list]…`
-   * conserva el `<blockquote>` pero no la lista. Medido. La condición es
-   * estar DENTRO del formato, no colgar de él: `[box=b][b][list]…` también
-   * se aplana, y `[b][box=b][list]…` igual.
-   *
-   * `[s]`/`[strike]` NO entran: `[s][list][*]a[*]b[/list][/s]` publica
-   * `<del><ol><li>a</li><li>b</li></ol></del>` (medido). Un formato sin sellar
-   * tampoco: su apertura es texto literal y no hay nodo que envolver.
-   *
-   * `inline_code` también: `[c]` no protege su contenido (como en osu!), así
-   * que un `[list]` escrito dentro es un nodo `list` de verdad.
-   */
-  private static osuFlattensList(node: RedNode): boolean {
-    for (let p = node.parent; p !== null; p = p.parent) {
-      if (p.kind === 'bold' || p.kind === 'italic' || p.kind === 'underline' || p.kind === 'inline_code') return true
-    }
-    return false
-  }
-
-  /**
-   * Una lista aplanada por un formato: el contenido de sus ítems, corrido.
-   *
-   * El texto de la zona de título se queda (con sus saltos internos: un
-   * título de dos líneas publica `first<br />second`); el hueco que osu! se
-   * come contra el primer `[*]` — `#\[list:uid\]\s*\[\*:uid\]` — no. Los ítems
-   * van en su sitio, cada uno sin `<li>` y sin el salto final que el siguiente
-   * `[*]` se traga. Lo que queda detrás del último ítem lo decide el cierre
-   * de la lista: el `\s*` de `[/list]` se lo come si la lista lo tiene.
-   */
-  private renderOsuFlatList(node: RedNode): string {
-    this.osuFlatListDepth += 1
-    try {
-      const children = node.children
-      // Una lista que un bloque cerró por dentro (su `[/list]` es más tarde,
-      // fuera del formato) no tiene el `\s*` de su propio cierre: lo que quede
-      // detrás del último ítem se queda. Medido en `osu/22686692`, donde el
-      // `[b]` cierra la lista y el espacio de delante publica en negrita.
-      const sealedCloser = (node.green.trailingWidth ?? 0) > 0
-      let out = ''
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i]
-        if (child.kind === 'list_item') {
-          out += this.renderOsuFlatItem(child, HTMLRenderer.osuFlatSeam(children, i) || sealedCloser)
-          continue
+  private osuStrays(node: RedNode, checkTail: boolean): RedNode[] {
+    if (node.childCount === 0) return []
+    const resident = this.residentOsu
+    if (resident) {
+      const row = residentRowForNode(resident.syntax, node, resident.read)
+      if (row !== undefined) {
+        const items = residentOsuListItems(resident.read, resident.source, row, checkTail)
+        if (items) {
+          const projected = items.map(item => residentRedAtRow(node, item - row))
+          if (projected.every((item): item is RedNode => item !== null)) return projected
         }
-        if (child.kind === 'list') {
-          out += this.renderOsuFlatList(child)
-          continue
-        }
-        if (HTMLRenderer.isOsuFlatBlank(child)) {
-          if (HTMLRenderer.osuFlatSeam(children, i)) continue
-          if (sealedCloser && HTMLRenderer.osuFlatNext(children, i) === null) continue
-          out += this.renderNode(child)
-          continue
-        }
-        out += this.renderNode(child)
       }
-      return out
-    } finally {
-      this.osuFlatListDepth -= 1
     }
-  }
-
-  /**
-   * El contenido de un ítem en una lista aplanada: sin `<li>` ni su cierre.
-   *
-   * `trimEnd` es el `\s*` que osu! tiene delante del `[*]` siguiente (o del
-   * `[/list]` de la lista): se lleva saltos Y espacios —`[*]a [*]b` publica
-   * `ab`; en una lista normal el espacio cae al final del `<li>` donde no se
-   * ve, aplanado quedaría entre las dos palabras—. Con la lista cerrada por
-   * un bloque de fuera no hay `[/list]` que lo coma y el espacio publica
-   * (medido en `osu/22686692`: `[*][s]Top #9 Ecuador[/s] [/b]…` lo deja en
-   * negrita).
-   */
-  private renderOsuFlatItem(node: RedNode, trimEnd: boolean): string {
-    const children = node.children
-    let end = children.length
-    while (trimEnd && end > 0 && HTMLRenderer.isOsuFlatBreak(children[end - 1])) end -= 1
-    let out = ''
-    for (let i = 0; i < end; i++) out += this.renderNode(children[i])
-    if (trimEnd) out = out.replace(/[ \t\r\n\f\v]+$/, '')
-    return out
-  }
-
-  /** ¿Este hijo es de los que osu! se come alrededor de los ítems? */
-  private static isOsuFlatBlank(node: RedNode): boolean {
-    if (HTMLRenderer.isOsuFlatBreak(node)) return true
-    return node.kind === 'text' && node.text.trim() === ''
-  }
-
-  /** Un salto de línea (o una línea vacía) del árbol, que el `[*]` se come. */
-  private static isOsuFlatBreak(node: RedNode): boolean {
-    return node.kind === 'spacing' || node.kind === 'empty_line'
-  }
-
-  /**
-   * ¿Ese hueco es el que la lista se come? Sí si lo único que queda detrás son
-   * ítems (o listas anidadas): es el `\s*` de `\[\*:uid\]`. Un hueco ENTRE dos
-   * trozos de título es contenido y se pinta.
-   */
-  private static osuFlatSeam(children: readonly RedNode[], i: number): boolean {
-    const next = HTMLRenderer.osuFlatNext(children, i)
-    return next !== null && (next.kind === 'list_item' || next.kind === 'list')
-  }
-
-  /** El primer hermano que no es un hueco, o `null` si no hay nada detrás. */
-  private static osuFlatNext(children: readonly RedNode[], i: number): RedNode | null {
-    for (let j = i + 1; j < children.length; j++) {
-      if (HTMLRenderer.isOsuFlatBlank(children[j])) continue
-      return children[j]
-    }
-    return null
+    const items: RedNode[] = []
+    HTMLRenderer.collectOsuStrays(node, items)
+    return checkTail && items.length && !HTMLRenderer.osuTailIsEmpty(node, items[items.length - 1]) ? [] : items
   }
 
   /**
@@ -3231,64 +3465,23 @@ export class HTMLRenderer extends Visitor<string> {
   }
 
   private renderListItem(node: RedNode): string {
-    if (!this.isOsu()) return `<li${this.idAttr(node)}>${this.renderChildren(node)}</li>`
-    // Un ítem que su lista saca fuera del bloque donde cayó: lo pinta la lista,
-    // en su sitio como hermano (ver `renderOsuListBody`).
-    if (this.osuPruned.has(node)) return ''
-    // Dentro de una lista que un formato aplanó no hay `<li>` que abrir, ni
-    // siquiera para un `[*]` que cayó en un bloque de dentro.
-    if (this.osuFlatListDepth > 0) return this.renderOsuFlatItem(node, true)
-    // Dentro de la lista: el `<ol>`/`<ul>` ya lo puso `renderOsuList`.
-    if (node.parent?.kind === 'list') return this.renderOsuItem(node)
-    // Huérfano CON una lista por encima: el ítem cayó dentro de un box, un
-    // notice o cualquier otro bloque que la lista se tragó, y osu! lo publica
-    // igual como `<li>` — su propio paso de lista abre el `<ol>` justo antes
-    // del primer ítem, así que esos ítems quedan dentro del bloque, en una
-    // lista propia. Sin esto se pintaban como texto corrido, sin viñeta y sin
-    // el salto de línea que osu! publica entre uno y otro
-    // (`osu-cases/list-items-in-box`). La clase es la del `<ol>` que abre ese
-    // paso: `unordered` sólo para el `[list]` pelado (medido con el harness).
-    if (this.hasListAncestor(node)) {
-      const open = this.osuListOrdered(this.nearestListAncestor(node)!) ? '<ol>' : '<ol class="unordered">'
-      return `${open}${this.renderOsuItem(node)}</ol>`
-    }
-    // Un `[*]` sin `[list]` alrededor: osu! publica el `<li>` suelto y
-    // HTMLPurifier lo desenvuelve (un `li` sólo vive dentro de `ul`/`ol`), así
-    // que el texto queda corrido. Pintarlo como `<li>` lo volvía un bloque
-    // propio en el preview.
-    //
-    // La pregunta es por el árbol, no por lo que haya abierto el render — el
-    // renderer también pinta hijos sueltos (el reconciliador lo hace para
-    // emparejar cada uno con su nodo), y ahí un contador diría que este ítem
-    // está fuera de su lista.
-    return this.renderChildren(node)
-  }
-
-  /**
-   * La `[list]` más cercana por encima de `node`, si la hay. Es la que decide
-   * si un `[*]` que no es hijo directo de una lista sigue siendo un ítem.
-   */
-  private nearestListAncestor(node: RedNode): RedNode | null {
-    for (let p = node.parent; p !== null; p = p.parent) {
-      if (p.kind === 'list') return p
-    }
-    return null
-  }
-
-  private hasListAncestor(node: RedNode): boolean {
-    return this.nearestListAncestor(node) !== null
+    return this.isOsu() ? this.osuList.item(node) : `<li${this.idAttr(node)}>${this.renderChildren(node)}</li>`
   }
 
   private renderCode(node: RedNode): string {
     const editable = this.editableCode(node)
     if (editable !== null) return editable
-    let content = node.children.map(c => c.text || '').join('')
+    const content = node.children.map(c => c.text || '').join('')
     // On a canvas the block is being written: the lines osu! would strip are
     // lines the caret can be on, and a last `\n` paints none of its own.
     if (this.options.terminalLines) {
       const tail = content.endsWith('\n') ? `<br ${TERMINAL_LINE_ATTR}>` : ''
       return `<pre${this.idAttr(node)}><code>${this.escapeHtml(content)}${tail}</code></pre>`
     }
+    return this.codeMarkup(content, this.idAttr(node))
+  }
+
+  private codeMarkup(content: string, id: string): string {
     // osu! quirk: strip leading and trailing empty lines inside [code]
     const leadingMatch = content.match(/^(?:[\t ]*[\r\n])+/)
     if (leadingMatch) content = content.slice(leadingMatch[0].length)
@@ -3301,7 +3494,7 @@ export class HTMLRenderer extends Visitor<string> {
     // autor como `[code]…[/code]` en una sola línea.
     const pad = `${leadingMatch ? leadingMatch[0] : ''}\u0000${trailingMatch ? trailingMatch[0] : ''}`
     const padAttr = pad === '\u0000' ? '' : ` data-code-pad="${this.escapeHtml(JSON.stringify(pad))}"`
-    return `<pre${this.idAttr(node)}${padAttr}><code>${this.escapeHtml(content)}</code></pre>`
+    return `<pre${id}${padAttr}><code>${this.escapeHtml(content)}</code></pre>`
   }
 
   /**
@@ -3972,7 +4165,6 @@ export class HTMLRenderer extends Visitor<string> {
    * tragó el target — el renderer los descuenta de las hojas siguientes.
    */
   private static linkifyOsuUrls(html: string, context = '', forward = ''): { html: string; swallow: number } {
-    if (html.indexOf('://') === -1 && html.indexOf('www.') === -1 && html.indexOf('@') === -1) return { html, swallow: 0 }
     const wrap = (prefix: string, target: string) => {
       const raw = target.startsWith('www.') ? `http://${target}`
         : target.includes(':') ? target
@@ -3983,12 +4175,12 @@ export class HTMLRenderer extends Visitor<string> {
       return `${prefix}<a${href ? ` href="${href}"` : ''} rel="nofollow">${target}</a>`
     }
     if (context === '' && forward === '') {
-      return { html: html.replace(HTMLRenderer.OSU_LINK_RE, (whole, prefix: string, target: string) => wrap(prefix, target)), swallow: 0 }
+      return { html: html.replace(OSU_LINK_RE, (whole, prefix: string, target: string) => wrap(prefix, target)), swallow: 0 }
     }
     const cut = context.length
     const leafEnd = cut + html.length
     const subject = context + html + forward
-    const re = HTMLRenderer.OSU_LINK_RE
+    const re = OSU_LINK_RE
     re.lastIndex = 0
     let out = ''
     let cursor = cut
@@ -4070,124 +4262,7 @@ export class HTMLRenderer extends Visitor<string> {
    * `href` publica osu! y cuál es el último hijo que queda dentro del ancla.
    */
   private static osuSpanningLinks(parent: RedNode, children: readonly RedNode[]): Map<number, OsuSpanLink> | null {
-    // Puerta barata: sin una URL escrita en una hoja directa y sin ningún tag
-    // hermano, no hay nada que planificar.
-    let urlText = false
-    let tags = false
-    for (const child of children) {
-      if (child.children.length === 0 && child.kind === 'text') {
-        const text = child.text
-        if (text.includes('://') || text.includes('www.') || text.includes('@')) urlText = true
-      } else if (HTMLRenderer.osuWritesTag(child)) {
-        tags = true
-      }
-    }
-    if (!urlText || !tags) return null
-
-    const cap = HTMLRenderer.OSU_LINK_CONTEXT_MAX * 8
-    const parentTag = HTMLRenderer.osuWritesTag(parent)
-    let line = parentTag ? `[${parent.kind}]` : ''
-    const leaves: { at: number; start: number; end: number }[] = []
-    const tagStarts: number[] = []
-    const childEnds: number[] = []
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i]
-      const at = line.length
-      if (child.children.length === 0 && child.kind === 'text') {
-        leaves.push({ at: i, start: at, end: at + child.text.length })
-        line += child.text
-      } else if (HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(child.kind)) {
-        line += '\n'
-      } else {
-        if (HTMLRenderer.osuWritesTag(child)) tagStarts.push(at)
-        line += HTMLRenderer.osuProjection(child, cap - line.length)
-      }
-      childEnds.push(line.length)
-      if (line.length > cap) return null
-    }
-    const lineEnd = line.length
-    // El cierre del contenedor también es texto para `parseLinks`. Si el target
-    // acabara justo en `lineEnd` lo tendría que incluir, y entonces el ancla
-    // saldría del ámbito que este método sabe pintar.
-    if (parentTag) line += `[/${parent.kind}]`
-
-    const spans = new Map<number, OsuSpanLink>()
-    const re = HTMLRenderer.OSU_LINK_RE
-    re.lastIndex = 0
-    let m: RegExpExecArray | null
-    while ((m = re.exec(line)) !== null) {
-      const start = m.index + m[1].length
-      const end = start + m[2].length
-      // El target puede acabar al final de la línea, en el salto que la cierra
-      // o en medio de una hoja (una segunda URL detrás, `TAIL https://…`).
-      // Fuera de esos tres sitios el cierre caería dentro de un tag y el
-      // purificador repara la estructura a su manera; no se planifica.
-      if (end > lineEnd) continue
-      let leaf: { at: number; start: number; end: number } | undefined
-      for (const candidate of leaves) {
-        if (start >= candidate.start && start < candidate.end) { leaf = candidate; break }
-      }
-      if (leaf === undefined) continue
-      // El `href` corta en el primer tag que `BBCodeFromDB` convierte en HTML.
-      let firstTag = -1
-      for (const at of tagStarts) {
-        if (at > start && at < end) { firstTag = at; break }
-      }
-      if (firstTag < 0) continue
-      let endsAt = -1
-      let endOffset: number | undefined
-      for (const candidate of leaves) {
-        if (end > candidate.start && end < candidate.end) {
-          endsAt = candidate.at
-          endOffset = end - candidate.start
-          break
-        }
-      }
-      if (endsAt < 0) {
-        if (end !== lineEnd && line[end] !== '\n') continue
-        for (let i = 0; i < childEnds.length; i++) if (childEnds[i] <= end) endsAt = i
-      }
-      if (endsAt <= leaf.at) continue
-      spans.set(leaf.at, { offset: start - leaf.start, href: osuPurifiedHref(line.slice(start, firstTag)), endsAt, endOffset })
-    }
-    return spans.size === 0 ? null : spans
-  }
-
-  /**
-   * El texto que un subárbol aporta a la cadena que ve `parseLinks`: el texto
-   * de sus hojas, un `\n` por salto y sus tags escritos como corchetes. Los
-   * tags fabricados no son los mismos que osu! (`[b]` aquí, `[b:1]` allí),
-   * pero la forma —cada `[` y su `]`, sin espacios— es la que decide el
-   * regex, y el sufijo `:uid` no añade corchetes ni espacios.
-   */
-  private static osuProjection(node: RedNode, budget: number): string {
-    if (budget <= 0) return ''
-    if (node.children.length === 0) {
-      if (node.kind === 'text') return node.text.slice(0, budget)
-      if (HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(node.kind)) return '\n'
-      return ''
-    }
-    if (!HTMLRenderer.osuWritesTag(node)) {
-      let out = ''
-      for (const child of node.children) {
-        if (out.length >= budget) break
-        out += HTMLRenderer.osuProjection(child, budget - out.length)
-      }
-      return out
-    }
-    let out = `[${node.kind}]`
-    for (const child of node.children) {
-      if (out.length >= budget) break
-      out += HTMLRenderer.osuProjection(child, budget - out.length)
-    }
-    return out + `[/${node.kind}]`
-  }
-
-  /** ¿Este nodo deja un tag en el texto de osu! (y un `<` al publicarse)? */
-  private static osuWritesTag(node: RedNode): boolean {
-    return node.children.length > 0
-      && !HTMLRenderer.OSU_LINK_TRANSPARENT_KINDS.has(node.kind)
-      && node.kind !== 'box_tail'
+    return osuSpanningLinks(parent, children, redLinkNodes)
   }
 
   /**
@@ -4206,7 +4281,7 @@ export class HTMLRenderer extends Visitor<string> {
   private static readonly ANCHOR_AT = /<a[\s>]/
 
   /** Cuánto texto de la hoja anterior basta como vecindad (`[… ]`, espacios, puntuación). */
-  private static readonly OSU_LINK_CONTEXT_MAX = 512
+
 
   /**
    * El texto que osu! ve DETRÁS de `children[index]`, hasta el primer salto o
@@ -4219,23 +4294,7 @@ export class HTMLRenderer extends Visitor<string> {
    * por padre y así ninguna hoja recorre sus hermanas.
    */
   private static osuForwardContexts(children: readonly RedNode[]): string[] {
-    const cap = HTMLRenderer.OSU_LINK_CONTEXT_MAX
-    const out = new Array<string>(children.length)
-    let after = ''
-    for (let i = children.length - 1; i >= 0; i--) {
-      out[i] = after
-      const child = children[i]
-      if (child.children.length !== 0) {
-        after = ''
-      } else if (child.kind === 'text' && child.text) {
-        after = after.length >= cap ? after : (child.text + after).slice(0, cap)
-      } else if (HTMLRenderer.OSU_LINK_NEWLINE_KINDS.has(child.kind)) {
-        after = '\n'
-      } else {
-        after = ''
-      }
-    }
-    return out
+    return osuForwardContexts(children, redLinkNodes)
   }
 
   /**
@@ -4263,13 +4322,12 @@ export class HTMLRenderer extends Visitor<string> {
    * Kinds the parser groups lines into; the text has no tag of its own there,
    * so the link neighborhood crosses them as it crosses the flat text.
    */
-  private static readonly OSU_LINK_TRANSPARENT_KINDS: ReadonlySet<string> = new Set(['document', 'paragraph'])
+
 
   /** Kinds that are a newline in the text `parseLinks` runs on. */
-  private static readonly OSU_LINK_NEWLINE_KINDS: ReadonlySet<string> = new Set(['spacing', 'empty_line'])
 
-  private static readonly OSU_LINK_RE =
-    /(^|\[[^\n]+\]|[ \t\n\r\f\v](?:&lt;|[.:(\[])*)((?:https?|ftp):\/\/[^ \t\n\r\f\v]+?|www\.[^ \t\n\r\f\v]+?|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z-]+)(?=(?:\[[^\n]+\]|&gt;|[.:)\]])*(?:$|[ \t\n\r\f\v]))/g
+
+
 
   /**
    * Linkify a plain-text leaf: `@mention` runs and (optionally) timestamp

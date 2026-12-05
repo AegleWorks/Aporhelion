@@ -8,9 +8,10 @@ interface Summary {
   readonly bracketMin: number
   readonly unmatchedOpen: boolean
   readonly dangling: number
+  readonly tags: number
 }
 
-const EMPTY: Summary = { pages: 0, tokens: 0, width: 0, bracketNet: 0, bracketMin: 0, unmatchedOpen: false, dangling: 0 }
+const EMPTY: Summary = { pages: 0, tokens: 0, width: 0, bracketNet: 0, bracketMin: 0, unmatchedOpen: false, dangling: 0, tags: 0 }
 
 type Measure = 'tokens' | 'width'
 
@@ -22,6 +23,7 @@ class Branch implements Summary {
   bracketMin = 0
   unmatchedOpen = false
   dangling = 0
+  tags = 0
   height = 1
 
   constructor(public page: OsuTokenPage, public left: Branch | null = null, public right: Branch | null = null) {
@@ -40,6 +42,7 @@ class Branch implements Summary {
       left.bracketNet + page.bracketNet + right.bracketMin)
     this.unmatchedOpen = left.unmatchedOpen || page.unmatchedOpenCount > 0 || right.unmatchedOpen
     this.dangling = left.dangling | page.danglingOpenerMask | right.dangling
+    this.tags = left.tags | page.tagMask | right.tags
     this.height = 1 + Math.max(height(this.left), height(this.right))
   }
 }
@@ -146,6 +149,22 @@ export class OsuPageIndex {
   get length(): number { return count(this.root) }
   get tokens(): number { return this.root?.tokens ?? 0 }
   get width(): number { return this.root?.width ?? 0 }
+
+  hasTagMask(mask: number): boolean {
+    return ((this.root?.tags ?? 0) & mask) !== 0
+  }
+
+  forEachTagged(mask: number, visit: (page: OsuTokenPage, tokenBase: number, byteBase: number) => void): void {
+    const walk = (node: Branch | null, tokens: number, width: number): void => {
+      if (!node || (node.tags & mask) === 0) return
+      walk(node.left, tokens, width)
+      tokens += node.left?.tokens ?? 0
+      width += node.left?.width ?? 0
+      if ((node.page.tagMask & mask) !== 0) visit(node.page, tokens, width)
+      walk(node.right, tokens + node.page.raw.length, width + node.page.byteWidth)
+    }
+    walk(this.root, 0, 0)
+  }
 
   at(index: number): OsuTokenPage {
     let node = this.root

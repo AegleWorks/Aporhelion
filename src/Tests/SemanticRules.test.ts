@@ -170,6 +170,29 @@ describe('max-quote-depth', () => {
     const src = '[quote][quote][quote][quote]hi[/quote][/quote][/quote][/quote]'
     expect(codes(src).filter(c => c === 'max-quote-depth')).toHaveLength(1)
   })
+
+  it('reports the same depths and ranges with native rows and interned Green nodes', () => {
+    const source = ('[quote][quote][quote][b][quote]hi[/quote][/b][/quote][/quote][/quote]\n\n').repeat(180)
+    const expected = diagnose(source).filter(d => d.code === 'max-quote-depth').map(d => [d.message, d.range])
+    expect(expected).toHaveLength(180)
+    for (const interning of [undefined, 'leaves', 'full'] as const) {
+      const model = new BBCodeDocumentModel({ source, interning, nativeSyntax: true, autoAnalyze: false })
+      const findings = model.analyze().diagnostics.items.filter(d => d.code === 'max-quote-depth')
+      expect(findings.map(d => [d.message, d.range])).toEqual(expected)
+    }
+  })
+
+  it('preserves code findings and the empty tag fixes when the resident context is used', () => {
+    const unit = '[code]a\r\n[b]raw[/b][/code]\n[b][i][/i][/b]x\n[size=50][/size]\n\n'
+    const source = unit.repeat(180)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const diagnostics = model.analyze().diagnostics.items
+    const select = (items: Diagnostic[]) => items
+      .filter(d => d.code === 'nested-tags-in-code' || d.code === 'empty-tag')
+      .map(d => ({ code: d.code, range: d.range, data: d.data, equivalenceKey: d.equivalenceKey }))
+    expect(select(diagnostics)).toHaveLength(720)
+    expect(select(diagnostics)).toEqual(select(diagnose(source)))
+  })
 })
 
 describe('redundant-nesting', () => {

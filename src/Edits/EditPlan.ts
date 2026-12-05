@@ -199,20 +199,38 @@ function isValidRange(edit: SurgicalEdit, sourceLength: number): boolean {
   )
 }
 
-/** Index of the first accepted edit ordered at or after `edit`. */
-function lowerBound(sorted: readonly PlannedEdit[], edit: PlannedEdit): number {
-  let lo = 0
-  let hi = sorted.length
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    const probe = sorted[mid]
-    if (probe.start < edit.start || (probe.start === edit.start && probe.end < edit.end)) {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
+/** Fenwick tree over edit positions. Each accepted position contributes one. */
+class AcceptedPositions {
+  private readonly counts: Uint32Array
+  private readonly highestBit: number
+
+  constructor(size: number) {
+    this.counts = new Uint32Array(size + 1)
+    this.highestBit = 2 ** Math.floor(Math.log2(size))
   }
-  return lo
+
+  add(position: number): void {
+    for (let i = position + 1; i < this.counts.length; i += i & -i) this.counts[i]++
+  }
+
+  countBefore(position: number): number {
+    let count = 0
+    for (let i = position; i > 0; i -= i & -i) count += this.counts[i]
+    return count
+  }
+
+  /** Document-order position of a zero-based rank among the accepted edits. */
+  positionAt(rank: number): number {
+    let position = 0
+    for (let bit = this.highestBit; bit > 0; bit >>>= 1) {
+      const next = position + bit
+      if (next < this.counts.length && this.counts[next] <= rank) {
+        rank -= this.counts[next]
+        position = next
+      }
+    }
+    return position
+  }
 }
 
 /**
@@ -246,45 +264,45 @@ export function resolveEditConflicts(
     else rejected.push({ edit, reason: 'invalid-range' })
   }
 
-  candidates.sort(compareEditPriority)
-
-  // Kept sorted by (start, end). Every member is disjoint from every other,
-  // so a conflicting neighbour is always found next to the insertion point.
-  const accepted: PlannedEdit[] = []
-
-  for (const candidate of candidates) {
-    const at = lowerBound(accepted, candidate)
-
-    let winner: PlannedEdit | undefined
-    let reason: EditRejectionReason | undefined
-
-    // The predecessor can extend past the candidate's start...
-    if (at > 0) {
-      const previous = accepted[at - 1]
-      const rel = classifyOverlap(candidate, previous)
-      if (rel !== 'disjoint') {
-        winner = previous
-        reason = REJECTION_FOR[rel]
-      }
-    }
-
-    // ...and any accepted edit beginning at or before the candidate's end may
-    // reach back into it. Scanning stops at the first hit, and the accepted
-    // set is disjoint, so this walks a couple of entries, never the list.
-    for (let i = at; !winner && i < accepted.length && accepted[i].start <= candidate.end; i++) {
-      const rel = classifyOverlap(candidate, accepted[i])
-      if (rel !== 'disjoint') {
-        winner = accepted[i]
-        reason = REJECTION_FOR[rel]
-      }
-    }
-
-    if (winner && reason) {
-      rejected.push({ edit: candidate, reason, winner })
-    } else {
-      accepted.splice(at, 0, candidate)
-    }
+  candidates.sort((a, b) => a.start - b.start || a.end - b.end)
+  // Export rules often emit a completely disjoint batch. Adjacent edits
+  // suffice to prove it, so there is no priority arbitration on this path.
+  if (!candidates.some((edit, i) => i > 0 && editsConflict(candidates[i - 1], edit))) {
+    return { accepted: candidates, rejected }
   }
 
-  return { accepted, rejected }
+  const order = candidates.map((_, position) => position)
+  order.sort((a, b) => compareEditPriority(candidates[a], candidates[b]))
+
+  // Keep the accepted set in fixed document-order slots. Picking neighbours
+  // and marking a slot both cost O(log n), even when priority order is the
+  // reverse of document order.
+  const positions = new AcceptedPositions(candidates.length)
+  const acceptedSlots = new Uint8Array(candidates.length)
+  let acceptedCount = 0
+  for (const position of order) {
+    const edit = candidates[position]
+    const rank = positions.countBefore(position)
+    const previous = rank > 0 ? candidates[positions.positionAt(rank - 1)] : undefined
+    let relation = previous ? classifyOverlap(edit, previous) : 'disjoint'
+    if (relation !== 'disjoint') {
+      rejected.push({ edit, reason: REJECTION_FOR[relation], winner: previous })
+      continue
+    }
+
+    // A same-start insertion sorts before this edit. A successor at the
+    // right boundary is disjoint, as are all edits after that successor.
+    const next = rank < acceptedCount ? candidates[positions.positionAt(rank)] : undefined
+    relation = next ? classifyOverlap(edit, next) : 'disjoint'
+    if (relation !== 'disjoint') {
+      rejected.push({ edit, reason: REJECTION_FOR[relation], winner: next })
+      continue
+    }
+
+    positions.add(position)
+    acceptedSlots[position] = 1
+    acceptedCount++
+  }
+
+  return { accepted: candidates.filter((_, position) => acceptedSlots[position] !== 0), rejected }
 }

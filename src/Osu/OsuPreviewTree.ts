@@ -14,7 +14,9 @@
  */
 
 import { greenToRedNode, greenToRedNodeReusing, extractGreenNodeMetadata, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
-import { parseTokensToGreen } from '../BBCode/Parser'
+import { MAX_NESTING_DEPTH, parseTokensToGreen, parseTokensWithOutput } from '../BBCode/Parser'
+import { NativeBBCodeSyntax } from '../BBCode/NativeBBCodeSyntax'
+import { MIN_PAGED_SOURCE } from '../BBCode/BBCodePages'
 import { scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
 import {
   OSU_FAMILY,
@@ -24,12 +26,20 @@ import {
   type OsuPairingState,
   type OsuTitleEvent,
 } from './osuPairing'
-import { OsuTokenStore } from './OsuTokenStore'
+import { OsuTokenStore, type OsuLexWindow } from './OsuTokenStore'
+import {
+  crossesOsuListSeam, expandOsuPairingWindow, hasOsuPairingEvents, overlapsOsuListDependency, overlapsOsuPairingEvents,
+  shiftOsuPairingEvents, type OsuPairingChange, type OsuPairingEvents,
+} from './OsuPairingEvents'
 import { greenNode, type GreenNode } from '../Syntax/GreenNode'
 import { wrapRedSumTree } from '../Syntax/ChildSumTree'
 import { spliceGreen, withChildrenSpliced, type SpineStep } from '../Syntax/greenEdit'
 import { RedNode } from '../Syntax/RedNode'
 import { markParsedRoot } from '../Syntax/PlainBlocks'
+import {
+  deferResidentSyntax, MAX_RESIDENT_NODES, updateResidentSyntax,
+} from '../Syntax/ResidentSyntax'
+import { rememberPairedPreviewSource } from '../Syntax/ResidentPreview'
 import type { NodeKind } from '../Types/core'
 import { EditedText, type SourceReader } from '../Source/EditedText'
 import { recordBlockSplice, recordExactGreenSplice, type BlockSplice } from '../Incremental/BlockSplice'
@@ -55,7 +65,7 @@ const UNSAFE_PROSE_ANCESTORS: ReadonlySet<string> = new Set([
 const SYNTAX_CHAR_RE = /[\[\]\r\n@\\<>]/
 
 /** Quick heuristic check for tags that require a global osu! pairing pass. */
-const GLOBAL_PAIRING_TAG_RE = /\[\/?(?:imagemap|code|box|boxw|spoilerbox|list|quote)\b/i
+const GLOBAL_PAIRING_TAG_RE = /\[\/?(?:imagemap|code|box|boxw|spoilerbox|list|quote)\b|\[\*\]/i
 const RISKY_LEAF_RE = /:\/\/|www\.|@|\[|\]/i
 
 const CLOSED_CHUNK_BLOCK_KINDS: ReadonlySet<string> = new Set([
@@ -157,16 +167,16 @@ function isOsuPairingSelfContained(
   stackDepthAtEnd: number,
   endAutoClosed: readonly string[] | null,
   hasCode: boolean,
+  hasRootBoxTail?: boolean,
 ): boolean {
   if (hasCode || stackDepthAtEnd !== 0 || endAutoClosed !== null) {
     return false
   }
   const kidCount = green.childCount
   if (kidCount === 0) return false
-  for (let i = 0; i < kidCount; i++) {
-    if (green.childAt(i)?.kind === 'box_tail') {
-      return false
-    }
+  if (hasRootBoxTail) return false
+  if (hasRootBoxTail === undefined) {
+    for (let i = 0; i < kidCount; i++) if (green.childAt(i)?.kind === 'box_tail') return false
   }
 
   const imRanges = state.imagemapRanges
@@ -304,7 +314,7 @@ function getOrParseOsuChunk(text: string, dialect: BBCodeDialect | undefined): C
         osuPrePaired: { titleEvents, listCarriers, listHeadItems },
         parseStateOut,
       })
-      const selfContained = isOsuPairingSelfContained(
+      const selfContained = !hasOsuPairingEvents({ titleEvents, listCarriers, listHeadItems }) && isOsuPairingSelfContained(
         rawTokens,
         pairedTokens,
         pairingState,
@@ -575,6 +585,9 @@ function trySpliceProseGreen(
 
 export interface OsuPreviewTreeOptions {
   dialect?: BBCodeDialect
+  residentSyntax?: boolean
+  /** Cold projection for viewports that mount a fraction of a large document. */
+  nativeColdProjection?: boolean
 }
 
 export interface OsuPreviewUpdateStats {
@@ -586,6 +599,10 @@ export interface OsuPreviewUpdateStats {
   adopted: number
   /** The churned span handed to the patcher, or null for a from-scratch build. */
   change: TextChangeRange | null
+  /** Parser window in UTF-16 offsets after a structural edit converges. */
+  reparseWindow?: { start: number; end: number }
+  /** Lexing scope when the document needed a global pairing pass. */
+  globalPairingLex?: 'window' | 'full'
 }
 
 function hasCodeToken(tokens: readonly BBCodeToken[]): boolean {
@@ -664,25 +681,31 @@ function tryIncrementalGreenFromStore(
   prevAutoClosedByEnd: ReadonlyMap<number, readonly string[]> | null,
   prevAutoClosedEvents: readonly number[] | null,
   changedTokSpan: readonly [number, number],
+  pairingChange?: OsuPairingChange,
 ): {
   green: GreenNode
   autoClosedByEnd: Map<number, readonly string[]>
   autoClosedEvents: number[]
   usedSubBlock: boolean
   blockSplice: BlockSplice
+  window: { start: number; end: number }
 } | null {
   const newLen = store.totalTokens
   const newSourceLen = newSource.length
   const [minTok, maxTok] = changedTokSpan
-  const diffStart = minTok < newLen ? store.tokenStartAt(minTok) : newSourceLen
-  const suffixByteWidth = maxTok < newLen ? newSourceLen - store.tokenStartAt(maxTok) : 0
+  let diffStart = minTok < newLen ? store.tokenStartAt(minTok) : newSourceLen
+  let suffixByteWidth = maxTok < newLen ? newSourceLen - store.tokenStartAt(maxTok) : 0
+  if (pairingChange) {
+    const expanded = expandOsuPairingWindow(pairingChange, oldSourceLen, newSourceLen, diffStart, suffixByteWidth)
+    diffStart = expanded.start
+    suffixByteWidth = expanded.suffix
+  }
 
   const delta = newSourceLen - oldSourceLen
   const diffNewEnd = newSourceLen - suffixByteWidth
   const diffOldEnd = oldSourceLen - suffixByteWidth
   const rootGreen = oldRoot.green
   const kidCount = rootGreen.childCount
-  if (kidCount < 3) return null
 
   const rootBase = rootGreen.leadingWidth
 
@@ -736,7 +759,13 @@ function tryIncrementalGreenFromStore(
     const curOldEnd = curStart + curGreen.width
     if (
       spine.length > 0 &&
+      // A cut at the depth limit can inherit pending overflow closers.
+      spine.length < MAX_NESTING_DEPTH &&
       topBlockStart !== -1 &&
+      (!pairingChange || (
+        !overlapsOsuPairingEvents(pairingChange.previous, topBlockStart, topBlockOldEnd) &&
+        !overlapsOsuPairingEvents(pairingChange.current, topBlockStart, topBlockOldEnd + delta)
+      )) &&
       !overlapsAutoClosedSpan(prevAutoClosedEvents, curStart, curOldEnd)
     ) {
       const innerCount = curGreen.childCount
@@ -826,7 +855,7 @@ function tryIncrementalGreenFromStore(
                 stackDepthAtEnd: 0,
                 endAutoClosed: null,
               }
-              const subGreen = parseTokensToGreen(store.slicePairedTokens(inTokStart, inTokEnd), newSource, {
+              const subGreen = parseTokensToGreen(store.pairedTokenCursor(inTokStart, inTokEnd), newSource, {
                 dialect,
                 pairing: 'osu',
                 osuPrePaired: {},
@@ -897,6 +926,7 @@ function tryIncrementalGreenFromStore(
                 autoClosedEvents: nextEvents,
                 usedSubBlock: true,
                 blockSplice,
+                window: { start: inMidByteStart, end: inMidByteEnd },
               }
             }
           }
@@ -906,6 +936,7 @@ function tryIncrementalGreenFromStore(
   }
 
   // 2. O(log_64 B) selection of untouched top-level blocks from `rootGreen`.
+  if (kidCount < 3) return null
   let keepHead = 0
   let prefixByteEnd = 0
   if (diffStart > rootBase) {
@@ -955,6 +986,13 @@ function tryIncrementalGreenFromStore(
   const midByteStart = rootBase + prefixByteEnd
   const midByteEnd = newSourceLen - suffixKeepWidth
   if (midByteEnd < midByteStart) return null
+  const oldSuffixStart = midByteEnd - delta
+  if (pairingChange && (
+    crossesOsuListSeam(pairingChange.previous, midByteStart) ||
+    crossesOsuListSeam(pairingChange.previous, oldSuffixStart) ||
+    crossesOsuListSeam(pairingChange.current, midByteStart) ||
+    crossesOsuListSeam(pairingChange.current, midByteEnd)
+  )) return null
 
   const midTokStart = midByteStart === 0 ? 0 : store.findTokenAtByteStart(midByteStart)
   const midTokEnd = midByteEnd === newSourceLen ? newLen : store.findTokenAtByteStart(midByteEnd)
@@ -985,10 +1023,10 @@ function tryIncrementalGreenFromStore(
       autoClosedAtRootEnd: midAutoClosedMap,
       autoClosedActiveSpans: midAutoClosedSpans,
     }
-    const midGreen = parseTokensToGreen(store.slicePairedTokens(midTokStart, midTokEnd), newSource, {
+    const midGreen = parseTokensToGreen(store.pairedTokenCursor(midTokStart, midTokEnd), newSource, {
       dialect,
       pairing: 'osu',
-      osuPrePaired: {},
+      osuPrePaired: pairingChange?.current ?? {},
       initialAutoClosed,
       parseStateOut,
     })
@@ -1002,7 +1040,6 @@ function tryIncrementalGreenFromStore(
 
   // 5. Merge `autoClosedByEnd` map & `autoClosedActiveSpans` for the next edit.
   const nextAutoClosedByEnd = new Map<number, readonly string[]>()
-  const oldSuffixStart = midByteEnd - delta
   if (prevAutoClosedByEnd && prevAutoClosedByEnd.size > 0) {
     for (const [endByte, snap] of prevAutoClosedByEnd) {
       if (endByte <= midByteStart) {
@@ -1048,16 +1085,19 @@ function tryIncrementalGreenFromStore(
     autoClosedEvents: nextEvents,
     usedSubBlock: false,
     blockSplice: splice,
+    window: { start: midByteStart, end: midByteEnd },
   }
 }
 
 export class OsuPreviewTree {
   private readonly _dialect: BBCodeDialect | undefined
+  private readonly _residentSyntax: boolean
+  private readonly _nativeColdProjection: boolean
   private _sourceReader: SourceReader | null = null
   private _root: RedNode | null = null
   /** Paged token + osu! pairing store kept synchronized across BOTH prose and structural edits. */
   private _tokenStore: OsuTokenStore | null = null
-  private _hadSpecialOsuEvents = false
+  private _pairingEvents: OsuPairingEvents | null = null
   private _isSelfContained = false
   private _autoClosedByEnd: Map<number, readonly string[]> | null = null
   private _autoClosedEvents: number[] | null = null
@@ -1072,6 +1112,17 @@ export class OsuPreviewTree {
 
   constructor(options: OsuPreviewTreeOptions = {}) {
     this._dialect = options.dialect
+    this._residentSyntax = options.residentSyntax ?? false
+    this._nativeColdProjection = options.nativeColdProjection ?? false
+  }
+
+  private attachResidentSyntax(
+    root: RedNode, source: SourceReader, previous: RedNode | null, splice?: BlockSplice, events?: OsuPairingEvents | null,
+  ): void {
+    if (!this._residentSyntax || root.green.width < MIN_PAGED_SOURCE || root.green.nodeCount > MAX_RESIDENT_NODES) return
+    if (previous && splice) updateResidentSyntax(previous, root, splice)
+    deferResidentSyntax(root)
+    rememberPairedPreviewSource(root, source, events ?? undefined)
   }
 
   get root(): RedNode | null {
@@ -1224,6 +1275,7 @@ export class OsuPreviewTree {
       }
       ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = changeRange
       if (reuse.adopted > 0) recordBlockSplice(root, old.green, blockSplice)
+      this.attachResidentSyntax(root, nextReader, old, blockSplice)
       const t2 = performance.now()
 
       const prevByEnd = this._autoClosedByEnd
@@ -1289,7 +1341,8 @@ export class OsuPreviewTree {
     const oldLen = this._sourceReader.length
     const start = change.start
     const oldEnd = change.end
-    if (start < 0 || oldEnd < start || oldEnd > oldLen) return false
+    if (start < 0 || oldEnd < start || oldEnd > oldLen ||
+      overlapsOsuListDependency(this._pairingEvents, start, oldEnd)) return false
     const newLen = oldLen - (oldEnd - start) + change.text.length
     if (resultingSource !== undefined && resultingSource.length !== newLen) return false
     const removed = this._sourceReader.slice(start, oldEnd)
@@ -1341,8 +1394,7 @@ export class OsuPreviewTree {
       this._root === null ||
       this._sourceReader === null ||
       this._tokenStore === null ||
-      this._tokenStore.hasCode ||
-      this._hadSpecialOsuEvents
+      this._tokenStore.hasCode
     ) {
       return false
     }
@@ -1368,7 +1420,7 @@ export class OsuPreviewTree {
     if (source === oldSource) return true
     const t0 = performance.now()
     const fast = trySpliceProseGreen(this._root, oldSource, source)
-    if (fast === null) {
+    if (fast === null || overlapsOsuListDependency(this._pairingEvents, fast.editStart, fast.editOldEnd)) {
       this._stagedFast = null
       return false
     }
@@ -1423,6 +1475,7 @@ export class OsuPreviewTree {
     nextReader: SourceReader,
     parseMs: number,
   ): RedNode | null {
+    if (overlapsOsuListDependency(this._pairingEvents, fast.editStart, fast.editOldEnd)) return null
     const t1 = performance.now()
     const reuse = { adopted: 0 }
     try {
@@ -1430,6 +1483,9 @@ export class OsuPreviewTree {
       markParsedRoot(root)
       ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = fast.change
       if (reuse.adopted > 0) recordBlockSplice(root, old.green, fast.blockSplice)
+      const pairingEvents = fast.delta !== 0 && this._pairingEvents
+        ? shiftOsuPairingEvents(this._pairingEvents, fast.editOldEnd, fast.delta) : this._pairingEvents
+      this.attachResidentSyntax(root, nextReader, old, fast.blockSplice, pairingEvents)
       const t2 = performance.now()
       this._root = root
       this._sourceReader = nextReader
@@ -1448,6 +1504,7 @@ export class OsuPreviewTree {
       if (fast.delta !== 0) {
         this.shiftAutoClosedAfterProse(fast.editStart, fast.editOldEnd, fast.delta)
       }
+      this._pairingEvents = pairingEvents
 
       this.lastStats = { parseMs, buildMs: t2 - t1, adopted: reuse.adopted, change: fast.change }
       return root
@@ -1485,39 +1542,49 @@ export class OsuPreviewTree {
     const prev = this._root
     const oldReader = this._sourceReader
     const prevStore = this._tokenStore
+    const previousEvents = this._pairingEvents
 
     let nextStore: OsuTokenStore
-    let hasSpecialEvents = false
-    let titleEvents: Map<number, OsuTitleEvent[]> | undefined
-    let listCarriers: Map<number, OsuListCarrier> | undefined
-    let listHeadItems: Map<number, OsuListCarrier> | undefined
+    let pairingEvents: OsuPairingEvents | null = null
+    let pairingChange: OsuPairingChange | undefined
     let changedTokSpan: [number, number] | null = null
     let fullRawTokens: BBCodeToken[] | null = null
     let fullPairedTokens: BBCodeToken[] | null = null
     let fullPairingState: OsuPairingState | null = null
     let fullHasCode = false
     let fullFlatSource: string | null = null
+    let lexWindow: OsuLexWindow | undefined
+    let globalPairingLex: OsuPreviewUpdateStats['globalPairingLex']
 
     // 1. Paged incremental lex + local/paged osu pairing (ZERO 10 MB string flatten!).
     const pagedSplice =
       prev !== null &&
       oldReader !== null &&
       prevStore !== null &&
-      !this._hadSpecialOsuEvents
-        ? prevStore.trySpliceAndPair(oldReader, nextReader, exactChange)
+      (previousEvents === null || exactChange !== undefined)
+        ? prevStore.trySpliceAndPair(oldReader, nextReader, exactChange, window => { lexWindow = window })
         : null
 
     if (pagedSplice !== null) {
       nextStore = prevStore!
       changedTokSpan = [pagedSplice.minChangedTok, pagedSplice.maxChangedTok]
+      if (previousEvents && exactChange && oldReader !== null) {
+        // The token splice rejected edits to every family that can change
+        // a title event or a list relationship. Only their offsets can move.
+        const delta = nextReader.length - oldReader.length
+        pairingEvents = delta === 0 && !pagedSplice.listOrder ? previousEvents
+          : shiftOsuPairingEvents(previousEvents, exactChange.end, delta, pagedSplice.listOrder)
+        pairingChange = { previous: previousEvents, current: pairingEvents,
+          edit: [exactChange.start, exactChange.end, exactChange.start + exactChange.text.length] }
+      }
     } else {
-      // Full fallback scan + global osu! pairing.
+      // Global pairing can change remote decisions even when the lexer can
+      // prove that every token outside the edit's line window is unchanged.
       const flatSource = nextReader.toString()
-      const rawTokens = scanBBCode(flatSource, { pairing: 'osu' })
+      const rawTokens = lexWindow ? prevStore!.rawTokensWithEdit(lexWindow) : scanBBCode(flatSource, { pairing: 'osu' })
+      globalPairingLex = lexWindow ? 'window' : 'full'
       const hasCode = hasCodeToken(rawTokens)
-      titleEvents = new Map<number, OsuTitleEvent[]>()
-      listCarriers = new Map<number, OsuListCarrier>()
-      listHeadItems = new Map<number, OsuListCarrier>()
+      const events: OsuPairingEvents = { titleEvents: new Map(), listCarriers: new Map(), listHeadItems: new Map() }
       const pairingState: OsuPairingState = {
         forced: new Uint8Array(0),
         collapsed: new Uint8Array(0),
@@ -1531,9 +1598,7 @@ export class OsuPreviewTree {
         hasTitleTags: false,
       }
       const pairedTokens = applyOsuPairing(rawTokens, flatSource, {
-        titleEvents,
-        listCarriers,
-        listHeadItems,
+        ...events,
         stateOut: pairingState,
       })
       fullRawTokens = rawTokens
@@ -1541,10 +1606,16 @@ export class OsuPreviewTree {
       fullPairingState = pairingState
       fullHasCode = hasCode
       fullFlatSource = flatSource
-      hasSpecialEvents = titleEvents.size > 0 || listCarriers.size > 0 || listHeadItems.size > 0
+      if (hasOsuPairingEvents(events)) pairingEvents = events
       nextStore = OsuTokenStore.fromFullPairing(rawTokens, pairedTokens, pairingState, hasCode)
-      if (prevStore !== null && !this._hadSpecialOsuEvents && !hasSpecialEvents) {
-        changedTokSpan = OsuTokenStore.findChangedTokenSpan(prevStore, nextStore)
+      if (prevStore !== null && oldReader !== null) {
+        const sourceChange = exactChange
+          ? [exactChange.start, exactChange.end, exactChange.start + exactChange.text.length] as const
+          : findChangedSpan(oldReader.toString(), flatSource)
+        changedTokSpan = OsuTokenStore.findChangedTokenSpan(prevStore, nextStore, sourceChange)
+        if (previousEvents || pairingEvents) {
+          pairingChange = { previous: previousEvents, current: pairingEvents, edit: sourceChange }
+        }
       }
     }
 
@@ -1559,9 +1630,7 @@ export class OsuPreviewTree {
     const inc =
       prev !== null &&
       oldReader !== null &&
-      changedTokSpan !== null &&
-      !this._hadSpecialOsuEvents &&
-      !hasSpecialEvents
+      changedTokSpan !== null
         ? tryIncrementalGreenFromStore(
             prev,
             nextStore,
@@ -1571,6 +1640,7 @@ export class OsuPreviewTree {
             this._autoClosedByEnd,
             this._autoClosedEvents,
             changedTokSpan,
+            pairingChange,
           )
         : null
 
@@ -1594,13 +1664,22 @@ export class OsuPreviewTree {
         autoClosedAtRootEnd,
         autoClosedActiveSpans,
       }
-      const allPaired = nextStore.slicePairedTokens(0, nextStore.totalTokens)
-      green = parseTokensToGreen(allPaired, nextReader, {
+      const allPaired = fullPairedTokens ?? nextStore.pairedTokenCursor(0, nextStore.totalTokens)
+      const parseOptions = {
         dialect: this._dialect,
-        pairing: 'osu',
-        osuPrePaired: { titleEvents, listCarriers, listHeadItems },
+        pairing: 'osu' as const,
+        osuPrePaired: pairingEvents ?? {},
         parseStateOut,
-      })
+      }
+      let hasRootBoxTail: boolean | undefined
+      if (this._nativeColdProjection && !prev && nextReader.length >= MIN_PAGED_SOURCE) {
+        const arena = new NativeBBCodeSyntax(nextReader.length)
+        const parsed = parseTokensWithOutput(allPaired, nextReader, parseOptions, arena)
+        hasRootBoxTail = arena.hasDirectChild(parsed, 'box_tail')
+        green = arena.projectPreview(parsed)
+      } else {
+        green = parseTokensToGreen(allPaired, nextReader, parseOptions)
+      }
       autoClosedByEnd = autoClosedAtRootEnd
       autoClosedEvents = autoClosedActiveSpans
       if (
@@ -1608,6 +1687,7 @@ export class OsuPreviewTree {
         fullPairedTokens !== null &&
         fullPairingState !== null &&
         fullFlatSource !== null &&
+        pairingEvents === null &&
         hasCleanBracketsForChunk(fullFlatSource)
       ) {
         nextIsSelfContained = isOsuPairingSelfContained(
@@ -1618,6 +1698,7 @@ export class OsuPreviewTree {
           parseStateOut.stackDepthAtEnd,
           parseStateOut.endAutoClosed,
           fullHasCode,
+          hasRootBoxTail,
         )
         if (
           nextIsSelfContained &&
@@ -1673,7 +1754,7 @@ export class OsuPreviewTree {
           }
         }
       } else {
-        root = greenToRedNode(green)
+        root = greenToRedNode(green, null, undefined, 0, this._nativeColdProjection)
       }
     } catch (err) {
       this.dispose()
@@ -1682,16 +1763,18 @@ export class OsuPreviewTree {
 
     markParsedRoot(root)
     ;(root as RedNode & { __changeRange?: TextChangeRange | null }).__changeRange = change
+    this.attachResidentSyntax(root, nextReader, prev, inc?.blockSplice, pairingEvents)
     const t2 = performance.now()
 
     this._root = root
     this._sourceReader = nextReader
     this._tokenStore = nextStore
-    this._hadSpecialOsuEvents = hasSpecialEvents
+    this._pairingEvents = pairingEvents
     this._isSelfContained = nextIsSelfContained
     this._autoClosedByEnd = autoClosedByEnd
     this._autoClosedEvents = autoClosedEvents
-    this.lastStats = { parseMs: t1 - t0, buildMs: t2 - t1, adopted: reuse.adopted, change }
+    this.lastStats = { parseMs: t1 - t0, buildMs: t2 - t1, adopted: reuse.adopted, change,
+      reparseWindow: inc?.window, globalPairingLex }
     return root
   }
 
@@ -1700,7 +1783,7 @@ export class OsuPreviewTree {
     this._root = null
     this._sourceReader = null
     this._tokenStore = null
-    this._hadSpecialOsuEvents = false
+    this._pairingEvents = null
     this._isSelfContained = false
     this._autoClosedByEnd = null
     this._autoClosedEvents = null

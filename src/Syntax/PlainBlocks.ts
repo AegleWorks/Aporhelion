@@ -69,7 +69,7 @@ export function rememberLiteralLineMask(tree: GreenSumNode, mask: number): void 
   literalLineMasks.set(tree, mask)
 }
 
-function literalLineTreeMask(tree: GreenSumNode): number {
+export function literalLineTreeMask(tree: GreenSumNode): number {
   const known = literalLineMasks.get(tree)
   if (known !== undefined) return known
   let mask = 3

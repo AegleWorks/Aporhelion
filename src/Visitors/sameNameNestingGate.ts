@@ -24,51 +24,32 @@
 const CLOSE_BRACKET = 93 // ]
 const SLASH = 47 // /
 const EQUALS = 61 // =
-const LOWER_A = 97
-const LOWER_Z = 122
+// The spelling determines the cursor advance. The mask lets aliases share
+// state, so [strike] followed by [s] still counts as nesting.
+const TAG_LENGTHS = [1, 1, 1, 1, 7, 7, 6, 4, 5, 5, 4, 6]
+const TAG_MASKS = TAG_LENGTHS.map((_, i) => 1 << (i === 11 ? 3 : i))
 
-/** Slots of the flattenable tags; `s` and `strike` share one, as in the rule. */
-const SLOT_COUNT = 11
-
-/**
- * Slot of the tag name `source[start, start + length)`, or -1.
- *
- * Compares in place instead of slicing, so the scan allocates nothing per tag.
- */
-function flattenableSlot(source: string, start: number, length: number): number {
-  switch (length) {
-    case 1: {
-      const c = source.charCodeAt(start)
-      if (c === 98) return 0 // b
-      if (c === 105) return 1 // i
-      if (c === 117) return 2 // u
-      if (c === 115) return 3 // s
-      return -1
-    }
-    case 4:
-      if (source.startsWith('left', start)) return 7
+function flattenableTag(source: string, start: number): number {
+  switch (source.charCodeAt(start)) {
+    case 98: return 0 // b
+    case 105: return 1 // i
+    case 117: return 2 // u
+    case 115: // s, spoiler, size, strike
       if (source.startsWith('size', start)) return 10
-      return -1
-    case 5:
-      if (source.startsWith('right', start)) return 8
-      if (source.startsWith('color', start)) return 9
-      return -1
-    case 6:
-      if (source.startsWith('strike', start)) return 3
-      if (source.startsWith('centre', start)) return 6
-      return -1
-    case 7:
       if (source.startsWith('spoiler', start)) return 4
-      if (source.startsWith('heading', start)) return 5
-      return -1
-    default:
-      return -1
+      return source.startsWith('strike', start) ? 11 : 3
+    case 104: return source.startsWith('heading', start) ? 5 : -1
+    case 99: // colour and alignment are both common
+      if (source.startsWith('color', start)) return 9
+      return source.startsWith('centre', start) ? 6 : -1
+    case 108: return source.startsWith('left', start) ? 7 : -1
+    case 114: return source.startsWith('right', start) ? 8 : -1
+    default: return -1
   }
 }
 
 export function mayHaveSameNameNesting(source: string): boolean {
-  const open = new Uint8Array(SLOT_COUNT)
-  const length = source.length
+  let open = 0
   let at = source.indexOf('[')
 
   while (at !== -1) {
@@ -76,18 +57,11 @@ export function mayHaveSameNameNesting(source: string): boolean {
     const closing = source.charCodeAt(cursor) === SLASH
     if (closing) cursor++
 
-    // The name is the whole run of lowercase letters: the regex needs `=` or
-    // `]` right after the name, so a longer run can never match a shorter name.
-    const nameStart = cursor
-    while (cursor < length) {
-      const c = source.charCodeAt(cursor)
-      if (c < LOWER_A || c > LOWER_Z) break
-      cursor++
-    }
-
-    const slot = flattenableSlot(source, nameStart, cursor - nameStart)
+    const tag = flattenableTag(source, cursor)
     let end = -1
-    if (slot !== -1) {
+    if (tag !== -1) {
+      cursor += TAG_LENGTHS[tag]
+      // Checking the delimiter rejects longer names with a matching prefix.
       const next = source.charCodeAt(cursor)
       if (next === CLOSE_BRACKET) end = cursor
       else if (next === EQUALS) {
@@ -102,11 +76,12 @@ export function mayHaveSameNameNesting(source: string): boolean {
       continue
     }
 
+    const mask = TAG_MASKS[tag]
     if (closing) {
-      open[slot] = 0
+      open &= ~mask
     } else {
-      if (open[slot] === 1) return true
-      open[slot] = 1
+      if ((open & mask) !== 0) return true
+      open |= mask
     }
     at = source.indexOf('[', end + 1)
   }

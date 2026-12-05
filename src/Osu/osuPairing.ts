@@ -946,7 +946,7 @@ export function applyOsuPairing(
 
 /** Tags whose pairing is global/cross-family or produces parser side-tables; fall back to full pairing. */
 export const INCREMENTAL_UNSAFE_TAGS: ReadonlySet<string> = new Set([
-  'imagemap', 'code', 'box', 'boxw', 'spoilerbox', 'list', 'quote',
+  'imagemap', 'code', 'box', 'boxw', 'spoilerbox', 'list', 'quote', '*',
 ])
 
 /** Non-dotall lazy tags whose pairing depends on newline positions. */
@@ -1922,7 +1922,7 @@ function sealCountLimited(
     else d.literal(closers[k], pass, 'over-limit', counts)
   }
   if ((listCarriers !== undefined || listHeadItems !== undefined) && tag === 'list' && limit > 0) {
-    findListCarriers(tokens, caseOk, openers.slice(0, limit), listCarriers, listHeadItems)
+    findListCarriers(tokens, index, caseOk, openers.slice(0, limit), listCarriers, listHeadItems)
   }
 }
 
@@ -1941,20 +1941,28 @@ function sealCountLimited(
  */
 function findListCarriers(
   tokens: readonly BBCodeToken[],
+  index: TokenIndex,
   caseOk: Uint8Array,
   sealedOpeners: readonly number[],
   sink: Map<number, OsuListCarrier> | undefined,
   itemSink: Map<number, OsuListCarrier> | undefined,
 ): void {
-  const n = tokens.length
+  const boxes = index.all.get('box') ?? []
+  const spoilerboxes = index.all.get('spoilerbox') ?? []
+  const items = index.openers.get('*')
+  if ((!boxes.length && !spoilerboxes.length) || !items?.length) return
+  // Only these tokens can open/close a box, end a title, or become a carrier.
+  const controls = [...boxes, ...spoilerboxes, ...(index.all.get('list') ?? []), ...items].sort((a, b) => a - b)
+  const n = controls.length
   // Profundidad de cajas SELLADAS antes de cada token. `[box]` desnudo no
   // emite `<div>`; `[box=...]` y `[spoilerbox]` desnudo sí. El `[/box]` de un
   // `[box]` desnudo es sellado igual (strtr), pero sin apertura que cerrar.
   const depth = new Int32Array(n + 1)
   for (let i = 0; i < n; i++) {
-    const t = tokens[i]
+    const token = controls[i]
+    const t = tokens[token]
     let d = depth[i]
-    if (caseOk[i]) {
+    if (caseOk[token]) {
       if (t.kind === 'open') {
         if ((t.tag === 'box' && t.attrs.startsWith('=')) || (t.tag === 'spoilerbox' && t.attrs === '')) d++
       } else if (t.kind === 'close' && (t.tag === 'box' || t.tag === 'spoilerbox')) {
@@ -1965,8 +1973,10 @@ function findListCarriers(
   }
 
   const sealed = new Set(sealedOpeners)
-  for (const o of sealedOpeners) {
-    const open = tokens[o]
+  for (let o = 0; o < n; o++) {
+    const opening = controls[o]
+    if (!sealed.has(opening)) continue
+    const open = tokens[opening]
     if (open.kind !== 'open') continue
     const atDepth = depth[o]
     if (atDepth === 0) continue
@@ -1977,10 +1987,11 @@ function findListCarriers(
     let nestedBefore = -1
     const carriers: number[] = []
     for (let i = o + 1; i < n; i++) {
-      const t = tokens[i]
-      if (firstClose === -1 && t.kind === 'close' && t.tag === 'list' && caseOk[i]) firstClose = i
+      const token = controls[i]
+      const t = tokens[token]
+      if (firstClose === -1 && t.kind === 'close' && t.tag === 'list' && caseOk[token]) firstClose = i
       if (boundary === -1) {
-        if (t.kind === 'close' && caseOk[i] &&
+        if (t.kind === 'close' && caseOk[token] &&
             (t.tag === 'box' || t.tag === 'spoilerbox') && depth[i + 1] < atDepth) {
           boundary = i
           continue
@@ -1991,7 +2002,7 @@ function findListCarriers(
           firstItem = i
           break
         }
-        if (t.kind === 'open' && t.tag === 'list' && sealed.has(i)) {
+        if (t.kind === 'open' && t.tag === 'list' && sealed.has(token)) {
           // Una lista sellada ANIDADA dentro de la cabeza antes del cierre: su
           // propio `<li>` corta el título antes, no la portadora.
           nestedBefore = i
@@ -2005,8 +2016,8 @@ function findListCarriers(
         firstItem = i
         break
       }
-      if (t.kind === 'open' && t.tag === 'list' && sealed.has(i)) carriers.push(i)
-      if (t.kind === 'close' && t.tag === 'list' && caseOk[i] && firstClose !== -1 && firstClose < i) break
+      if (t.kind === 'open' && t.tag === 'list' && sealed.has(token)) carriers.push(token)
+      if (t.kind === 'close' && t.tag === 'list' && caseOk[token] && firstClose !== -1 && firstClose < i) break
     }
 
     if (nestedBefore !== -1 || boundary === -1 || firstItem === -1) continue
@@ -2024,8 +2035,9 @@ function findListCarriers(
       if (sink === undefined || sink.has(tokens[carriers[0]].start)) continue
       sink.set(tokens[carriers[0]].start, carrier)
     } else if (carriers.length === 0) {
-      if (itemSink === undefined || itemSink.has(tokens[firstItem].start)) continue
-      itemSink.set(tokens[firstItem].start, carrier)
+      const itemStart = tokens[controls[firstItem]].start
+      if (itemSink === undefined || itemSink.has(itemStart)) continue
+      itemSink.set(itemStart, carrier)
     }
     // Más de una lista sellada antes del primer ítem: no se inventa una cadena
     // de cuerpos que osu! no publica con esa forma.

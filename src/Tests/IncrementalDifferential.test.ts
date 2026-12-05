@@ -5,6 +5,7 @@ import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { REFERENCE_DOCUMENT } from './referenceDocument'
 import type { RedNode } from '../Syntax/RedNode'
 import { getBlockSplice } from '../Incremental/BlockSplice'
+import { compileResidentSyntax, rememberResidentSyntax, residentSyntaxFor } from '../Syntax/ResidentSyntax'
 
 /**
  * The incremental parser's contract, fuzzed: after every edit, the patched tree
@@ -100,19 +101,25 @@ describe('incremental parser — differential fuzz against full parses', () => {
     const reduced = source.slice(0, at) + source.slice(at + length)
     const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
     const original = model.greenRoot
+    const originalSyntax = compileResidentSyntax(original!)
+    rememberResidentSyntax(model.redRoot!, originalSyntax)
     const kept = model.redRoot!.childAt(1200)!
     const removed = model.redRoot!.childAt(450)!
     model.applyChange({ start: at, end: at + length, text: '' }, 'local', reduced)
     const smaller = model.greenRoot
+    const smallerSyntax = residentSyntaxFor(model.redRoot!)
+    expect(smallerSyntax).toBeDefined()
     for (let i = 0; i < 5; i++) {
       expect(model.replayKnownChange({ start: at, end: at, text: source.slice(at, at + length) }, 'X' + source.slice(1))).toBe(false)
       expect(model.replayKnownChange({ start: at, end: at, text: source.slice(at, at + length) }, source)).toBe(true)
       expect(model.greenRoot).toBe(original)
+      expect(residentSyntaxFor(model.redRoot!)).toBe(originalSyntax)
       expect(model.redRoot!.childAt(450)).toBe(removed)
       expect(model.redRoot!.childAt(1200)).toBe(kept)
       expect(kept.range.start).toBe(paragraph.length * 400)
       expect(model.replayKnownChange({ start: at, end: at + length, text: '' }, reduced)).toBe(true)
       expect(model.greenRoot).toBe(smaller)
+      expect(residentSyntaxFor(model.redRoot!)).toBe(smallerSyntax)
       expect(model.redRoot!.childAt(450)).toBe(kept)
       expect(kept.range.start).toBe(paragraph.length * 150)
     }

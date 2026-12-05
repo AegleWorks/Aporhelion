@@ -60,18 +60,20 @@ export interface Positioned {
   readonly start: number
 }
 
+type PositionedWidth = { readonly start: number; readonly node: Pick<GreenNode, 'width' | 'leadingWidth' | 'trailingWidth'> }
+
 /** Absolute end offset (exclusive). */
-export function endOf(p: Positioned): number {
+export function endOf(p: PositionedWidth): number {
   return p.start + p.node.width
 }
 
 /** The range of the opening delimiter — `[color=#F00]`. */
-export function openRange(p: Positioned): { start: number; end: number } {
+export function openRange(p: PositionedWidth): { start: number; end: number } {
   return { start: p.start, end: p.start + p.node.leadingWidth }
 }
 
 /** The range of the closing delimiter — `[/color]`. */
-export function closeRange(p: Positioned): { start: number; end: number } {
+export function closeRange(p: PositionedWidth): { start: number; end: number } {
   const end = endOf(p)
   return { start: end - p.node.trailingWidth, end }
 }
@@ -96,7 +98,7 @@ export function positionedChildren(p: Positioned): Positioned[] {
  * no-op at best; treating a synthetic close as if it were real is a
  * correctness bug. Rules that move or remove delimiters check this first.
  */
-export function hasBothDelimiters(p: Positioned): boolean {
+export function hasBothDelimiters(p: PositionedWidth): boolean {
   return p.node.leadingWidth > 0 && p.node.trailingWidth > 0
 }
 

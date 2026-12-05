@@ -1,6 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
+import { compileBBCodePages } from '../BBCode/BBCodePages'
 import { OsuSemanticModel } from '../Semantic/osu/OsuSemanticModel'
+import { residentOsuNewlines } from '../Semantic/osu/ResidentOsuNewlines'
+import { compileResidentSyntax } from '../Syntax/ResidentSyntax'
+import { OsuPreviewTree } from '../Osu/OsuPreviewTree'
+import { findMaterializedRed } from '../Syntax/ChildSumTree'
 import type { RedNode } from '../Syntax/RedNode'
 
 /**
@@ -86,5 +91,48 @@ describe('OsuSemanticModel — the reused tree answers like a fresh parse', () =
     expect(facts).toContain('swallowed=false')
     expect(facts).toContain('ghost')
     expect(facts).toContain('claimed=size')
+  })
+
+  it.each([false, true])('projects only the occurrences claimed by a rich title (resident %s)', nativeSyntax => {
+    const source = '[box=[size=85]Title][/size]Lead\n\n' + 'A [b]paragraph[/b] here.\n\n'.repeat(800) + '[/box]'
+    const compiledPages = compileBBCodePages(source, 'osu', { preferNative: true })
+    const root = new BBCodeDocumentModel({ source, dialect: 'osu', compiledPages, nativeSyntax, autoAnalyze: false }).redRoot!
+    const closer = root.findNodeAtOffset(source.indexOf('[/size]') + 1)!
+    const box = root.childAt(0)!
+    const realized = () => {
+      let count = 0
+      findMaterializedRed(box.redTree!, () => { count++; return null })
+      return count
+    }
+    const before = realized()
+    expect(before).toBeLessThan(box.childCount)
+    const semantic = new OsuSemanticModel('osu')
+    expect(semantic.isClaimedByBoxTitle(closer)).toBe(true)
+    expect(semantic.claimedTagOf(closer)).toBe('size')
+    expect(realized()).toBe(before)
+  })
+
+  it.each(['osu', 'miliastry'] as const)('gives the same boundary answers on rows and Red (%s)', dialect => {
+    const unit = SAMPLE + '\r\n[centre][box=t]x[/centre]\n\n[/box]\r\n' +
+      '[list][*]a[box=Title][*]b[/box][/list]\n[notice][b]x[/notice]\n\n[/b][/box]\n\n'
+    const source = unit.repeat(80)
+    const root = dialect === 'osu' ? new OsuPreviewTree({ dialect }).update(source)
+      : new BBCodeDocumentModel({ source, dialect, autoAnalyze: false }).redRoot!
+    const rows = compileResidentSyntax(root.green)!
+    const resident = residentOsuNewlines(rows, source, dialect)
+    const compatibility = new OsuSemanticModel(dialect)
+    let row = 0
+    function compare(node: RedNode): void {
+      const at = row++
+      expect(resident.isGhost(at)).toBe(compatibility.isGhost(node))
+      expect(resident.closingBudget(at)).toBe(compatibility.closingBudget(node))
+      if (node.kind === 'spacing' || node.kind === 'empty_line') {
+        expect(resident.isNewlineSwallowed(at)).toBe(compatibility.isNewlineSwallowed(node))
+        expect(resident.isBareLineBreak(at)).toBe(compatibility.isBareLineBreak(node))
+      }
+      for (const child of node.children) compare(child)
+    }
+    compare(root)
+    expect(row).toBe(rows.rowCount)
   })
 })

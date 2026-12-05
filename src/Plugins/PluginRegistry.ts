@@ -11,6 +11,7 @@
 import type { TagDefinition } from '../Model/TagRegistry'
 import type { Command } from '../Commands/Command'
 import type { Validator } from '../Semantic/SemanticAnalyzer'
+import type { ResidentValidator } from '../Semantic/ResidentValidation'
 import type { LintRule } from '../Linter/Linter'
 import type { RenderHook } from '../RenderPipeline/RenderPipeline'
 import type { CodeFixProvider, CodeFixMeta } from '../Fixes/CodeFixRegistry'
@@ -38,6 +39,8 @@ export interface PluginContribution {
   commands?: Command[]
   /** Semantic validators */
   validators?: Validator[]
+  /** Source diagnostics over occurrence rows, without Red nodes. */
+  residentValidators?: ResidentValidator[]
   /** Lint rules */
   lintRules?: LintRule[]
   /** Code fixes, registered in the CodeFixRegistry by diagnostic code */

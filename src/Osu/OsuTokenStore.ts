@@ -25,7 +25,7 @@
  *    ancestors in the index.
  */
 
-import { scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
+import { scanBBCode, type BBCodeToken, type BBCodeTokenCursor } from '../Lexer/BBCodeLexer'
 import type { SourceReader } from '../Source/EditedText'
 import type { TextChange } from '../Incremental/ChangeTracker'
 import { OsuPageIndex } from './OsuPageIndex'
@@ -47,6 +47,7 @@ const PAGE_TARGET = 1024
 const PAGE_MAX = 2048
 
 const CODE_WORD_RE = /code/i
+const BOX_ATTRIBUTE_RE = /\[(?:box|boxw|spoilerbox)=/
 
 const BODY_SENSITIVE_LINE_TAGS: ReadonlySet<string> = new Set([
   'url', 'email', 'profile', 'youtube', 'heading', 'audio', 'img', 'imagemap',
@@ -55,6 +56,7 @@ const BODY_SENSITIVE_LINE_TAGS: ReadonlySet<string> = new Set([
 const IMG_OPEN_CODE = TAG_TO_OPEN_CODE['img']
 const IMG_CLOSE_CODE = IMG_OPEN_CODE | 1
 const IMG_TAG_BIT = 1 << ((IMG_OPEN_CODE >>> 1) - 1)
+const BOX_TAG_MASK = (1 << ((TAG_TO_OPEN_CODE.box >>> 1) - 1)) | (1 << ((TAG_TO_OPEN_CODE.spoilerbox >>> 1) - 1))
 
 /** Precomputed 31-bit mask of all lazy tag families (bits for `crossesOutMask`/`danglingOpenerMask`). */
 const LAZY_TAG_BITS: Uint8Array = new Uint8Array(64)
@@ -93,6 +95,14 @@ export interface OsuPagedSpliceResult {
   minChangedTok: number
   maxChangedTok: number
   hasCode: boolean
+  listOrder?: { headStart: number; ordered: boolean }
+}
+
+export interface OsuLexWindow {
+  from: number
+  to: number
+  tokens: readonly BBCodeToken[]
+  delta: number
 }
 
 function isNameCharCode(c: number): boolean {
@@ -516,32 +526,26 @@ export class OsuTokenStore {
   }
 
   /** Materialize ONLY `[fromTok, toTok)` of paired tokens with exact absolute byte offsets. */
-  slicePairedTokens(fromTok: number, toTok: number): BBCodeToken[] {
-    const len = toTok - fromTok
-    if (len <= 0) return []
-    const out = new Array<BBCodeToken>(len)
-    let p = this.findPageForTok(fromTok)
-    let local = fromTok - this.pages.offset(p, 'tokens')
-    let w = 0
-    while (w < len) {
-      const page = this.pages.at(p)
-      const paired = page.paired
-      const d = this.pageDelta(p, page)
-      const pLen = paired.length
-      if (d === 0) {
-        while (local < pLen && w < len) {
-          out[w++] = paired[local++]
+  pairedTokenCursor(from: number, to: number): BBCodeTokenCursor {
+    if (from >= to) return { next: () => null }
+    let remaining = to - from
+    let pageIndex = this.findPageForTok(from)
+    let page = this.pages.at(pageIndex)
+    let local = from - this.pages.offset(pageIndex, 'tokens')
+    let delta = this.pageDelta(pageIndex, page)
+    return {
+      next: () => {
+        if (remaining <= 0) return null
+        if (local === page.paired.length) {
+          page = this.pages.at(++pageIndex)
+          delta = this.pageDelta(pageIndex, page)
+          local = 0
         }
-      } else {
-        while (local < pLen && w < len) {
-          const t = paired[local++]
-          out[w++] = { ...t, start: t.start + d, end: t.end + d }
-        }
+        remaining--
+        const token = page.paired[local++]
+        return delta === 0 ? token : { ...token, start: token.start + delta, end: token.end + delta }
       }
-      p++
-      local = 0
     }
-    return out
   }
 
   /** Iterate paired tokens in `[fromTok, toTok)` with zero allocation; stops early if `fn` returns `false`. */
@@ -863,6 +867,7 @@ export class OsuTokenStore {
     oldReader: SourceReader,
     nextReader: SourceReader,
     exactChange?: TextChange,
+    rememberLexWindow?: (window: OsuLexWindow) => void,
   ): OsuPagedSpliceResult | null {
     if (this.hasCode || this.pages.length === 0 || this.totalTokens === 0) return null
 
@@ -905,11 +910,12 @@ export class OsuTokenStore {
     const newWin = nextReader.slice(winStart, winNewEnd)
     if (CODE_WORD_RE.test(newWin)) return null
     if (hasUnclosedFlatAttr(newWin)) return null
-
+    // A literal opener can also toggle the full pairing pass's title scan.
     // Exact bracket-safety check: accepts balanced edits unconditionally AND
     // unbalanced mid-tag typing (`[`, `[b`, `[color=#ff`, `[/b`, `[b]`) whenever
     // no prior unmatched `[` exists and no suffix `]` can be captured.
-    if (!hasBalancedBrackets(oldWin) || !hasBalancedBrackets(newWin)) {
+    const balanced = hasBalancedBrackets(oldWin) && hasBalancedBrackets(newWin)
+    if (!balanced) {
       if (this.hasUnmatchedOpenBefore(tokStart)) return null
       if (
         !(hasOnlyInertUnmatchedOpens(oldWin) && hasOnlyInertUnmatchedOpens(newWin)) &&
@@ -928,18 +934,31 @@ export class OsuTokenStore {
       t.end += winStart
       if ((t.kind === 'open' || t.kind === 'close') && t.tag === 'code') midHasCode = true
     }
+    if (rememberLexWindow && balanced && !midHasCode && !hasUnclosedFlatAttr(oldWin) &&
+      !this.hasUnmatchedOpenBefore(tokStart) &&
+      !(nextReader.charCodeAt(winNewEnd - 1) === 13 && nextReader.charCodeAt(winNewEnd) === 10)) {
+      rememberLexWindow({ from: tokStart, to: tokEnd, tokens: midTokens, delta: deltaByte })
+    }
+    if (BOX_ATTRIBUTE_RE.test(oldWin) !== BOX_ATTRIBUTE_RE.test(newWin)) return null
 
     const oldSliceLen = tokEnd - tokStart
     const midLen = midTokens.length
     const minSlice = Math.min(oldSliceLen, midLen)
+    const editNewEnd = editOldEnd + deltaByte
+    // Lexing normalizes tag spelling. The parser also reads exact delimiters
+    // from the source, so only trim tokens outside the actual text edit.
     let lineHead = 0
-    while (lineHead < minSlice && sameTokenRelative(this.rawAt(tokStart + lineHead), midTokens[lineHead])) {
+    while (lineHead < minSlice && midTokens[lineHead].end <= editStart &&
+      this.tokenEndAt(tokStart + lineHead) <= editStart &&
+      sameTokenRelative(this.rawAt(tokStart + lineHead), midTokens[lineHead])) {
       lineHead++
     }
     let lineTail = 0
     const maxLineTail = minSlice - lineHead
     while (
       lineTail < maxLineTail &&
+      midTokens[midLen - 1 - lineTail].start >= editNewEnd &&
+      this.tokenStartAt(tokEnd - 1 - lineTail) >= editOldEnd &&
       sameTokenRelative(this.rawAt(tokEnd - 1 - lineTail), midTokens[midLen - 1 - lineTail])
     ) {
       lineTail++
@@ -970,11 +989,16 @@ export class OsuTokenStore {
     const effTokEnd = tokEnd - lineTail
     const effMidStart = lineHead
     const effMidLen = midLen - lineHead - lineTail
+    const changedOpener = effTokEnd === effTokStart + 1 && effMidLen === 1
+      ? this.independentOpenerEdit(effTokStart, midTokens[effMidStart], oldReader, nextReader)
+      : undefined
 
     // 3. Validate incremental osu! pairing admissibility BEFORE mutating any page.
+    const independentList = !this.pages.hasTagMask(BOX_TAG_MASK) && !dirtyTags.has('box') && !dirtyTags.has('spoilerbox')
     for (const tag of dirtyTags) {
-      if (INCREMENTAL_UNSAFE_TAGS.has(tag)) return null
+      if (tag === changedOpener) continue
       if (this.hasTitleTags && TITLE_UNIT_TAG_SET.has(tag)) return null
+      if (INCREMENTAL_UNSAFE_TAGS.has(tag) && tag !== 'quote' && !((tag === 'list' || tag === '*') && independentList)) return null
     }
     const im = this.imagemapRanges
     for (let k = 0; k < im.length; k += 2) {
@@ -985,7 +1009,7 @@ export class OsuTokenStore {
     const tagsToRun: string[] = []
     let needImg = dirtyTags.has('img')
     for (const tag of dirtyTags) {
-      if (tag === 'img') continue
+      if (tag === 'img' || tag === changedOpener) continue
       const fam = OSU_FAMILY[tag]
       if (!fam || fam.kind === 'neverSeal') continue
       tagsToRun.push(tag)
@@ -1039,7 +1063,14 @@ export class OsuTokenStore {
     for (let k = 0; k < tagsToRun.length; k++) {
       const tag = tagsToRun[k]
       const family = OSU_FAMILY[tag]
-      if (!family || family.kind !== 'lazy') continue
+      if (!family) continue
+      if (family.kind === 'countLimited') {
+        const result = this.sealCountLimitedPages(tag, family.openerValid, nextReader)
+        minChangedTok = Math.min(minChangedTok, result.minChanged)
+        maxChangedTok = Math.max(maxChangedTok, result.maxChanged)
+        continue
+      }
+      if (family.kind !== 'lazy') continue
 
       const openCode = TAG_TO_OPEN_CODE[tag]
       const closeCode = openCode | 1
@@ -1112,7 +1143,97 @@ export class OsuTokenStore {
     }
 
     this.hasCode = midHasCode
-    return { minChangedTok, maxChangedTok, hasCode: midHasCode }
+    const list = changedOpener === 'list' ? midTokens[effMidStart] : undefined
+    return { minChangedTok, maxChangedTok, hasCode: midHasCode, listOrder: list?.kind === 'open'
+      ? { headStart: list.start, ordered: list.attrs !== '' } : undefined }
+  }
+
+  /** Quote and box-free list budgets depend only on the rank of their own tokens. */
+  private sealCountLimitedPages(tag: string, openerValid: (attrs: string) => boolean, source: SourceReader) {
+    const open = TAG_TO_OPEN_CODE[tag]
+    const close = open | 1
+    const mask = 1 << ((open >>> 1) - 1)
+    const imageRanges = this.imagemapRanges
+    const candidates: { page: OsuTokenPage; slot: number; index: number; delta: number; rank: number }[] = []
+    let openers = 0
+    let closers = 0
+    let image = 0
+    this.pages.forEachTagged(mask, (page, tokens, bytes) => {
+      const delta = bytes - page.byteOrigin
+      for (let slot = 0; slot < page.tagCodes.length; slot++) {
+        const code = page.tagCodes[slot]
+        if (code !== open && code !== close) continue
+        const index = tokens + slot
+        while (image < imageRanges.length && imageRanges[image + 1] <= index) image += 2
+        if (image < imageRanges.length && imageRanges[image] < index) continue
+        const token = page.raw[slot]
+        let rank = Infinity
+        if (page.caseOk[slot]) {
+          if (token.kind === 'open' && openerValid(token.attrs)) rank = openers++
+          else if (token.kind === 'close') rank = closers++
+        }
+        candidates.push({ page, slot, index, delta, rank })
+      }
+    })
+    const limit = Math.min(openers, closers)
+    let minChanged = Infinity
+    let maxChanged = 0
+    for (const { page, slot, index, delta, rank } of candidates) {
+      const forced = rank >= limit ? 1 : 0
+      if (page.forced[slot] === forced) continue
+      page.forced[slot] = forced
+      const raw = page.raw[slot]
+      page.paired[slot] = forced ? {
+        kind: 'text', value: source.slice(raw.start + delta, raw.end + delta), start: raw.start, end: raw.end,
+      } : raw
+      minChanged = Math.min(minChanged, index)
+      maxChanged = Math.max(maxChanged, index + 1)
+    }
+    return { minChanged, maxChanged }
+  }
+
+  /** Materialize the globally paired pass's raw input without scanning unchanged text. */
+  rawTokensWithEdit(edit: OsuLexWindow): BBCodeToken[] {
+    const tokens = new Array<BBCodeToken>(this.totalTokens - (edit.to - edit.from) + edit.tokens.length)
+    let write = 0
+    const copy = (from: number, to: number, shift: number) => {
+      if (to <= from) return
+      let pageIndex = this.findPageForTok(from)
+      let slot = from - this.pages.offset(pageIndex, 'tokens')
+      while (from < to) {
+        const page = this.pages.at(pageIndex)
+        const delta = this.pageDelta(pageIndex, page) + shift
+        const limit = Math.min(page.raw.length, slot + to - from)
+        while (slot < limit) {
+          const tok = page.raw[slot++]
+          tokens[write++] = delta === 0 ? tok : { ...tok, start: tok.start + delta, end: tok.end + delta }
+          from++
+        }
+        pageIndex++
+        slot = 0
+      }
+    }
+    copy(0, edit.from, 0)
+    for (const token of edit.tokens) tokens[write++] = token
+    copy(edit.to, this.totalTokens, edit.delta)
+    return tokens
+  }
+
+  /** These changes preserve every opener/closer decision, including the
+   * count-limited budget. The existing opener must already be sealed. */
+  private independentOpenerEdit(index: number, next: BBCodeToken, oldSource: SourceReader, newSource: SourceReader): string | undefined {
+    const old = this.rawAt(index)
+    if (old.kind !== 'open' || next.kind !== 'open' || old.tag !== next.tag) return
+    if (next.tag === 'box') {
+      if (!/^=[^\[\]\r\n]*$/.test(old.attrs) || !/^=[^\[\]\r\n]*$/.test(next.attrs)) return
+    } else if (next.tag === 'list') {
+      if (!/^(?:=[1a])?$/.test(old.attrs) || !/^(?:=[1a])?$/.test(next.attrs)) return
+    } else return
+    const start = this.tokenStartAt(index)
+    if (next.start !== start || oldSource.slice(start, this.tokenEndAt(index)) !== `[${old.tag}${old.attrs}]` ||
+      newSource.slice(next.start, next.end) !== `[${next.tag}${next.attrs}]`) return
+    const page = this.findPageForTok(index)
+    if (this.pages.at(page).paired[index - this.pages.offset(page, 'tokens')].kind === 'open') return next.tag
   }
 
   private rawAt(globalIdx: number): BBCodeToken {
@@ -1891,14 +2012,17 @@ export class OsuTokenStore {
 
   /**
    * Compute `[minChangedTok, maxChangedTok)` in `nextStore` by comparing paired
-   * tokens from both ends against `prevStore`. Runs in O(changed + common prefix/suffix)
+   * tokens from both ends against `prevStore`, outside the exact text edit.
+   * Runs in O(changed + common prefix/suffix)
    * without materializing flat arrays — lets even full global osu re-pairs
    * (e.g. `[box]`/`[/box]`/`[quote]`/`[list]`) reuse 99.9% of untouched GreenNodes!
    */
-  static findChangedTokenSpan(prevStore: OsuTokenStore, nextStore: OsuTokenStore): [number, number] {
+  static findChangedTokenSpan(
+    prevStore: OsuTokenStore, nextStore: OsuTokenStore, [start, oldEnd, newEnd]: readonly [number, number, number],
+  ): [number, number] {
     const oldLen = prevStore.totalTokens
     const newLen = nextStore.totalTokens
-    const minLen = Math.min(oldLen, newLen)
+    const maxHead = Math.min(prevStore.findFirstTokenAfterByte(start), nextStore.findFirstTokenAfterByte(start))
 
     // Walk forward page-by-page.
     let head = 0
@@ -1908,12 +2032,12 @@ export class OsuTokenStore {
     let nl = 0
     const oPages = prevStore.pages
     const nPages = nextStore.pages
-    while (head < minLen) {
+    while (head < maxHead) {
       const oArr = oPages.at(op).paired
       const nArr = nPages.at(np).paired
       const oRem = oArr.length - ol
       const nRem = nArr.length - nl
-      const step = Math.min(oRem, nRem, minLen - head)
+      const step = Math.min(oRem, nRem, maxHead - head)
       let matched = 0
       while (matched < step && sameTokenRelative(oArr[ol + matched], nArr[nl + matched])) {
         matched++
@@ -1928,7 +2052,10 @@ export class OsuTokenStore {
 
     // Walk backward page-by-page.
     let tail = 0
-    const maxTail = minLen - head
+    const maxTail = Math.min(
+      oldLen - Math.max(head, prevStore.findTokenAtByteStart(oldEnd)),
+      newLen - Math.max(head, nextStore.findTokenAtByteStart(newEnd)),
+    )
     if (maxTail > 0 && oPages.length > 0 && nPages.length > 0) {
       let bop = oPages.length - 1
       let bol = oPages.at(bop).paired.length - 1

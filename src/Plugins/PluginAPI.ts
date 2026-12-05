@@ -16,6 +16,7 @@ import { registerCodeFix } from '../Fixes/CodeFixRegistry'
 import { registerRefactoring, unregisterRefactoring } from '../Fixes/RefactoringRegistry'
 import { RenderPipeline, type RenderHook } from '../RenderPipeline/RenderPipeline'
 import { PluginRegistry, type PluginManifest, type PluginContribution } from './PluginRegistry'
+import { residentNodesOfKind, type ResidentSpan } from '../Syntax/ResidentSyntax'
 
 export class PluginAPI {
   readonly model: DocumentModel
@@ -32,6 +33,7 @@ export class PluginAPI {
    * the same code) with it.
    */
   private readonly codeFixDisposers = new Map<string, (() => void)[]>()
+  private readonly residentValidatorDisposers = new Map<string, (() => void)[]>()
   /**
    * The `<style>` elements this API injected per plugin, so unregistering can
    * remove exactly its own. A plugin that ships CSS in two registrations would
@@ -47,6 +49,12 @@ export class PluginAPI {
     this.linter = new Linter()
     this.renderer = new RenderPipeline()
     this.plugins = new PluginRegistry()
+  }
+
+  /** Query occurrences in the current parser revision, without creating Red children. */
+  findSyntaxOccurrences(kind: string): readonly ResidentSpan[] | undefined {
+    const revision = this.model.captureResidentRevision()
+    return revision && residentNodesOfKind(revision.syntax, kind)
   }
 
   /**
@@ -108,6 +116,10 @@ export class PluginAPI {
         this.semantic.register(v)
       }
     }
+    if (contributions.residentValidators) {
+      this.residentValidatorDisposers.set(manifest.name,
+        contributions.residentValidators.map(rule => this.semantic.registerResident(rule)))
+    }
 
     if (contributions.lintRules) {
       for (const rule of contributions.lintRules) {
@@ -162,6 +174,8 @@ export class PluginAPI {
         this.semantic.unregister(v.code)
       }
     }
+    for (const dispose of this.residentValidatorDisposers.get(name) ?? []) dispose()
+    this.residentValidatorDisposers.delete(name)
     if (plugin.contributions.lintRules) {
       for (const rule of plugin.contributions.lintRules) {
         this.linter.unregister(rule.code)

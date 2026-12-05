@@ -15,9 +15,12 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { GreenNodePool, internGreenLeaf } from '../Syntax/GreenNodePool'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { parseBBCode } from '../BBCode/Parser'
-import { GreenNode } from '../Syntax/GreenNode'
+import { GreenNode, GREEN_FLAG_HAS_SAME_NAME_NEST, GREEN_FLAG_NON_CANONICAL_EXPORT } from '../Syntax/GreenNode'
+import { withChildrenSpliced } from '../Syntax/greenEdit'
+import { frameIndex } from '../BBCode/FrameCheckpoints'
 import { greenToRedNode } from '../BBCode/BBCodeToGreenNode'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
+import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { TagRegistry } from '../Model/TagRegistry'
 import type { RedNode } from '../Syntax/RedNode'
 
@@ -128,6 +131,57 @@ describe('GreenNodePool — structural sharing', () => {
     expect(plain.distinct).toBe(plain.reachable)      // nothing shared
     expect(leaves.distinct).toBeLessThan(plain.distinct)
     expect(full.distinct).toBeLessThan(leaves.distinct) // internal nodes too
+  })
+
+  it.each([undefined, 'leaves', 'full'] as const)('keeps nested export and occurrence identity with interning %s', interning => {
+    const source = '[b]Hola[/b]\n[b][b]Hola[/b][/b]'
+    const model = new BBCodeDocumentModel({ source, interning, autoAnalyze: false })
+    const root = model.redRoot!
+    const bold: RedNode[] = []
+    const visit = (node: RedNode) => {
+      if (node.kind === 'bold') bold.push(node)
+      node.children.forEach(visit)
+    }
+    visit(root)
+    const [first, outer, inner] = bold
+
+    expect(first.green.syntaxFlags).toBe(inner.green.syntaxFlags)
+    expect(inner.green.syntaxFlags & GREEN_FLAG_HAS_SAME_NAME_NEST).toBe(0)
+    expect(outer.green.syntaxFlags & GREEN_FLAG_HAS_SAME_NAME_NEST).not.toBe(0)
+    if (interning === 'full') expect(inner.green).toBe(first.green)
+    expect(first.id).not.toBe(inner.id)
+    expect(first.range.start).not.toBe(inner.range.start)
+
+    const exporter = new BBCodeExporter(model.tagRegistry, 'osu')
+    expect(exporter.export(root, { source })).toBe('[b]Hola[/b]\n[b]Hola[/b]')
+    expect(exporter.export(root)).toBe('[b]Hola[/b]\n[b]Hola[/b]')
+    expect(exporter.export(root, { source })).toBe('[b]Hola[/b]\n[b]Hola[/b]')
+  })
+
+  it('keeps exact-spelling export facts when sharing the syntax', () => {
+    const source = '[B]x[/B][b]x[/b]'
+    const model = new BBCodeDocumentModel({ source, interning: 'full', autoAnalyze: false })
+    const [uppercase, lowercase] = model.greenRoot!.childAt(0)!.children
+    expect(uppercase.syntaxFlags & GREEN_FLAG_NON_CANONICAL_EXPORT).not.toBe(0)
+    expect(lowercase.syntaxFlags & GREEN_FLAG_NON_CANONICAL_EXPORT).toBe(0)
+    expect(new BBCodeExporter(model.tagRegistry).export(model.redRoot!, { source })).toBe('[b]x[/b][b]x[/b]')
+  })
+
+  it('isolates checkpoint storage between equivalent occurrences', () => {
+    const block = `[centre]${'text\n'.repeat(120)}[/centre]`
+    const root = parseBBCode(block + block, { interner: GreenNodePool.create('full'), frameCheckpoints: true })
+    const [first, second] = root.children
+    expect(sameShape(first, second)).toBe(true)
+    expect(frameIndex(first)).toBeDefined()
+    expect(frameIndex(second)).toBeDefined()
+    expect(frameIndex(first)).not.toBe(frameIndex(second))
+  })
+
+  it('recomputes same-name nesting when a structural splice removes the inner tag', () => {
+    const outer = parseBBCode('[b][b]x[/b][/b]', { normalizeParagraphs: false }).childAt(0)!
+    const flat = withChildrenSpliced(outer, 0, 1, outer.childAt(0)!.children)
+    expect(outer.syntaxFlags & GREEN_FLAG_HAS_SAME_NAME_NEST).not.toBe(0)
+    expect(flat.syntaxFlags & GREEN_FLAG_HAS_SAME_NAME_NEST).toBe(0)
   })
 
   it('is off by default on the document model', () => {

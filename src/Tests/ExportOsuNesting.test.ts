@@ -278,6 +278,23 @@ describe('SemanticAnalyzer — osu-unsupported-nesting', () => {
     expect(diagnosticsFor('[size=150]A[size=100]B[/size]C[/size]D')).toHaveLength(0)
   })
 
+  it('preserves same-kind warning ranges and occurrence links with resident rows', () => {
+    const unit = '[notice]A[notice]B[/notice]C[/notice]\n' +
+      '[size=150]A[size=33]B[/size]C[/size]\n' +
+      '[size="150"]A[size=33]B[/size]C[/size]\n' +
+      '[size=150]A[size=50]B[/size]C[/size]\n\n'
+    const source = unit.repeat(180)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    expect(model.captureResidentRevision()).toBeDefined()
+    const items = model.analyze().diagnostics.items.filter(item => item.code === 'osu-unsupported-nesting')
+    const compare = ({ range, message, nodeKind }: typeof items[number]) => ({ range, message, nodeKind })
+    expect(items.map(compare)).toEqual(diagnosticsFor(source).map(compare))
+    expect(items.length).toBeGreaterThan(360)
+    for (const { nodeId, range } of items) {
+      expect(nodeId && model.findNode(nodeId)?.range.start).toBe(range?.start)
+    }
+  })
+
   it('does not fire for kinds the export already fixes (bold, color)', () => {
     expect(diagnosticsFor('[b]A[b]B[/b]C[/b]D')).toHaveLength(0)
     expect(diagnosticsFor('[color=red]A[color=blue]B[/color]C[/color]D')).toHaveLength(0)

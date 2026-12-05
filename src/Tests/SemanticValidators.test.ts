@@ -166,6 +166,21 @@ describe('SemanticAnalyzer — built-in validators', () => {
     expect(op.newText).toContain('Hello')
     expect(op.newText).toContain('[gradient=')
   })
+
+  it('keeps gradient ranges and replacements byte-identical across a resident edit', () => {
+    const run = '[color=#FF0000]H[/color][color=#CC0022]e[/color][color=#990044]l[/color][color=#660066]l[/color][color=#330088]o[/color]'
+    const source = (run + '!').repeat(200)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    expect(model.captureResidentRevision()).toBeDefined()
+    const findings = (doc: BBCodeDocumentModel) => doc.analyze().diagnostics.items
+      .filter(d => d.code === 'collapsible-gradient').map(({ range, data }) => ({ range, data }))
+    expect(findings(model)).toHaveLength(200)
+    const start = source.indexOf('H[/color]')
+    const change = { start, end: start + 1, text: '💜' }
+    model.applyChange(change)
+    const restored = new BBCodeDocumentModel({ source: model.source, incremental: false, autoAnalyze: false })
+    expect(findings(model)).toEqual(findings(restored))
+  })
 })
 
 describe('structural findings point at the opening tag', () => {

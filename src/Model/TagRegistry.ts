@@ -38,7 +38,7 @@ export interface TagHandlerContext {
    * style of the segment it falls in, keeping every tag they carry. Returns
    * `null` when the segments do not line up with the children's text.
    */
-  paintChildren?: (node: RedNode, segments: StyledSegment[]) => string | null
+  paintChildren?: (node: RedNode, segments: StyledSegment[], text?: string) => string | null
 }
 
 export interface TagDefinition {
@@ -152,8 +152,7 @@ function effectParamsOf(node: RedNode): { params: EffectParams; span: EffectSpan
   }
 }
 
-function effectSegments(node: RedNode, kind: EffectKind): StyledSegment[] {
-  const text = extractTextContent(node)
+function effectSegments(node: RedNode, kind: EffectKind, text = extractTextContent(node)): StyledSegment[] {
   if (!text) return []
   const { params, span } = effectParamsOf(node)
   return evaluateEffect(text, kind, params, span)
@@ -170,7 +169,7 @@ function effectSegments(node: RedNode, kind: EffectKind): StyledSegment[] {
  * tag is already ordinary text to the parser this output is pasted into.
  * Escaping it was the only thing making the export differ from the preview.
  */
-function segmentsToBBCode(segments: StyledSegment[]): string {
+export function segmentsToBBCode(segments: StyledSegment[]): string {
   let out = ''
   for (const s of segments) {
     if (s.color !== undefined) out += `[color=${s.color}]${s.text}[/color]`
@@ -199,10 +198,11 @@ function hasFormattedDescendant(node: RedNode): boolean {
  * those tags survive the expansion.
  */
 function effectToBBCode(ctx: TagHandlerContext, kind: EffectKind): string {
-  const segments = effectSegments(ctx.node, kind)
+  const text = extractTextContent(ctx.node)
+  const segments = effectSegments(ctx.node, kind, text)
   if (segments.length === 0) return ctx.visitChildren(ctx.node)
   if (ctx.paintChildren && hasFormattedDescendant(ctx.node)) {
-    const painted = ctx.paintChildren(ctx.node, segments)
+    const painted = ctx.paintChildren(ctx.node, segments, text)
     if (painted !== null) return painted
   }
   return segmentsToBBCode(segments)

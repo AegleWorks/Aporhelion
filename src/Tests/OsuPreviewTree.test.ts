@@ -3,12 +3,14 @@ import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import type { BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
+import { parseNativeBBCode } from '../BBCode/NativeBBCodeSyntax'
 import { OsuPreviewTree } from '../Osu/OsuPreviewTree'
 import { EditedText } from '../Source/EditedText'
 import { patchBlocksInto } from '../Visitors/BlockPatcher'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import type { RedNode } from '../Syntax/RedNode'
 import { checkRedTree } from '../Syntax/redTreeInvariants'
+import { compileNativeResidentSyntax, compileResidentSyntax, residentNodeChain, residentSyntaxFor } from '../Syntax/ResidentSyntax'
 
 /**
  * `OsuPreviewTree` rebuilds the osu! preview tree with a FULL osu parse and
@@ -268,6 +270,211 @@ describe('OsuPreviewTree @ 547 KB — every rebuild after a local edit is window
 })
 
 describe('OsuPreviewTree — hyper-speed paged pairing, nested leaf, and DOM parity', () => {
+  it.each([false, true])('matches directly emitted rows, live preview and the full parser on crossed osu! tags (cold projection %s)', nativeColdProjection => {
+    const source = ('[centre][box=a]x[/centre]y[/box]\r\n' +
+      '[notice]x[centre]y[/notice]z[/centre]\n' +
+      '[list][*][i]😀[*]second[/i][/list][/list]\n\n').repeat(100)
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true, nativeColdProjection })
+    const root = tree.update(source)
+    const full = fullOsuRoot(source, 'osu')
+    const resident = residentSyntaxFor(root)!
+    const native = parseNativeBBCode(source, { dialect: 'osu', pairing: 'osu' })
+    const direct = compileNativeResidentSyntax(native.arena, native.root)
+    const reference = compileResidentSyntax(full.green)
+    expect(resident.rowCount).toBe(reference.rowCount)
+    expect(direct.rowCount).toBe(reference.rowCount)
+    expect(dump(root)).toBe(dump(full))
+    for (let offset = 0; offset < source.length; offset += 13) {
+      const spans = residentNodeChain(reference, offset)
+      expect(residentNodeChain(resident, offset)).toEqual(spans)
+      expect(residentNodeChain(direct, offset)).toEqual(spans)
+    }
+    const renderer = new HTMLRenderer({ dialect: 'osu', theme: 'osu' })
+    const clean = (html: string) => html.replace(/ data-node-id="[^"]*"/g, '')
+    expect(clean(renderer.render(root))).toBe(clean(renderer.render(full)))
+  })
+
+  it('retains resident pages inside a document consisting of a single wide osu! box', () => {
+    const line = 'Row 😀 [b]Same[/b] tail\r\n'
+    const source = '[box=Title]\r\n' + line.repeat(2600) + '[/box]'
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const initial = tree.update(source)
+    expect(initial.childCount).toBe(1)
+    const before = residentSyntaxFor(initial)!
+    const start = source.indexOf('Same') + line.length * 1300
+    const tail = source.lastIndexOf('Same')
+    const tailId = initial.findNodeAtOffset(tail + 1)!.id
+    const tagged = '[i]Same[/i]'
+    const apply = (end: number, text: string, delta: number) => {
+      const root = tree.applyChange({ start, end, text })
+      const syntax = residentSyntaxFor(root)!
+      const full = fullOsuRoot(tree.source!, 'osu')
+      expect(dump(root)).toBe(dump(full))
+      expect(tree.lastStats?.reparseWindow?.end).toBeLessThan(start + 256)
+      expect(syntax.pages.at(-1)!.page).toBe(before.pages.at(-1)!.page)
+      expect(root.findNodeAtOffset(tail + delta + 1)!.id).toBe(tailId)
+      const expected = compileResidentSyntax(full.green)
+      for (let i = 0; i < tree.source!.length; i += 17) {
+        expect(residentNodeChain(syntax, i)).toEqual(residentNodeChain(expected, i))
+      }
+    }
+    apply(start + 4, tagged, tagged.length - 4)
+    apply(start + tagged.length, 'Same', 0)
+    expect(tree.source).toBe(source)
+  })
+
+  it('extends the dirty span when the global quote budget changes, then retains the converged suffix', () => {
+    const lead = '[notice]Start[/notice]\n\n[quote]' + 'Earlier text 😀\n'.repeat(600)
+    const tail = '\n\n[notice]Untouched [b]control[/b][/notice]'.repeat(650)
+    const source = lead + '[quote]Second[/quote]' + tail
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const initial = tree.update(source)
+    const before = residentSyntaxFor(initial)!
+    const insert = '[/quote]\n\n'
+    const reader = EditedText.replace(EditedText.from(source), lead.length, lead.length, insert) as EditedText
+    const root = tree.applyChange({ start: lead.length, end: lead.length, text: insert }, reader)
+    const resident = residentSyntaxFor(root)!
+    const full = fullOsuRoot(reader.toString(), 'osu')
+    expect(dump(root)).toBe(dump(full))
+    const window = tree.lastStats?.reparseWindow
+    expect(window?.start).toBeLessThan(lead.length - 9000)
+    expect(window?.end).toBeLessThan(lead.length + 200)
+    expect(resident.pages.at(-1)!.page).toBe(before.pages.at(-1)!.page)
+    const reference = compileResidentSyntax(full.green)
+    for (const offset of [31, lead.length - 1, lead.length + insert.length, reader.length - 10]) {
+      expect(residentNodeChain(resident, offset)).toEqual(residentNodeChain(reference, offset))
+    }
+  })
+
+  it.each([
+    { label: 'an ancestor closer in a title', fragment: '[centre][box=T[/centre]]Body[/box]', from: '[/centre]', to: '[/right]', reaches: 'Body' },
+    { label: 'a carrier in the next box', fragment: '[box=a][list][/box][box=b][list]\n[*]Body[/list][list]\n[*]End[/list][/box]', from: '[list]', to: '[list=1]', reaches: '[*]Body' },
+    { label: 'a synthetic list after the box', fragment: '[box=a][list]\nTitle\n[/box]\n\n[*]Body\n[*]End[/list]', from: '[list]', to: '[list=a]', reaches: '[*]Body' },
+  ])('keeps the resident suffix after reparsing $label', ({ fragment, from, to, reaches }) => {
+    const prefix = '[notice]First[/notice]\n\n'
+    const tail = '\n\n[notice]Untouched [b]control[/b][/notice]'.repeat(650)
+    const source = prefix + fragment + tail
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const initial = tree.update(source)
+    const resident = residentSyntaxFor(initial)!
+    const start = prefix.length + fragment.indexOf(from)
+    const distant = source.lastIndexOf('control') + 3
+    const id = initial.findNodeAtOffset(distant)!.id
+    for (const [remove, insert] of [[from, to], [to, from]]) {
+      const next = tree.applyChange({ start, end: start + remove.length, text: insert })
+      if (from === '[list]' && tree.sourceReader instanceof EditedText && process.env.QUASAR_VALIDATE_TREES !== '1') {
+        expect(tree.sourceReader.isMaterialized).toBe(false)
+      }
+      const full = fullOsuRoot(tree.source!, 'osu')
+      expect(dump(next)).toBe(dump(full))
+      const window = tree.lastStats?.reparseWindow
+      expect(window?.start).toBeLessThanOrEqual(start)
+      expect(window?.end).toBeGreaterThan(tree.source!.indexOf(reaches))
+      expect(window?.end).toBeLessThan(prefix.length + fragment.length + 200)
+      expect(residentSyntaxFor(next)!.pages.at(-1)!.page).toBe(resident.pages.at(-1)!.page)
+      expect(next.findNodeAtOffset(distant + tree.source!.length - source.length)!.id).toBe(id)
+    }
+    expect(tree.source).toBe(source)
+  })
+
+  it('renames a simple box while retaining pairing pages for a crossed title elsewhere', () => {
+    const source = '[box=Old]Body[/box]\n\n[centre][box=T[/centre]]Crossed[/box]\n\n' +
+      '[notice]Untouched[/notice]\n\n'.repeat(600)
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const before = residentSyntaxFor(tree.update(source))!
+    const start = source.indexOf('Old')
+    const reader = EditedText.replace(EditedText.from(source), start, start + 3, 'New title') as EditedText
+    const root = tree.applyChange({ start, end: start + 3, text: 'New title' }, reader)
+    if (process.env.QUASAR_VALIDATE_TREES !== '1') expect(reader.isMaterialized).toBe(false)
+    expect(dump(root)).toBe(dump(fullOsuRoot(reader.toString(), 'osu')))
+    expect(residentSyntaxFor(root)!.pages.at(-1)!.page).toBe(before.pages.at(-1)!.page)
+  })
+
+  it.each(['quote', 'list'])('changes the global %s budget using only matching token pages', tag => {
+    const startTag = `[${tag}]`
+    const endTag = `[/${tag}]`
+    const lead = tag === 'list' ? '[*]First' : 'First'
+    const source = startTag + lead + '\n\n' + 'Far [b]text[/b]\n\n'.repeat(1300)
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    tree.updateReader(EditedText.from(source))
+    const start = source.length
+    const change = { start, end: start, text: endTag }
+    const next = EditedText.replace(tree.sourceReader!, start, start, endTag) as EditedText
+    const root = tree.applyChange(change, next)
+    const reference = fullOsuRoot(source + endTag, 'osu')
+    expect(tree.lastStats?.globalPairingLex).toBeUndefined()
+    expect(dump(root)).toBe(dump(reference))
+    expect(root.childAt(0)?.kind).toBe(tag)
+    const distant = source.lastIndexOf('text')
+    const fromRows = residentNodeChain(residentSyntaxFor(root)!, distant)
+    expect(fromRows).toBeDefined()
+    expect(fromRows).toEqual(residentNodeChain(compileResidentSyntax(reference.green), distant))
+  })
+
+  it('invalidates an unchanged title opener when a distant closer loses its seal', () => {
+    const prefix = '[notice]First[/notice]\n\n'
+    const fragment = '[centre][box=X[/centre][centre]]Body[/box][/centre]'
+    const tail = '\n\n[notice]Untouched[/notice]'.repeat(650)
+    const source = prefix + fragment + tail
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const before = residentSyntaxFor(tree.update(source))!
+    const start = prefix.length + fragment.lastIndexOf('[/centre]')
+    const root = tree.applyChange({ start, end: start + '[/centre]'.length, text: '' })
+    expect(dump(root)).toBe(dump(fullOsuRoot(tree.source!, 'osu')))
+    expect(tree.lastStats?.globalPairingLex).toBe('window')
+    expect(tree.lastStats?.reparseWindow?.start).toBeLessThanOrEqual(source.indexOf('[box='))
+    expect(residentSyntaxFor(root)!.pages.at(-1)!.page).toBe(before.pages.at(-1)!.page)
+  })
+
+  it('reuses token pages for an unrelated edit and rebases both kinds of cross-block events', () => {
+    const line = 'Row [b]Same[/b] tail\n'
+    const prefix = '[box=Wide]\n' + line.repeat(900) + '[/box]\n\n'
+    const crossedTitle = '[centre][box=T[/centre]]Body[/box]'
+    const crossedList = '[box=a][list][/box]\n[*]Body\n[*]End[/list]'
+    const source = prefix + crossedTitle + '\n\n' + crossedList + '\n\n[notice]Last[/notice]'
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const before = residentSyntaxFor(tree.updateReader(EditedText.from(source)))!
+    const start = source.indexOf('Same') + line.length * 440
+    const brace = '[i]Same[/i]'
+    const next = EditedText.replace(tree.sourceReader!, start, start + 4, brace) as EditedText
+    const root = tree.applyChange({ start, end: start + 4, text: brace }, next)
+    if (process.env.QUASAR_VALIDATE_TREES !== '1') expect(next.isMaterialized).toBe(false)
+    expect(tree.lastStats?.reparseWindow?.end).toBeLessThan(start + 256)
+    const retained = residentSyntaxFor(root)!
+    expect(retained.pages.at(-1)!.page).toBe(before.pages.at(-1)!.page)
+    expect(dump(root)).toBe(dump(fullOsuRoot(tree.source!, 'osu')))
+    const changedSource = tree.source!
+    const list = changedSource.indexOf('[list]')
+    const editedAgain = tree.applyChange({ start: list, end: list + '[list]'.length, text: '[list=1]' })
+    expect(dump(editedAgain)).toBe(dump(fullOsuRoot(tree.source!, 'osu')))
+  })
+
+  it('rebuilds the suffix when a new cross-box list leaves a different auto-close state', () => {
+    const source = '[notice]First[/notice]\n\n[box=a][list]Title[/box]\n\nBody[/list]' +
+      '\n\n[notice]Untouched[/notice]'.repeat(650)
+    const tree = new OsuPreviewTree({ dialect: 'osu', residentSyntax: true })
+    const before = residentSyntaxFor(tree.update(source))!
+    const start = source.indexOf('Body')
+    const root = tree.applyChange({ start, end: start, text: '[*]' })
+    expect(dump(root)).toBe(dump(fullOsuRoot(tree.source!, 'osu')))
+    expect(tree.lastStats?.globalPairingLex).toBe('window')
+    expect(root.children.find(node => node.kind === 'list')?.green.leadingWidth).toBe(0)
+    expect(tree.lastStats?.reparseWindow).toBeUndefined()
+    expect(residentSyntaxFor(root)!.pages.at(-1)!.page).not.toBe(before.pages.at(-1)!.page)
+  })
+
+  it.each(['', '[code]force full pairing[/code]\n\n'])('keeps exact spelling when tokens normalize it (%s)', prefix => {
+    const before = '[notatag =one]'
+    const after = '[notatag=one ]'
+    const source = prefix + '[box=Title]left ' + before + ' right[/box]\n\n[notice]Tail[/notice]'
+    const tree = new OsuPreviewTree({ dialect: 'osu' })
+    tree.update(source)
+    const start = source.indexOf(before)
+    const root = tree.applyChange({ start, end: start + before.length, text: after })
+    expect(dump(root)).toBe(dump(fullOsuRoot(source.replace(before, after), 'osu')))
+    expect(root.findNodeAtOffset(start + 1)?.text).toBe(after)
+  })
+
   it('patches prose inside attributed [url=...] in place via nested-text-leaf while rejecting bare [url]', () => {
     const renderer = new HTMLRenderer({ dialect: 'osu', theme: 'osu', lineHandles: true, textLeafIds: true })
     const lines = Array.from({ length: 40 }, (_, i) =>

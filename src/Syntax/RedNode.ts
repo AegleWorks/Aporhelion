@@ -50,6 +50,23 @@ export const NO_METADATA: NodeMetadata = Object.freeze({}) as NodeMetadata
  * Green-backed passthroughs in `BBCodeExporter`.
  */
 const mutatedRedTrees = new WeakSet<RedNode>()
+interface RedOccurrenceIds {
+  idOf(node: RedNode): NodeId | undefined
+  find(id: NodeId): RedNode | null
+}
+const occurrenceIds = new WeakMap<RedNode, RedOccurrenceIds>()
+let hasOccurrenceIds = false
+
+/** Red is a compatibility view of the same markers used by the resident preview. */
+export function bindRedOccurrenceIds(root: RedNode, ids: RedOccurrenceIds): void {
+  occurrenceIds.set(root, ids)
+  hasOccurrenceIds = true
+}
+
+export function shareRedOccurrenceIds(projected: RedNode, root: RedNode): void {
+  const ids = occurrenceIds.get(root)
+  if (ids) occurrenceIds.set(projected, ids)
+}
 
 export function isRedTreeMutated(node: RedNode): boolean {
   return node.version !== 1 || mutatedRedTrees.has(node)
@@ -418,6 +435,11 @@ export class RedNode {
    * and nothing compares ids by order.
    */
   get id(): NodeId {
+    if (hasOccurrenceIds) {
+      const root = this.root
+      const resident = occurrenceIds.get(root)?.idOf(this)
+      if (resident !== undefined) return resident
+    }
     return (this._id ??= createNodeId())
   }
 
@@ -578,9 +600,27 @@ export class RedNode {
    * never been materialized cannot hold an ID known to any caller.
    */
   findById(id: NodeId): RedNode | null {
+    if (id[0] === 'a' && hasOccurrenceIds && /^a\d+$/.test(id)) {
+      // A native marker can name a row whose Red node has never been built.
+      const root = this.root
+      const found = occurrenceIds.get(root)?.find(id)
+      if (found) {
+        if (this === root) return found
+        for (let node: RedNode | null = found; node !== null; node = node.parent) {
+          if (node === this) return found
+        }
+      }
+      if (occurrenceIds.has(root)) return null
+    }
     if (this._id === id) return this
     if (this._redTree !== null) {
-      return findMaterializedRed(this._redTree, child => child.findById(id))
+      return findMaterializedRed(this._redTree, (child, rank) => {
+        const match = child.findById(id)
+        // A painted occurrence may have moved since its Red page was adopted.
+        // Bring its parent and offset up to date even if no render read it.
+        if (match) this.childAt(rank)
+        return match
+      })
     }
     const kids = this._childrenArr
     if (kids !== null) {

@@ -70,6 +70,8 @@ describe('architecture — publishing never depends on presentation', () => {
     'Visitors/BBCodeExporter.ts',
     'Edits/Rules/flattenOsuNesting.ts',
     'Semantic/osu/OsuSemanticModel.ts',
+    'Semantic/osu/OsuNewlines.ts',
+    'Semantic/osu/ResidentOsuNewlines.ts',
     'Semantic/osu/newlineRules.ts',
     'Semantic/lines.ts',
   ])('%s does not reach HTMLRenderer', (file) => {
@@ -77,8 +79,8 @@ describe('architecture — publishing never depends on presentation', () => {
   })
 
   it('sees real edges (the check can fail)', () => {
-    expect(chain(graph, 'Visitors/HTMLRenderer.ts', 'Semantic/osu/newlineRules.ts')).toEqual([
-      'Visitors/HTMLRenderer.ts', 'Semantic/osu/OsuSemanticModel.ts', 'Semantic/osu/newlineRules.ts',
-    ])
+    for (const file of ['Visitors/HTMLRenderer.ts', 'Visitors/BBCodeExporter.ts']) {
+      expect(chain(graph, file, 'Semantic/osu/newlineRules.ts')).toContain('Semantic/osu/OsuNewlines.ts')
+    }
   })
 })

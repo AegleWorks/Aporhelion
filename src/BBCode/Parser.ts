@@ -27,7 +27,6 @@
 import {
   GreenNode,
   GREEN_FLAG_HAS_DOLLAR,
-  GREEN_FLAG_HAS_SAME_NAME_NEST,
   GREEN_FLAG_NON_CANONICAL_EXPORT,
   greenNodeOwned,
   greenLeaf,
@@ -78,18 +77,8 @@ function frameExportFlags(
   openStart: number,
   closeStart: number,
   source: SourceReader,
-  ancestors: readonly { kind: string }[],
 ): number {
-  let flags = attrs.length > 0 && attrs.indexOf('$') !== -1 ? GREEN_FLAG_HAS_DOLLAR : 0
-  const depth = ancestors.length
-  if (depth > 0) {
-    for (let i = 0; i < depth; i++) {
-      if (ancestors[i].kind === kind) {
-        flags |= GREEN_FLAG_HAS_SAME_NAME_NEST
-        break
-      }
-    }
-  }
+  const flags = attrs.length > 0 && attrs.indexOf('$') !== -1 ? GREEN_FLAG_HAS_DOLLAR : 0
   if (trailingWidth <= 0 || openStart < 0 || closeStart < 0) {
     return flags | GREEN_FLAG_NON_CANONICAL_EXPORT
   }
@@ -339,6 +328,54 @@ export function parseTokensToGreen(
   source: SourceReader,
   options: ParseOptions = {}
 ): GreenNode {
+  const interner = options.interner
+  return parseTokensWithOutput(input, source, options, {
+    kind: node => node.kind,
+    text: node => node.text,
+    width: node => node.width,
+    innerWidth: node => node.innerWidth,
+    node(kind, text, children, leading, trailing, flags, occurrence) {
+      return interner && !occurrence
+        ? interner.internNode(kind, text, children, leading, trailing, flags)
+        : greenNodeOwned(kind, text, children, leading, trailing, 0, flags)
+    },
+    leaf: (kind, text, width) => interner ? interner.internLeaf(kind, text, width) : greenLeaf(kind, text, width),
+    neutral(text) {
+      const node = greenLeaf('text', text)
+      rememberNeutralTag(node)
+      return node
+    },
+    frame(node, tag, points) {
+      rememberFrame(node, tag, points)
+      return node
+    },
+    paragraphFrame(node, points) {
+      if (interner) node = greenNodeOwned('paragraph', '', node.children.slice())
+      rememberFrame(node, '', points)
+      return node
+    },
+  })
+}
+
+/** Both outputs consume the same closure, recovery and paragraph decisions. */
+export interface ParserOutput<T> {
+  kind(node: T): string
+  text(node: T): string
+  width(node: T): number
+  innerWidth(node: T): number
+  node(kind: string, text: string, children: T[], leading: number, trailing: number, flags: number, occurrence: boolean): T
+  leaf(kind: string, text: string, width: number): T
+  neutral(text: string): T
+  frame(node: T, tag: string, points?: readonly FrameCheckpoint[]): T
+  paragraphFrame(node: T, points: readonly FrameCheckpoint[]): T
+}
+
+export function parseTokensWithOutput<T>(
+  input: BBCodeToken[] | BBCodeTokenCursor,
+  source: SourceReader,
+  options: ParseOptions,
+  output: ParserOutput<T>,
+): T {
   const strictMode = options.strictMode ?? false;
   const dialect = options.dialect ?? 'miliastry';
   const interner = options.interner ?? null;
@@ -398,7 +435,7 @@ export function parseTokensToGreen(
         ? input.next
         : () => input.next()
   }
-  const root: GreenNode[] = []
+  const root: T[] = []
   /**
    * Etiquetas que un cierre mal emparejado cerró por su cuenta y cuyo `[/tag]`
    * todavía está por llegar.
@@ -465,7 +502,7 @@ export function parseTokensToGreen(
      *  twice per element — once to test for `custom`, once to close it. */
     kind: string
     attrs: string
-    children: GreenNode[]
+    children: T[]
     /** Width of the opening delimiter, e.g. 3 for `[b]`, 11 for `[color=red]`. */
     leadingWidth: number
     contentStart?: number
@@ -483,7 +520,7 @@ export function parseTokensToGreen(
      */
     bodyClosed?: boolean
     /** Content collected after `bodyClosed` flips true. See `bodyClosed`. */
-    tailChildren?: GreenNode[]
+    tailChildren?: T[]
     /**
      * `pairing: 'osu'` only. Unidades `<div>` que un cierre escrito DENTRO de
      * este mismo tag de apertura ya gastó — sólo el título de un
@@ -545,23 +582,18 @@ export function parseTokensToGreen(
   function createNode(
     kind: string,
     text: string,
-    children: GreenNode[],
+    children: T[],
     leadingWidth: number = 0,
     trailingWidth: number = 0,
     selfSyntaxFlags: number = -1,
-  ): GreenNode {
-    if (interner) {
-      return interner.internNode(kind, text, children, leadingWidth, trailingWidth)
-    }
-    return greenNodeOwned(kind, text, children, leadingWidth, trailingWidth, 0, selfSyntaxFlags)
+    hasOccurrenceState: boolean = false,
+  ): T {
+    return output.node(kind, text, children, leadingWidth, trailingWidth, selfSyntaxFlags, hasOccurrenceState)
   }
 
   /** Create a token. `width` defaults to the text's own length. */
-  function createLeaf(kind: string, text: string, width: number = text.length): GreenNode {
-    if (interner) {
-      return interner.internLeaf(kind, text, width)
-    }
-    return greenLeaf(kind, text, width)
+  function createLeaf(kind: string, text: string, width: number = text.length): T {
+    return output.leaf(kind, text, width)
   }
 
   /**
@@ -591,17 +623,17 @@ export function parseTokensToGreen(
       tag: string
       kind: string
       attrs: string
-      children: GreenNode[]
+      children: T[]
       leadingWidth: number
       contentStart?: number
       bodyClosed?: boolean
-      tailChildren?: GreenNode[]
+      tailChildren?: T[]
       points?: FrameCheckpoint[]
       resumed?: boolean
     },
     trailingWidth: number,
     closeStart: number = -1,
-  ): GreenNode {
+  ): T {
     if (overflow.size > 0) overflow.clear()
     const hasTail = Boolean(frame.bodyClosed && frame.tailChildren && frame.tailChildren.length > 0)
     const children = hasTail
@@ -620,8 +652,20 @@ export function parseTokensToGreen(
           openStart,
           closeStart,
           source,
-          stack,
         )
+    // Frame metadata belongs to this occurrence. Until it has a separate
+    // storage key, any frame that can receive metadata must keep its own Green.
+    let hasOccurrenceState = captureFrames && (frame.points?.length ?? 0) >= 2
+    if (captureFrames && interner && !hasOccurrenceState) {
+      let width = 0
+      for (const child of children) {
+        width += output.width(child)
+        if (width >= 128) {
+          hasOccurrenceState = true
+          break
+        }
+      }
+    }
     const green = createNode(
       frame.kind,
       frame.attrs,
@@ -629,9 +673,10 @@ export function parseTokensToGreen(
       frame.leadingWidth,
       trailingWidth,
       selfFlags,
+      hasOccurrenceState,
     )
-    if (captureFrames && (green.innerWidth >= 128 || (frame.points?.length ?? 0) >= 2)) {
-      rememberFrame(green, frame.tag, frame.points)
+    if (captureFrames && (output.innerWidth(green) >= 128 || (frame.points?.length ?? 0) >= 2)) {
+      return output.frame(green, frame.tag, frame.points)
     }
     return green
   }
@@ -646,7 +691,7 @@ export function parseTokensToGreen(
    * each call site. Never diverges from `top.children` under the default
    * `'quasar'` pairing, since only `closeDivUnits` ever sets `bodyClosed`.
    */
-  function currentBucket(): GreenNode[] {
+  function currentBucket(): T[] {
     if (stack.length === 0) return root
     const top = stack[stack.length - 1]
     return top.bodyClosed ? top.tailChildren! : top.children
@@ -656,7 +701,7 @@ export function parseTokensToGreen(
    * Add a node to the current stack frame (or its tail bucket), or to root
    * if no frame is open.
    */
-  function addToParent(node: GreenNode): void {
+  function addToParent(node: T): void {
     currentBucket().push(node)
   }
 
@@ -843,8 +888,7 @@ export function parseTokensToGreen(
       const pluginKind = extraTags?.get(tok.tag)
       if (pluginKind === undefined) {
         const tagText = source.slice(tok.start, tok.end)
-        const leaf = createLeaf('text', tagText)
-        if (resume) rememberNeutralTag(leaf)
+        const leaf = resume ? output.neutral(tagText) : createLeaf('text', tagText)
         addToParent(leaf)
         return
       }
@@ -881,11 +925,12 @@ export function parseTokensToGreen(
         // vacía (osu/9072586). Se adoptan en la lista; el renderer los come
         // con el mismo presupuesto que los de una lista normal.
         const bucket = currentBucket()
-        const absorbed: GreenNode[] = []
+        const absorbed: T[] = []
         while (bucket.length > 0) {
           const last = bucket[bucket.length - 1]
-          if (last.kind !== 'spacing' && last.kind !== 'empty_line' &&
-              !(last.kind === 'text' && /^[ \t\r\n]*$/.test(last.text))) break
+          const kind = output.kind(last)
+          if (kind !== 'spacing' && kind !== 'empty_line' &&
+              !(kind === 'text' && /^[ \t\r\n]*$/.test(output.text(last)))) break
           absorbed.push(bucket.pop()!)
         }
         absorbed.reverse()
@@ -1227,7 +1272,7 @@ export function parseTokensToGreen(
     if (resume.tags.length) return createNode('document', '', currentBucket())
     // A root checkpoint also promises that an unchanged suffix cannot join a
     // newly pending paragraph on this side of the cut.
-    if (normalizeParagraphs && root.length && !breaksParagraph(root[root.length - 1].kind)) resume.matched = false
+    if (normalizeParagraphs && root.length && !breaksParagraph(output.kind(root[root.length - 1]))) resume.matched = false
   }
 
   if (options.parseStateOut) {
@@ -1251,22 +1296,24 @@ export function parseTokensToGreen(
   }
 
   // Normalize root inline nodes into paragraphs
-  const normalizedRoot: GreenNode[] = []
-  let currentParagraph: GreenNode[] = []
+  const normalizedRoot: T[] = []
+  let currentParagraph: T[] = []
   const documentPoints: FrameCheckpoint[] | undefined = captureFrames ? [] : undefined
   let rawPoint = 0
   let normalizedOffset = 0
 
-  const appendNormalized = (node: GreenNode) => {
+  const appendNormalized = (node: T) => {
     if (documentPoints && rootPoints) {
-      const end = normalizedOffset + node.width
-      const paragraphPoints: FrameCheckpoint[] | undefined = node.kind === 'paragraph' ? [] : undefined
+      const end = normalizedOffset + output.width(node)
+      const paragraphPoints: FrameCheckpoint[] | undefined = output.kind(node) === 'paragraph' ? [] : undefined
       for (; rawPoint < rootPoints.length && rootPoints[rawPoint].offset < end; rawPoint++) {
         const point = rootPoints[rawPoint]
         if (point.offset === normalizedOffset) documentPoints.push(point)
         paragraphPoints?.push({ ...point, offset: point.offset - normalizedOffset })
       }
-      if (paragraphPoints && paragraphPoints.length >= 2) rememberFrame(node, '', paragraphPoints)
+      if (paragraphPoints && paragraphPoints.length >= 2) {
+        node = output.paragraphFrame(node, paragraphPoints)
+      }
       normalizedOffset = end
     }
     normalizedRoot.push(node)
@@ -1294,7 +1341,7 @@ export function parseTokensToGreen(
     // ese texto en dos `paragraph` cuando osu! real lo muestra como una sola
     // corrida ("hola mundo"). Queda inline — invisible igual, HTMLRenderer
     // se encarga de comerse los saltos a su alrededor vía `NEWLINE_RULES`.
-    if (breaksParagraph(child.kind)) {
+    if (breaksParagraph(output.kind(child))) {
       flushParagraph()
       appendNormalized(child)
     } else {
@@ -1308,12 +1355,12 @@ export function parseTokensToGreen(
   // parser dropped — an orphaned closing tag, most commonly — silently
   // shrank the document. Every token now lands somewhere in the tree, so the
   // children genuinely cover `[0..source.length]` and the root can say so.
-  const green = createNode('document', '', normalizedRoot)
+  const green = createNode('document', '', normalizedRoot, 0, 0, -1, documentPoints !== undefined && !resume)
   if (documentPoints) {
     if (resume) {
       resume.points.length = 0
       for (const point of documentPoints) resume.points.push(point)
-    } else rememberFrame(green, '', documentPoints)
+    } else return output.frame(green, '', documentPoints)
   }
   return green
 }

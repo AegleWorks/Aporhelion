@@ -398,6 +398,19 @@ function parseKeyValueParams(raw: string): Record<string, string> {
   return out
 }
 
+/** Values for both the authored osu! label and the rich title slot. */
+export function boxTitleAttributes(rawText: string) {
+  const equals = rawText.indexOf('=')
+  const rawAttr = equals >= 0 ? rawText.slice(equals + 1) : ''
+  let value = equals >= 0 ? rawAttr : rawText
+  if (equals >= 0 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    value = value.slice(1, -1)
+  }
+  const accent = /:(?:#[0-9a-fA-F]{3,8}|\$[a-zA-Z0-9_.-]+)$/.exec(value)
+  return { rawTitle: accent ? value.slice(0, accent.index) : value, rawAttr,
+    emptyTitle: equals >= 0 && rawAttr === '', color: accent?.[0].slice(1) }
+}
+
 export function extractGreenNodeMetadata(green: GreenNode): Record<string, unknown> {
   const kind = green.kind as NodeKind
   if (kind === 'text') return NO_METADATA
@@ -434,9 +447,7 @@ export function extractGreenNodeMetadata(green: GreenNode): Record<string, unkno
       // `[box=Mi Caja:#FF0055]` separa el color del título; el color se guarda
       // aparte para que el renderer lo aplique como `--box-accent` y el
       // exporter lo vuelva a emitir en el round-trip.
-      const colorMatch = /:(?:#[0-9a-fA-F]{3,8}|\$[a-zA-Z0-9_.-]+)$/.exec(value)
-      const color = colorMatch ? colorMatch[0].slice(1) : undefined
-      const titleValue = colorMatch ? value.slice(0, colorMatch.index) : value
+      const { rawTitle: titleValue, rawAttr, emptyTitle, color } = boxTitleAttributes(rawText)
       return {
         title: stripBBCode(titleValue) || (kind === 'box' || kind === 'boxw' ? 'Box' : 'Spoiler'),
         rawTitle: titleValue,
@@ -445,14 +456,14 @@ export function extractGreenNodeMetadata(green: GreenNode): Record<string, unkno
         // puestas y `[box=Title:#ff0000]` con su sufijo. `value` (de donde
         // salen `title`/`rawTitle`) ya ha perdido las comillas y el color, así
         // que el camino osu! del renderer necesita el texto crudo aparte.
-        rawAttr: eqIdx >= 0 ? String(rawText.slice(eqIdx + 1)) : '',
+        rawAttr,
         // `[box=]` — the `=` with nothing after it. osu! opens a box here and
         // labels it with nothing at all (only `[box]`, no `=`, stays text), so
         // the renderer needs to tell this apart from a bare tag, whose title
         // is synthetic. `rawTitle` is '' for both.
         // Sobre el texto CRUDO, no el normalizado: `[box=]` no tiene rótulo,
         // pero `[box=""]` sí — las comillas SON el rótulo que osu! publica.
-        ...(eqIdx >= 0 && String(rawText.slice(eqIdx + 1)) === '' ? { emptyTitle: true } : {}),
+        ...(emptyTitle ? { emptyTitle: true } : {}),
         ...(color ? { color } : {}),
         ...(kind === 'boxw' ? { styled: true } : {}),
       }
@@ -689,6 +700,7 @@ export function greenToRedNode(
   parent?: RedNode | null,
   store?: RedNodeStore,
   start: number = 0,
+  deferWide = false,
 ): RedNode {
   // Absolute offsets are woven in here, on the way down: a child begins where
   // its parent's opening delimiter ends, and each sibling after the previous
@@ -746,7 +758,7 @@ export function greenToRedNode(
 
   const greenSum = green.sumTree
   if (greenSum !== null) {
-    const redSum = isPagedBBCode(green) || frameIndex(green)?.points ? deferRedSum(greenSum, buildGreenChild) : buildRedSumTree(
+    const redSum = deferWide || isPagedBBCode(green) || frameIndex(green)?.points ? deferRedSum(greenSum, buildGreenChild) : buildRedSumTree(
       greenSum,
       start + green.leadingWidth,
       red,
@@ -761,7 +773,7 @@ export function greenToRedNode(
     const kids: RedNode[] = new Array(greenChildren.length)
     let offset = start + green.leadingWidth
     for (let i = 0; i < greenChildren.length; i++) {
-      kids[i] = greenToRedNode(greenChildren[i], red, store, offset)
+      kids[i] = greenToRedNode(greenChildren[i], red, store, offset, deferWide)
       offset += greenChildren[i].width
     }
     red.initChildren(kids)

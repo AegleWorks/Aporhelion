@@ -22,7 +22,7 @@ const QUOTES = new Set(['"', "'"])
  * A node's `text` holds the raw attribute segment of its opening delimiter —
  * `=#FF0000`, `= "#FF0000"`, or `''` for a bare tag.
  */
-export function attributeValue(node: GreenNode): string {
+export function attributeValue(node: Pick<GreenNode, 'text'>): string {
   const text = node.text || ''
   const eq = text.indexOf('=')
   let value = (eq >= 0 ? text.slice(eq + 1) : text).trim()

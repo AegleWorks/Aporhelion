@@ -1,11 +1,29 @@
 import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
+import { EditedText, type SourceReader } from '../Source/EditedText'
 import {
   SourceText,
   formatDiagnostic,
   formatDiagnostics,
 } from '../Source/SourceText'
 import { createDiagnostic } from '../Types/diagnostics'
+
+it('compares persistent text exactly across different tree shapes without flattening', () => {
+  const base = 'abc😀\r\n'.repeat(250)
+  const offsets = Array.from({ length: 100 }, (_, i) => i * 14 + 3)
+  const build = (order: readonly number[]) => order.reduce<SourceReader>(
+    (reader, start) => EditedText.replace(reader, start, start + 2, '🌊'), EditedText.from(base),
+  ) as EditedText
+  const forward = build(offsets)
+  const backward = build(offsets.slice().reverse())
+  const different = EditedText.replace(backward, 611, 612, 'X')
+  expect(forward.height).toBeGreaterThan(0)
+  expect(EditedText.equals(forward, backward)).toBe(true)
+  expect(EditedText.equals(backward, forward)).toBe(true)
+  expect(EditedText.equals(forward, different)).toBe(false)
+  expect(forward.isMaterialized).toBe(false)
+  expect(backward.isMaterialized).toBe(false)
+})
 
 describe('SourceText — lines and positions', () => {
   it('indexes an empty document as one empty line', () => {

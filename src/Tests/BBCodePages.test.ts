@@ -1,19 +1,217 @@
-import { describe, expect, it } from 'vitest'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
+import { describe, expect, it, vi } from 'vitest'
+import { BBCodeDocumentModel, captureBBCodePagesForSave } from '../BBCode/BBCodeDocumentModel'
+import * as nativeParser from '../BBCode/NativeBBCodeSyntax'
 import {
-  compileBBCodePages, compileLiteralBBCodePages, isPagedBBCode, offsetInBBCodePages, openBBCodePages, pageCheckpoints,
+  compileBBCodePages, compileLiteralBBCodePages, isPagedBBCode, nativeMetadataPages, offsetInBBCodePages,
+  openBBCodePages, pageCheckpoints,
 } from '../BBCode/BBCodePages'
 import { parseTokensToGreen, type RootParseCheckpoint } from '../BBCode/Parser'
 import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
 import type { GreenNode } from '../Syntax/GreenNode'
 import { SourceText } from '../Source/SourceText'
+import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
+import { frameIndex } from '../BBCode/FrameCheckpoints'
+import { residentSyntaxFor } from '../Syntax/ResidentSyntax'
 
 function syntax(node: GreenNode): unknown {
   return [node.kind, node.text, node.width, node.leadingWidth, node.trailingWidth, node.children.map(syntax)]
 }
 
 describe('compiled BBCode pages', () => {
+  it.each([1, 2] as const)('opens native metadata written with format %d', format => {
+    const source = '[color=#aabbee]Old[/color]'
+    const compiled = compileBBCodePages(source, 'miliastry', { preferNative: true })!
+    const common = { plain: false, autoClosed: compiled.native!.autoClosed }
+    const tables = { texts: ['=#aabbee'], textRows: Uint32Array.of(2, 0), flagOverrides: new Uint32Array(), branches: [], frames: [] }
+    const metadata = new Map(compiled.residentSyntax!.pages.map(({ page, from, to, firstRow }) => {
+      const slot = 2 - firstRow + from
+      const own = slot >= from && slot < to
+      return [page.id, { ...tables, texts: own ? tables.texts : [], textRows: own ? Uint32Array.of(slot, 0) : new Uint32Array() }]
+    }))
+    const legacy = { ...compiled, native: format === 1 ? { format, ...common, ...tables }
+      : { format, ...common, metadata } }
+    const opened = openBBCodePages(legacy, source, 'miliastry')!
+    expect(opened._hash).toBe(openBBCodePages(compiled, source, 'miliastry')!._hash)
+    expect(opened.childAt(0)?.childAt(0)?.text).toBe('=#aabbee')
+  })
+
+  it('saves a live edited revision and reopens its pages without invoking the native parser', () => {
+    const body = 'A [b]word[/b] [i]text[/i] 😀\r\n'.repeat(520)
+    const source = '[box=Title]\n' + body + '[/box]\n\n[quote]Trailing[/quote]'
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const edit = source.indexOf('word', 4900)
+    model.applyChange({ start: edit, end: edit + 4, text: '[u]Change[/u]' })
+    const revision = model.captureResidentRevision()!
+    const save = captureBBCodePagesForSave(model.redRoot!, model.source, 'miliastry')!
+    const parse = vi.spyOn(nativeParser, 'parseNativeBBCode').mockImplementation(() => {
+      throw new Error('The saved revision must already be parsed')
+    })
+    try {
+      const pages = save()!
+      expect(pages.residentSyntax).toBe(revision.syntax)
+      const reopened = new BBCodeDocumentModel({ source: model.source, compiledPages: structuredClone(pages), autoAnalyze: false })
+      expect(syntax(reopened.greenRoot!)).toEqual(syntax(model.greenRoot!))
+      expect(new HTMLRenderer({ idMode: 'none' }).render(reopened.redRoot!))
+        .toBe(new HTMLRenderer({ idMode: 'none' }).render(model.redRoot!))
+      expect(parse).not.toHaveBeenCalled()
+    } finally {
+      parse.mockRestore()
+    }
+  })
+
+  it('rebases a retained wide branch and its sparse attributes and checkpoints on save', () => {
+    const body = 'A [color=#ff0044]word[/color] 😀\n'.repeat(700)
+    const source = '[quote]First[/quote]\n\n[box=Retained]' + body + '[/box]'
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const start = source.indexOf('First')
+    model.applyChange({ start, end: start + 'First'.length, text: 'A [i]larger[/i] beginning' })
+    const saved = captureBBCodePagesForSave(model.redRoot!, model.source, 'miliastry')!()!
+    const reopened = new BBCodeDocumentModel({ source: model.source, compiledPages: structuredClone(saved), autoAnalyze: false })
+    const fresh = new BBCodeDocumentModel({ source: model.source, autoAnalyze: false })
+    expect(reopened.greenRoot!._hash).toBe(fresh.greenRoot!._hash)
+    const offset = model.source.lastIndexOf('word')
+    expect(reopened.redRoot!.findNodeAtOffset(offset)?.parent?.text).toBe('=#ff0044')
+    const text = '[i]change[/i]'
+    reopened.applyChange({ start: offset, end: offset + 4, text })
+    fresh.applyChange({ start: offset, end: offset + 4, text })
+    expect(reopened.greenRoot!._hash).toBe(fresh.greenRoot!._hash)
+  })
+
+  it('uses tagged resident rows for canonical export and read-only HTML', () => {
+    const source = '[B][i]Safe & <a>[/i][/B] 😀\r\n\r\n'.repeat(620)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const reference = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    for (const target of ['osu', 'miliastry', 'lyne'] as const) {
+      const exporter = new BBCodeExporter({ target })
+      expect(exporter.export(model.redRoot!, { source })).toBe(exporter.export(reference.redRoot!))
+    }
+    const renderer = new HTMLRenderer({ idMode: 'none' })
+    expect(model.toHTML(renderer)).toBe(renderer.render(reference.redRoot!))
+    expect(model.redRoot!.redTree).not.toHaveProperty('realized')
+  })
+
+  it('renders hexadecimal color with nested formatting directly from tagged rows', () => {
+    const source = '[Color=#AbC123][i]A 😀[/i]\r\n[b]B[/b][/color]\n\n'.repeat(420)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const reference = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    const renderer = new HTMLRenderer({ idMode: 'none' })
+    expect(model.toHTML(renderer)).toBe(renderer.render(reference.redRoot!))
+    expect(model.redRoot!.redTree).not.toHaveProperty('realized')
+  })
+
+  it('projects native rows with exact text, flags and frame checkpoints', () => {
+    const body = 'A 😀 [b]word[/b] [B]Mixed case[/B] [url=x]body[/url] $token\r\n'.repeat(620)
+    const source = '[box= Spaced [b]title[/b] ' + 'wide '.repeat(60) + '\ud800]' + body + '[/box]\r\n\r\n' +
+      '[quote=who]crossed [i]here[/quote]\r\n[/i][br][code]x\r[zz][/code]tail\ud800'
+    const compiled = compileBBCodePages(source, 'miliastry', { preferNative: true })!
+    const pages = structuredClone(compiled)
+    expect(pages.native?.format).toBe(3)
+    const metadata = [...nativeMetadataPages(pages).values()]
+    expect(metadata.some(page => page.branches.length > 0)).toBe(true)
+    expect(metadata.some(page => page.sourceTexts?.length)).toBe(true)
+    expect(metadata.some(page => page.wideSourceTexts?.length)).toBe(true)
+    expect(pages.mixed).toBeUndefined()
+    expect(metadata.flatMap(page => page.texts)).not.toContain('A 😀 ')
+    const resident = pages.residentSyntax!
+    expect(openBBCodePages({ ...pages, residentSyntax: { ...resident, pages: resident.pages.slice(0, -1) } }, source, 'miliastry'))
+      .toBeUndefined()
+    const marks: RootParseCheckpoint[] = []
+    const full = parseTokensToGreen(createBBCodeScanner(source), source, {
+      dialect: 'miliastry', frameCheckpoints: true,
+      parseStateOut: { stackDepthAtEnd: 0, endAutoClosed: null, rootCheckpoints: marks },
+    })
+    const reopened = new BBCodeDocumentModel({ source, compiledPages: pages, autoAnalyze: false })
+    const root = reopened.greenRoot!
+    expect(isPagedBBCode(root)).toBe(true)
+    expect(residentSyntaxFor(reopened.redRoot!)).toBe(resident)
+    expect(pageCheckpoints(pages)).toEqual(marks)
+    function details(node: GreenNode): unknown {
+      const frame = frameIndex(node)
+      return [node.kind, node.text, node.width, node.leadingWidth, node.trailingWidth, node.syntaxFlags,
+        frame?.tag, frame?.points && Array.from({ length: frame.points.count }, (_, i) => frame.points!.at(i)),
+        node.children.map(details)]
+    }
+    expect(details(root)).toEqual(details(full))
+    const edit = source.indexOf('word', 10000) + 2
+    reopened.applyChange({ start: edit, end: edit, text: '[u]changed[/u]' })
+    const fresh = new BBCodeDocumentModel({ source: reopened.source, autoAnalyze: false, incremental: false })
+    expect(syntax(reopened.greenRoot!)).toEqual(syntax(fresh.greenRoot!))
+    expect(new BBCodeExporter().export(reopened.redRoot!)).toBe(new BBCodeExporter().export(fresh.redRoot!))
+  })
+
+  it('starts a new wide tagged document with resident pages and keeps them through editing and undo', () => {
+    const line = 'Row [b]Same[/b] tail\r\n'
+    const source = '[box=Title]\n' + line.repeat(1100) + '[/box]'
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const before = model.captureResidentRevision()!
+    expect(isPagedBBCode(model.greenRoot!)).toBe(true)
+    const start = source.indexOf('Same') + 500 * line.length
+    model.applyChange({ start, end: start + 4, text: '[i]Same[/i]' })
+    const edited = model.captureResidentRevision()!
+    expect(edited.syntax.pages.at(-1)!.page).toBe(before.syntax.pages.at(-1)!.page)
+    const full = new BBCodeDocumentModel({ source: model.source, autoAnalyze: false, incremental: false })
+    expect(model.greenRoot!._hash).toBe(full.greenRoot!._hash)
+    expect(model.restoreResidentRevision(before)).toBeDefined()
+    expect(model.source).toBe(source)
+    expect(model.captureResidentRevision()?.syntax).toBe(before.syntax)
+  })
+
+  it('opens a native index above the old 128 Ki row ceiling', () => {
+    const source = '[box=Wide]\n' + 'Row [b]Same[/b] tail\n'.repeat(28000) + '[/box]'
+    const pages = compileBBCodePages(source, 'miliastry', { preferNative: true })!
+    expect(pages.residentSyntax!.rowCount).toBeGreaterThan(128 * 1024)
+    expect(pages.native).toBeDefined()
+    const model = new BBCodeDocumentModel({ source, compiledPages: structuredClone(pages), autoAnalyze: false })
+    const tail = source.lastIndexOf('Same') + 1
+    expect(model.redRoot!.findNodeAtOffset(tail)?.text).toBe('Same')
+    expect(isPagedBBCode(model.greenRoot!)).toBe(true)
+  })
+
+  it.each(['\r', '\r\n'])('exports literal %j from resident pages without realizing Red children', newline => {
+    const source = ('Plain 😀 literal' + newline + newline + 'Another line' + newline).repeat(500)
+    const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    const root = model.redRoot!
+    expect(new BBCodeExporter().export(root, { source })).toBe(source.replace(/\r\n?/g, '\n'))
+    expect(root.redTree).not.toHaveProperty('realized')
+  })
+
+  it('renders and analyzes literal pages without realizing their Red children', () => {
+    const source = '<Plain & `text`> 😀 $token\r\n\r\nLine\r\n'.repeat(500)
+    const renderer = new HTMLRenderer({ idMode: 'none' })
+    const document = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    const reference = new BBCodeDocumentModel({ source, autoAnalyze: false })
+    expect(document.toHTML(renderer)).toBe(renderer.render(reference.redRoot!))
+    const analysis = document.analyze()
+    expect(analysis.diagnostics.items).toEqual(reference.analyze().diagnostics.items)
+    expect(analysis.nodesAnalyzed).toBe(document.captureResidentRevision()!.syntax.rowCount)
+    expect(document.redRoot!.redTree).not.toHaveProperty('realized')
+  })
+
+  it('recovers distant crossed closures after editing a tag in a native revision', () => {
+    const line = 'Content [i]still formatted[/i] 😀\n'
+    const source = '[box=Title]\n[b]Hello\n[color=#ffffff]' + line.repeat(700) +
+      'World[/b]\nExample[/color]\n[/box]\n\n[quote]Final[/quote]'
+    const model = new BBCodeDocumentModel({
+      source, autoAnalyze: false, compiledPages: structuredClone(compileBBCodePages(source, 'miliastry', { residentSyntax: true })!),
+    })
+    const exporter = new BBCodeExporter()
+    const renderer = new HTMLRenderer({ idMode: 'none' })
+    const compareWithFull = (exactSource: string) => {
+      const full = new BBCodeDocumentModel({ source: exactSource, autoAnalyze: false, incremental: false })
+      expect(model.source).toBe(exactSource)
+      expect(syntax(model.greenRoot!)).toEqual(syntax(full.greenRoot!))
+      expect(renderer.render(model.redRoot!)).toBe(renderer.render(full.redRoot!))
+      expect(exporter.export(model.redRoot!)).toBe(exporter.export(full.redRoot!))
+    }
+    compareWithFull(source)
+    const start = source.indexOf('[b]')
+    model.applyChange({ start, end: start + 3, text: '[u]' })
+    compareWithFull(source.slice(0, start) + '[u]' + source.slice(start + 3))
+    model.applyChange({ start, end: start + 3, text: '[b]' })
+    compareWithFull(source)
+  })
+
   it.each([
     'Words with ] and á 🖤\r\n\r\n\r\nMore\rMixed\n\n',
     '\r\n\r\n[notice][box]crossed[/notice]\n\n[/box]\n[b]bold[/b] and [url=https://example.test]link[/url]\n',

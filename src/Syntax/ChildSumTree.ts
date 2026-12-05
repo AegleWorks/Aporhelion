@@ -55,6 +55,12 @@ export interface GreenSumLeaf {
   /** Internal block-slice boundaries strictly within this leaf (O(1) monoid). */
   readonly boundaries: number
   readonly items: readonly GreenNode[]
+  /** Native pages can resolve individual children without projecting the full leaf. */
+  readonly indexed?: {
+    at(index: number): GreenNode
+    offsetAt(index: number): number
+    rowOffsetAt(index: number): number
+  }
 }
 
 export interface GreenSumBranch {
@@ -169,6 +175,11 @@ export function buildGreenSumTree(items: readonly GreenNode[]): GreenSumNode {
     for (let j = i; j < end; j++) slice[j - i] = items[j]
     level.push(makeGreenLeaf(slice))
   }
+  return buildGreenSumFromLeaves(level)
+}
+
+export function buildGreenSumFromLeaves(leaves: GreenSumNode[]): GreenSumNode {
+  let level = leaves
   let height = 1
   while (level.length > 1) {
     const next: GreenSumNode[] = []
@@ -217,7 +228,16 @@ export function greenSumAt(root: GreenSumNode, index: number): GreenNode | undef
       idx -= c.count
     }
   }
-  return (node as GreenSumLeaf).items[idx]
+  const leaf = node as GreenSumLeaf
+  return leaf.indexed?.at(idx) ?? leaf.items[idx]
+}
+
+function greenLeafOffset(leaf: GreenSumLeaf, index: number): number {
+  if (leaf.indexed) return leaf.indexed.offsetAt(index)
+  let offset = 0
+  const items = leaf.items
+  for (let i = 0; i < index; i++) offset += items[i].width
+  return offset
 }
 
 /** Return cumulative width of items `[0 .. index)` in O(log N). */
@@ -239,9 +259,7 @@ export function greenSumOffsetOfIndex(root: GreenSumNode, index: number): number
       offset += c.width
     }
   }
-  const items = (node as GreenSumLeaf).items
-  for (let i = 0; i < idx; i++) offset += items[i].width
-  return offset
+  return offset + greenLeafOffset(node as GreenSumLeaf, idx)
 }
 
 /**
@@ -273,7 +291,17 @@ export function greenSumFindAtOffset(
     }
     if (!descended) return { index: root.count, offset: root.width }
   }
-  const items = (node as GreenSumLeaf).items
+  const leaf = node as GreenSumLeaf
+  const indexed = leaf.indexed
+  if (indexed) {
+    for (let i = 0; i < leaf.count; i++) {
+      if (offset + indexed.offsetAt(i + 1) >= relOffset) {
+        return { index: index + i, offset: offset + indexed.offsetAt(i) }
+      }
+    }
+    return { index: index + leaf.count, offset: offset + leaf.width }
+  }
+  const items = leaf.items
   for (let i = 0; i < items.length; i++) {
     const w = items[i].width
     if (offset + w >= relOffset) return { index: index + i, offset }
@@ -291,10 +319,15 @@ export function greenSumSlice(root: GreenSumNode, start: number, end: number): G
   const collect = (node: GreenSumNode, baseIdx: number): void => {
     if (baseIdx >= e || baseIdx + node.count <= s) return
     if (node.height === 0) {
-      const items = (node as GreenSumLeaf).items
+      const leaf = node as GreenSumLeaf
       const lo = Math.max(0, s - baseIdx)
-      const hi = Math.min(items.length, e - baseIdx)
-      for (let i = lo; i < hi; i++) out.push(items[i])
+      const hi = Math.min(leaf.count, e - baseIdx)
+      if (leaf.indexed) {
+        for (let i = lo; i < hi; i++) out.push(leaf.indexed.at(i))
+      } else {
+        const items = leaf.items
+        for (let i = lo; i < hi; i++) out.push(items[i])
+      }
       return
     }
     const kids = (node as GreenSumBranch).children
@@ -628,7 +661,8 @@ export function deferRedSum(green: GreenSumNode, build: BuildRedChild): RedSumNo
  */
 export function findMaterializedRed(
   root: RedSumNode,
-  predicate: (node: RedNode) => RedNode | null,
+  predicate: (node: RedNode, rank: number) => RedNode | null,
+  rank = 0,
 ): RedNode | null {
   const ready = 'items' in root || 'children' in root ? root : root.realized
   if (!ready) return null
@@ -637,7 +671,7 @@ export function findMaterializedRed(
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
       if (item !== undefined) {
-        const hit = predicate(item)
+        const hit = predicate(item, rank + i)
         if (hit !== null) return hit
       }
     }
@@ -645,8 +679,9 @@ export function findMaterializedRed(
   }
   const kids = ready.children
   for (let i = 0; i < kids.length; i++) {
-    const hit = findMaterializedRed(kids[i], predicate)
+    const hit = findMaterializedRed(kids[i], predicate, rank)
     if (hit !== null) return hit
+    rank += kids[i].green.count
   }
   return null
 }
@@ -663,7 +698,7 @@ function realizeRedSum(node: RedSumNode): RedSumLeaf | RedSumBranch {
 }
 
 function readRedLeaf(leaf: RedSumLeaf, index: number, offset: number, parent: RedNode): RedNode {
-  return leaf.items[index] ??= leaf.build!(leaf.green.items[index], offset, parent)
+  return leaf.items[index] ??= leaf.build!(leaf.green.indexed?.at(index) ?? leaf.green.items[index], offset, parent)
 }
 
 /** Locate a Green page at its old rank without visiting unrelated Red pages. */
@@ -775,6 +810,9 @@ export function wrapRedSumTree(green: GreenSumNode, nodes: readonly RedNode[], p
  */
 interface SpliceRanks { from: number; oldTo: number; newTo: number; projectRed?: boolean }
 
+/** Same occurrences at these ranks in a pair of revisions, ordered by `from`. */
+export interface SharedChildRange { from: number; to: number; oldFrom: number }
+
 const redProjectionDepth = new WeakMap<RedSumNode, number>()
 const MAX_LAZY_RED_PROJECTIONS = 12
 
@@ -784,12 +822,45 @@ function projectRedSplice(
 ): RedSumNode {
   const shift = edit.oldTo - edit.newTo
   const depth = edit.projectRed ? (redProjectionDepth.get(old) ?? 0) + 1 : 0
+  return projectRedByRank(green, old, build,
+    (from, to) => to <= edit.from ? from : from >= edit.newTo ? from + shift : undefined,
+    (from, to) => from >= edit.from && to <= edit.newTo,
+    depth, green.count - (edit.newTo - edit.from), stats)
+}
+
+/** Make a fresh projection, borrowing Red occurrences from the current view. */
+export function projectSharedRedChildren(
+  green: GreenSumNode, old: RedSumNode, build: BuildRedChild, shared: readonly SharedChildRange[],
+): RedSumNode {
+  const spanAtOrAfter = (rank: number): SharedChildRange | undefined => {
+    let lo = 0
+    let hi = shared.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (shared[mid].to <= rank) lo = mid + 1
+      else hi = mid
+    }
+    return shared[lo]
+  }
+  return projectRedByRank(green, old, build, (from, to) => {
+    const span = spanAtOrAfter(from)
+    return span && span.from <= from && span.to >= to ? span.oldFrom + from - span.from : undefined
+  }, (from, to) => (spanAtOrAfter(from)?.from ?? Infinity) >= to, (redProjectionDepth.get(old) ?? 0) + 1, 0)
+}
+
+function projectRedByRank(
+  green: GreenSumNode, old: RedSumNode, build: BuildRedChild,
+  originalRank: (from: number, to: number) => number | undefined,
+  entirelyNew: (from: number, to: number) => boolean,
+  depth: number, estimatedAdoptions: number, stats?: { adopted: number },
+): RedSumNode {
   const lazy = depth > 0 && depth <= MAX_LAZY_RED_PROJECTIONS
   const project = (page: GreenSumNode, rank: number): RedSumNode => {
     const end = rank + page.count
-    if (rank >= edit.from && end <= edit.newTo) return deferRedSum(page, build)
-    if (end <= edit.from || rank >= edit.newTo) {
-      const original = findRedPage(old, rank + (rank >= edit.newTo ? shift : 0), page)
+    if (entirelyNew(rank, end)) return deferRedSum(page, build)
+    const oldRank = originalRank(rank, end)
+    if (oldRank !== undefined) {
+      const original = findRedPage(old, oldRank, page)
       if (original) {
         if (stats && !lazy) stats.adopted += page.count
         return original
@@ -798,9 +869,9 @@ function projectRedSplice(
     if ('items' in page) {
       const items: (RedNode | undefined)[] = new Array(page.count)
       for (let i = 0; i < page.count; i++) {
-        const index = rank + i
-        if (index >= edit.from && index < edit.newTo) continue
-        const candidate = findExistingRed(old, index + (index >= edit.newTo ? shift : 0))
+        const previous = oldRank === undefined ? originalRank(rank + i, rank + i + 1) : oldRank + i
+        if (previous === undefined) continue
+        const candidate = findExistingRed(old, previous)
         if (candidate?.green === page.items[i]) {
           items[i] = candidate
           if (stats && !lazy) stats.adopted++
@@ -823,7 +894,7 @@ function projectRedSplice(
   const result = project(green, 0)
   if (lazy) {
     redProjectionDepth.set(result, depth)
-    if (stats) stats.adopted += green.count - (edit.newTo - edit.from)
+    if (stats) stats.adopted += estimatedAdoptions
   }
   return result
 }
@@ -1108,7 +1179,7 @@ export function redSumAt(
     }
   }
   const leaf = realizeRedSum(node) as RedSumLeaf
-  for (let i = 0; i < idx; i++) offset += leaf.green.items[i].width
+  offset += greenLeafOffset(leaf.green, idx)
   const child = readRedLeaf(leaf, idx, offset, parent)
   child.setStart(offset)
   child.parent = parent
@@ -1137,8 +1208,7 @@ export function redSumSlice(
     if ('items' in ready) {
       const lo = Math.max(0, s - baseIdx)
       const hi = Math.min(ready.items.length, e - baseIdx)
-      let off = baseOff
-      for (let i = 0; i < lo; i++) off += ready.green.items[i].width
+      let off = baseOff + greenLeafOffset(ready.green, lo)
       for (let i = lo; i < hi; i++) {
         const child = readRedLeaf(ready, i, off, parent)
         child.setStart(off)

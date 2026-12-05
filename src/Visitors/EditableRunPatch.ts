@@ -4,12 +4,12 @@ import { TEXT_LEAF_ATTR } from './domMarkers'
 import { findPreviewTextLeaf, findPreviewTextLeafIn, rekeyPreviewTextLeaf } from './PreviewTextLeaves'
 
 const OPENING = /^<(span|div|details|blockquote)(?: [a-z][a-z0-9-]*(?:="[^"]*")?)*>/
-const NODE_ID = / data-node-id="(n\d+)"/
+const NODE_ID = / data-node-id="([an]\d+)"/
 const BOX_BODY = '<div class="bbcode-box-body">'
 const UNIT_MARKERS = ['<span class="bb-line" ', '<span data-bb-leaf="', '<br ', '<div class="bb-empty-line" ']
-const LEAF_HTML = String.raw`<span data-bb-leaf="(n\d+)">([^<]+)</span>`
+const LEAF_HTML = String.raw`<span data-bb-leaf="([an]\d+)">([^<]+)</span>`
 const UNIT = new RegExp(
-  String.raw`(?:(?:<span class="bb-line" data-node-id="(line:n\d+)">${LEAF_HTML}</span>)|(?:${LEAF_HTML})|(?:<br data-node-id="(n\d+)">)|(?:<div class="bb-empty-line" data-node-id="(n\d+)"><br></div>))`,
+  String.raw`(?:(?:<span class="bb-line" data-node-id="(line:[an]\d+)">${LEAF_HTML}</span>)|(?:${LEAF_HTML})|(?:<br data-node-id="([an]\d+)">)|(?:<div class="bb-empty-line" data-node-id="([an]\d+)"><br></div>))`,
   'yu',
 )
 const SAFE_TEXT = /[<&\r\0\uD800-\uDFFF]/u

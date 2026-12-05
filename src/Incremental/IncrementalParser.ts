@@ -1520,6 +1520,13 @@ export class IncrementalParser {
     if (points.length > 0) this.checkpoints.set(root, ParseCheckpoints.from(points, registryVersion))
   }
 
+  checkpointsFor(root: GreenNode, registryVersion: number): readonly RootParseCheckpoint[] {
+    const saved = this.checkpoints.get(root)
+    if (saved?.registryVersion === registryVersion) return Array.from({ length: saved.count }, (_, i) => saved.at(i)!)
+    const deferred = this.deferredCheckpoints.get(root)
+    return deferred?.registryVersion === registryVersion ? deferred.read() : []
+  }
+
   rememberDeferredCheckpoints(root: GreenNode, read: () => RootParseCheckpoint[], registryVersion: number): void {
     this.deferredCheckpoints.set(root, { read, registryVersion })
   }
@@ -1771,7 +1778,7 @@ export class IncrementalParser {
     change: TextChange,
     newSource: SourceReader,
     parseCallback: (text: string, options?: ReparseParseOptions) => GreenNode,
-    buildRedCallback: (green: GreenNode) => RedNode,
+    buildRedCallback: (green: GreenNode, fullRebuild?: boolean) => RedNode,
     removedText?: string,
     registryVersion?: number,
   ): ReparseResult {
@@ -1800,7 +1807,7 @@ export class IncrementalParser {
       const green = parseCallback(newSource.toString())
       const tParse = performance.now() - t0
       const t1 = performance.now()
-      const red = buildRedCallback(green)
+      const red = buildRedCallback(green, true)
       const tBuild = performance.now() - t1
       const total = performance.now() - startTime
       return keyed({
@@ -1960,6 +1967,9 @@ export class IncrementalParser {
       const beforeParse = performance.now()
       const restarted = this.restartAtCheckpoint(oldGreen, checkpoints, change, newSource, delta, parseCallback)
       if (restarted === null) return null
+      // A checkpoint restart identifies the surviving occurrences by rank.
+      // Reference matching can confuse interned newlines in reshaped Red pages.
+      recordExactGreenSplice(restarted.green, oldGreen, restarted.blockSplice)
       const beforeBuild = performance.now()
       const red = buildRedCallback(restarted.green)
       const endTime = performance.now()

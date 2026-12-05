@@ -43,7 +43,10 @@ import { RedNode } from '../Syntax/RedNode'
 import type { GreenNode } from '../Syntax/GreenNode'
 import { diffRedSumTrees } from '../Syntax/ChildSumTree'
 import { isPlainBlock, isPlainDocument } from '../Syntax/PlainBlocks'
-import { getBlockWindow, getMountedBlockSplice, hasOnlyLiteralEditsSince, rebaseBlockWindow, type BlockSplice, type BlockWindow } from '../Incremental/BlockSplice'
+import {
+  getBlockWindow, getBlockWindowRoot, getMountedBlockReplay, getMountedBlockSplice, hasOnlyLiteralEditsSince,
+  isBlockReplay, rebaseBlockWindow, type BlockSplice, type BlockWindow,
+} from '../Incremental/BlockSplice'
 import { HTMLRenderer } from './HTMLRenderer'
 import { morphHTML, morphTemplateElement } from './DOMMorpher'
 import { patchEditableRun } from './EditableRunPatch'
@@ -54,6 +57,9 @@ import { isNewlineNode } from './terminalLine'
 import { breaksLine, LINE_ID_PREFIX } from '../Semantic/lines'
 import { commonPrefixSuffix } from '../Utils/textDiff'
 import type { TextChangeRange } from '../Incremental/ChangeTracker'
+import { residentPreviewFor, type ResidentPreviewIds } from '../Syntax/ResidentPreview'
+import { residentChildRow, residentRowReader, type ResidentSyntax } from '../Syntax/ResidentSyntax'
+import type { SourceReader } from '../Source/EditedText'
 
 export interface PatchBlocksOptions {
   /** Renderer used to serialize blocks. Defaults to a shared HTMLRenderer. */
@@ -163,6 +169,16 @@ interface PatchCache {
 }
 
 const caches = new WeakMap<HTMLElement, PatchCache>()
+interface ResidentPaint {
+  readonly green: GreenNode
+  readonly total: number
+  readonly renderer: HTMLRenderer
+  readonly idMode: typeof HTMLRenderer.idMode
+  readonly window?: BlockWindow
+  readonly syntax: ResidentSyntax
+  readonly source: SourceReader
+}
+const residentPaints = new WeakMap<HTMLElement, ResidentPaint>()
 
 /**
  * ¿Está encendido el volcado verboso? (`globalThis.__BP_DEBUG__ = true`)
@@ -209,6 +225,7 @@ export function clearPatchCache(container: HTMLElement): void {
     g.__BP_CLEARS__ = (g.__BP_CLEARS__ ?? 0) + 1
   }
   caches.delete(container)
+  residentPaints.delete(container)
 }
 
 const defaultRenderer = new HTMLRenderer()
@@ -351,7 +368,7 @@ function shouldMorphInPlace(
   )
 }
 
-const PLAIN_PARAGRAPH = /^<span(?: data-node-id="(n\d+)")? class="bb-paragraph">([^<&\r\0\uD800-\uDFFF]+)<\/span>$/u
+const PLAIN_PARAGRAPH = /^<span(?: data-node-id="([an]\d+)")? class="bb-paragraph">([^<&\r\0\uD800-\uDFFF]+)<\/span>$/u
 
 /**
  * The renderer's plain paragraph is one text node. Check the live DOM too:
@@ -2422,7 +2439,8 @@ function fullRebuild(
   renderer: HTMLRenderer,
   cache: PatchCache,
 ): PatchBlocksStats {
-  container.innerHTML = renderer.render(rootNode)
+  const rendered = renderer.renderDocumentBlocks(rootNode)
+  container.innerHTML = rendered ? rendered.join('') : renderer.render(rootNode)
   const blocks = rootNode.children
   const keys: string[] = []
   cache.lastHtml.clear()
@@ -2434,7 +2452,7 @@ function fullRebuild(
     const key = blockKey(node, i)
     keys.push(key)
     cache.lastKeySet.add(key)
-    const html = renderer.render(node)
+    const html = rendered ? rendered[i] : renderer.render(node)
     cache.lastHtml.set(key, html)
     cache.lastNode.set(key, node)
     cache.lastClass.set(key, classifyHtml(html))
@@ -3151,10 +3169,128 @@ export function patchBlocksInto(
   rootNode: RedNode | null,
   options: PatchBlocksOptions = {},
 ): PatchBlocksStats {
+  const renderer = options.renderer ?? defaultRenderer
+  try {
+    const resident = rootNode && !options.forceRebuild ? patchResidentBlocks(container, rootNode, renderer) : undefined
+    if (resident) {
+      caches.delete(container)
+      bpTrace({ why: resident.windowed ? 'resident-block-splice' : 'resident-paint' })
+      return resident
+    }
+  } catch (error) {
+    options.onError?.(error)
+  }
+  if (residentPaints.delete(container)) caches.delete(container)
   const cache = getCache(container)
   const stats = patchBlocksIntoCore(container, rootNode, options, cache)
   cache.renderedRedRoot = rootNode
   return stats
+}
+
+/** Resident spans paint one element per root child. Check that invariant before touching the DOM. */
+function patchResidentBlocks(container: HTMLElement, root: RedNode, renderer: HTMLRenderer): PatchBlocksStats | undefined {
+  const owner = getBlockWindowRoot(root)
+  const resident = residentPreviewFor(owner)
+  if (!resident || !renderer.supportsResidentBlocks(owner)) return
+  const window = getBlockWindow(root)
+  const previous = residentPaints.get(container)
+  const total = window ? window.to - window.from : owner.childCount
+  const idMode = HTMLRenderer.idMode
+  const aligned = previous && previous.renderer === renderer && previous.idMode === idMode &&
+    container.childNodes.length === previous.total
+  if (aligned && previous.green === owner.green && previous.syntax === resident.syntax &&
+    previous.window?.from === window?.from && previous.window?.to === window?.to) {
+    return { mode: 'blocks', total, patched: 0, windowed: true }
+  }
+  const edit = aligned ? getMountedBlockSplice(root, previous.green, previous.window) : undefined
+  const splice = edit && !edit.tailAdjusted ? edit : undefined
+  const nextPaint = { green: owner.green, renderer, total, idMode, window, syntax: resident.syntax, source: resident.source }
+  if (splice && previous && patchResidentText(container, previous, nextPaint, splice, resident.ids)) {
+    residentPaints.set(container, nextPaint)
+    return { mode: 'blocks', total, patched: 1, windowed: true }
+  }
+  const from = splice?.from ?? 0
+  const to = splice?.newTo ?? total
+  const offset = window?.from ?? 0
+  const html = renderer.renderResidentBlocks(owner, offset + from, offset + to)
+  if (html === undefined) return
+  const template = container.ownerDocument.createElement('template')
+  template.innerHTML = html
+  const next = Array.from(template.content.children)
+  if (next.length !== to - from || template.content.childNodes.length !== next.length) return
+
+  let patched = next.length
+  if (splice) {
+    const oldTo = splice.oldTo
+    if (oldTo < from || oldTo > previous!.total || total - to !== previous!.total - oldTo) return
+    const kids = container.children
+    if (kids.length !== previous!.total) return
+    const old = Array.from({ length: oldTo - from }, (_, index) => kids[from + index])
+    const after = kids[oldTo] ?? null
+    const shared = Math.min(old.length, next.length)
+    for (let i = 0; i < shared; i++) {
+      if (old[i].localName === next[i].localName) morphTemplateElement(old[i], next[i])
+      else old[i].replaceWith(next[i])
+    }
+    for (let i = shared; i < old.length; i++) old[i].remove()
+    for (let i = shared; i < next.length; i++) container.insertBefore(next[i], after)
+    patched = Math.max(old.length, next.length)
+  } else if (previous) {
+    morphHTML(container, html)
+  } else {
+    container.replaceChildren(template.content)
+  }
+  residentPaints.set(container, nextPaint)
+  return { mode: splice ? 'blocks' : 'full', total, patched, windowed: splice !== undefined }
+}
+
+const RESIDENT_TEXT_DELTA_UNSAFE = /[\[\]\\\r\n\0]/
+
+function patchResidentText(
+  container: HTMLElement, before: ResidentPaint, after: ResidentPaint, splice: BlockSplice, ids: ResidentPreviewIds,
+): boolean {
+  const edit = splice.nestedLeaf?.edit ?? splice.paragraphText
+  if (!edit || splice.oldTo !== splice.from + 1 || splice.newTo !== splice.from + 1 || before.total !== after.total) return false
+  const beforeBlock = splice.from + (before.window?.from ?? 0)
+  const afterBlock = splice.from + (after.window?.from ?? 0)
+  const childPath = splice.nestedLeaf?.path.slice(1) ?? [0]
+  const beforeRow = residentPathRow(before.green, beforeBlock, childPath)
+  const afterRow = residentPathRow(after.green, afterBlock, childPath)
+  if (!beforeRow || !afterRow || beforeRow.length !== afterRow.length) return false
+  // A text-only DOM write is valid only while every painted ancestor keeps its marker.
+  for (let i = 0; i < beforeRow.length; i++) {
+    if (ids.idAt(before.syntax, beforeRow[i]) !== ids.idAt(after.syntax, afterRow[i])) return false
+  }
+  const oldLeaf = residentRowReader(before.syntax)(beforeRow.at(-1)!)
+  const nextLeaf = residentRowReader(after.syntax)(afterRow.at(-1)!)
+  if (!oldLeaf || !nextLeaf || oldLeaf.kind !== 'text' || nextLeaf.kind !== 'text') return false
+  const old = before.source.slice(oldLeaf.start, oldLeaf.start + oldLeaf.width)
+  const next = after.source.slice(nextLeaf.start, nextLeaf.start + nextLeaf.width)
+  if (!old || !next || RESIDENT_TEXT_DELTA_UNSAFE.test(old) || RESIDENT_TEXT_DELTA_UNSAFE.test(next) ||
+    old.slice(0, edit.start) + edit.text + old.slice(edit.end) !== next) return false
+  const id = ids.idAt(after.syntax, afterRow.at(-1)!)
+  const block = container.children[splice.from]
+  const marker = id && block && findPreviewTextLeafIn(container, block, id)
+  if (!marker) return false
+  const text = marker.firstChild as Text | null
+  if (!text || text.nodeType !== 3 || text !== marker.lastChild || text.data !== old) return false
+  text.replaceData(edit.start, edit.end - edit.start, edit.text)
+  return true
+}
+
+function residentPathRow(root: GreenNode, block: number, children: readonly number[]): number[] | undefined {
+  let green = root
+  let row = 0
+  const path: number[] = []
+  for (const index of [block, ...children]) {
+    if (index >= green.childCount) return
+    row += residentChildRow(green, index)
+    const next = green.childAt(index)
+    if (!next) return
+    green = next
+    path.push(row)
+  }
+  return path
 }
 
 function patchBlocksIntoCore(
@@ -3298,12 +3434,34 @@ function patchBlocksIntoCore(
     }
     bpTrace({ why: 'windowed-declinado' })
   } else {
+    const replay = isBlockReplay(rootNode)
+    if (replay && cache.runTree && cache.renderer === renderer && cache.idMode === HTMLRenderer.idMode &&
+      renderer.supportsRichBlockSplices() && !hasSingleTextAnchor(cache)) {
+      const splices = getMountedBlockReplay(rootNode, cache.renderedRedRoot)
+      if (splices) {
+        try {
+          let patched = 0
+          for (const splice of splices) {
+            const local = patchRichBlockSplice(container, rootNode, renderer, cache, splice)
+            if (!local) throw new ReshapedRunError()
+            patched += local.patched
+          }
+          cache.renderedRoot = rootNode.green
+          cache.renderedWindow = getBlockWindow(rootNode)
+          bpTrace({ why: 'resident-replay' })
+          return { mode: 'blocks', total: cache.runTree.totalBlocks, patched, windowed: true }
+        } catch (err) {
+          if (!(err instanceof ReshapedRunError)) options.onError?.(err)
+          return fullRebuild(container, rootNode, renderer, cache)
+        }
+      }
+    }
     // Wide SumTree fast path without a `TextChangeRange` (undo/redo, collab
     // sync, programmatic edits): diff the persistent B-trees in O(log₆₄ B)
     // and splice only the changed blocks via `RunSumTree`, avoiding an O(B)
     // `rootNode.children` flatten and full keyed reconcile.
     if (
-      !hasSingleTextAnchor(cache) &&
+      !replay && !hasSingleTextAnchor(cache) &&
       cache.runTree !== null &&
       cache.renderedRedRoot !== null &&
       cache.renderedRedRoot.redTree !== null &&

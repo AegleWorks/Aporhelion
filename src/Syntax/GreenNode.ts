@@ -90,7 +90,7 @@ export const GREEN_FLAG_HAS_CROSSING = 1
 export const GREEN_FLAG_NON_CANONICAL_EXPORT = 2
 /** Subtree contains a `$` character (may expand a design token when `expandTokens` is active). */
 export const GREEN_FLAG_HAS_DOLLAR = 4
-/** Subtree contains a tag nested inside an ancestor of the same kind (osu! flattening may apply). */
+/** A tracked osu! tag and a same-kind descendant both occur inside this subtree. */
 export const GREEN_FLAG_HAS_SAME_NAME_NEST = 8
 /** Subtree contains a newline character or line-break leaf (`spacing`/`empty_line`). */
 export const GREEN_FLAG_HAS_NEWLINE = 16
@@ -124,9 +124,45 @@ export const GREEN_FLAG_HAS_URL = 131072
 export const GREEN_FLAG_HAS_NOTICE = 262144
 /** Subtree contains an `inline_code` node. */
 export const GREEN_FLAG_HAS_INLINE_CODE = 524288
+const GREEN_FLAG_HAS_CENTER = 1 << 20
+const GREEN_FLAG_HAS_LEFT = 1 << 21
+const GREEN_FLAG_HAS_RIGHT = 1 << 22
+const GREEN_FLAG_HAS_HEADING = 1 << 23
+const GREEN_FLAG_HAS_SPOILER = 1 << 24
+const GREEN_FLAG_HAS_LIST = 1 << 25
+const GREEN_FLAG_HAS_CODE = 1 << 26
+const GREEN_FLAG_HAS_FONT_SIZE = 1 << 27
 /** Export-related self bits preserved across structural edits. */
 export const GREEN_EXPORT_FLAGS_MASK =
-  GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_DOLLAR | GREEN_FLAG_HAS_SAME_NAME_NEST
+  GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_DOLLAR
+
+/** Presence bit for a family whose same-name nesting matters to osu! export or lint. */
+export function sameNameTagFlag(kind: string): number {
+  switch (kind) {
+    case 'bold': return GREEN_FLAG_HAS_BOLD
+    case 'italic': return GREEN_FLAG_HAS_ITALIC
+    case 'underline': return GREEN_FLAG_HAS_UNDERLINE
+    case 'strikethrough': return GREEN_FLAG_HAS_STRIKE
+    case 'center': return GREEN_FLAG_HAS_CENTER
+    case 'left': return GREEN_FLAG_HAS_LEFT
+    case 'right': return GREEN_FLAG_HAS_RIGHT
+    case 'heading': return GREEN_FLAG_HAS_HEADING
+    case 'spoiler': return GREEN_FLAG_HAS_SPOILER
+    case 'notice': return GREEN_FLAG_HAS_NOTICE
+    case 'color': return GREEN_FLAG_HAS_COLOR
+    case 'font_size': return GREEN_FLAG_HAS_FONT_SIZE
+    case 'url': return GREEN_FLAG_HAS_URL
+    case 'list': return GREEN_FLAG_HAS_LIST
+    case 'code': return GREEN_FLAG_HAS_CODE
+    case 'inline_code': return GREEN_FLAG_HAS_INLINE_CODE
+    default: return 0
+  }
+}
+
+function ownNestingFlags(kind: string, childFlags: number): number {
+  const tag = sameNameTagFlag(kind)
+  return (childFlags & tag) !== 0 ? tag | GREEN_FLAG_HAS_SAME_NAME_NEST : tag
+}
 
 /** Returns 1 if `kind` is an outline landmark (`heading`, `box`, `boxw`, `spoilerbox`, `quote`, `notice`, `imagemap`), else 0. */
 export function isLandmarkKind(kind: string): number {
@@ -144,7 +180,7 @@ export function isLandmarkKind(kind: string): number {
   }
 }
 
-function defaultSelfExportFlags(kind: string, text: string, ownWidth: number): number {
+export function defaultSelfExportFlags(kind: string, text: string, ownWidth: number): number {
   if (kind === 'text') return text.indexOf('$') !== -1 ? GREEN_FLAG_HAS_DOLLAR : 0
   if (kind === 'spacing' || kind === 'empty_line') return ownWidth !== 1 ? GREEN_FLAG_NON_CANONICAL_EXPORT : 0
   if (kind === 'document' || kind === 'paragraph') return 0
@@ -195,6 +231,7 @@ export function computeStructuralSelfFlags(
   childFlags: number,
   directColors: number,
   childrenOrNull: readonly GreenNode[] | null,
+  cleanUrlBody?: () => boolean,
 ): number {
   if (kind === 'spacing' || kind === 'empty_line') return GREEN_FLAG_HAS_NEWLINE
   if (kind === 'text') {
@@ -206,7 +243,7 @@ export function computeStructuralSelfFlags(
     return f
   }
 
-  let flags = 0
+  let flags = ownNestingFlags(kind, childFlags)
   if (text.length > 0 && (text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1)) {
     flags |= GREEN_FLAG_HAS_NEWLINE
   }
@@ -281,12 +318,11 @@ export function computeStructuralSelfFlags(
       if (
         childCount === 0 ||
         (childFlags & GREEN_FLAG_HAS_URL) !== 0 ||
-        childrenOrNull === null ||
         !(text.startsWith('=https://') || text.startsWith('=http://')) ||
         text.indexOf('[') !== -1 ||
         text.indexOf('](') !== -1 ||
         !isAsciiString(text) ||
-        !isCleanUrlBody(childrenOrNull)
+        !(cleanUrlBody?.() ?? (childrenOrNull !== null && isCleanUrlBody(childrenOrNull)))
       ) {
         flags |= GREEN_FLAG_LINT_UNCLEAN
       }
@@ -472,7 +508,7 @@ export class GreenNode {
       this.nodeCount = 1 + sumTree.nodeCount
       this.landmarkCount = selfLandmarks + sumTree.landmarkCount
       if (selfSyntaxFlags >= 0) {
-        this.syntaxFlags = selfSyntaxFlags | sumTree.syntaxFlags
+        this.syntaxFlags = selfSyntaxFlags | ownNestingFlags(kind, sumTree.syntaxFlags) | sumTree.syntaxFlags
       } else {
         let selfFlags =
           defaultSelfExportFlags(kind, text, sumTree.width) |

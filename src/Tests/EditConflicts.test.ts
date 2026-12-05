@@ -231,6 +231,22 @@ describe('resolveEditConflicts — arbitration', () => {
     expect(rejected[0].edit).toBe(drop)
   })
 
+  it('preserves document order and the first conflicting winner across a large batch', () => {
+    const replacements = Array.from({ length: 512 }, (_, i) => edit(i * 10, i * 10 + 6, '', 'wide', 10))
+    const boundaries = replacements.map(({ start }) => edit(start, start, '[b]', 'insert', 5))
+    const crossing = edit(13, 25, '', 'crossing')
+    const inside = edit(24, 24, 'x', 'inside')
+    const { accepted, rejected } = resolveEditConflicts(
+      [inside, crossing, ...boundaries, ...replacements.slice().reverse()], 5120,
+    )
+
+    expect(accepted).toEqual(replacements.flatMap((replacement, i) => [boundaries[i], replacement]))
+    expect(rejected).toEqual([
+      { edit: crossing, reason: 'straddle', winner: replacements[1] },
+      { edit: inside, reason: 'subsumed', winner: replacements[2] },
+    ])
+  })
+
   it('lets a chain of conflicts collapse to the single best edit', () => {
     const { accepted } = resolveEditConflicts(
       [edit(0, 10, 'a', 'r1', 1), edit(8, 18, 'b', 'r2', 5), edit(16, 26, 'c', 'r3', 3)],

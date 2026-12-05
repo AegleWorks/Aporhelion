@@ -88,6 +88,7 @@ export { NodeMatcher, type MatchResult } from './Syntax/NodeMatcher'
 // ── Semantic ──
 export { lineOf, linesOf, resolveLineId, isLineId, hasLines, bearsLines, breaksLine, LINE_ID_PREFIX, type TextLine } from './Semantic/lines'
 export { SemanticAnalyzer, type AnalyzeResult, type SemanticAnalyzerOptions, type CrossedTags, type UnknownTag } from './Semantic/SemanticAnalyzer'
+export type { ResidentValidator, ResidentValidationContext, ResidentValidationNode } from './Semantic/ResidentValidation'
 /**
  * Whether an analysis walked the document or only the edit — see
  * {@link AnalyzeResult.scope}.
@@ -169,10 +170,17 @@ export { BBCodeExporter, MILIASTRY_ONLY_TAGS, LYNE_ONLY_TAGS, type ExportTarget,
 export { BBBlocksExporter, type UIBBBlock } from './Visitors/BBBlocksExporter'
 export { HTMLRenderer, type HTMLRendererOptions } from './Visitors/HTMLRenderer'
 export { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './Visitors/domMarkers'
-export { getBlockSplice, getBlockWindow, hasOnlyLiteralEditsSince, rebaseBlockWindow, registerBlockWindow } from './Incremental/BlockSplice'
+export { getBlockSplice, getBlockWindow, getBlockWindowRoot, getMountedBlockReplay, hasOnlyLiteralEditsSince, rebaseBlockWindow, rebaseResidentBlockWindow, registerBlockWindow } from './Incremental/BlockSplice'
+export { residentTextMarkerAt } from './Syntax/ResidentPreview'
 export {
-  bbCodeLineStartHint, bbCodePayloadsNear, compileBBCodePages, compileLiteralBBCodePages, MIN_PAGED_SOURCE, offsetInBBCodePages, type BBCodePages,
+  bbCodeLineStartHint, bbCodeNativeSaveWork, bbCodePayloadsNear, canProjectLiteralResidentSyntax, compileBBCodePages, compileLiteralBBCodePages,
+  nativeDirectoryFromLeaves, nativeMetadataPages, NATIVE_DIRECTORY_STRIDE, type NativeBBCodePageMetadata, type NativeFrameSlices,
+  BBCODE_PAGE_FORMAT, MIN_PAGED_SOURCE, offsetInBBCodePages, projectLiteralResidentSyntax, type BBCodePages,
 } from './BBCode/BBCodePages'
+export {
+  captureResidentMove, restoreResidentMove, residentBlocks, residentNodeChain, residentNodesOfKind, residentOccurrenceAt, residentOccurrenceId,
+  residentKindCounts, residentRangeCopies, residentSyntaxBytes, residentSyntaxFor, type ResidentMove, type ResidentSpan, type ResidentSyntax,
+} from './Syntax/ResidentSyntax'
 export { blockBoundaryKind, closesBlockBoundary, compiledBlockBoundaries, type BlockBoundarySummary } from './BBCode/BlockBoundaries'
 export { hasLiteralAlignmentLines, hasWindowedLiteralLines, hasWindowedBoxLines, isParsedRoot } from './Syntax/PlainBlocks'
 export { findPreviewTextLeaf, findPreviewTextLeafIn } from './Visitors/PreviewTextLeaves'
@@ -334,8 +342,9 @@ export { fixForDiagnostic } from './Fixes/fixForDiagnostic'
 export * from './Edits'
 
 // ── BBCode Bridge ──
-export { BBCodeDocumentModel, renderForumBBCode } from './BBCode/BBCodeDocumentModel'
+export { BBCodeDocumentModel, captureBBCodePagesForSave, renderForumBBCode } from './BBCode/BBCodeDocumentModel'
 export type { BBCodeDocumentModelOptions } from './BBCode/BBCodeDocumentModel'
+export type { ResidentDocumentRevision } from './Model/DocumentModel'
 export {
   BBCodeBatchRenderer,
   renderBBCode,

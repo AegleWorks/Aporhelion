@@ -5,11 +5,11 @@
   "author": "AegleWorks <aegleworks@gmail.com>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AegleWorks/quasar-engine.git"
+    "url": "git+https://github.com/AegleWorks/Aporhelion.git"
   },
-  "homepage": "https://github.com/AegleWorks/quasar-engine#readme",
+  "homepage": "https://github.com/AegleWorks/Aporhelion#readme",
   "bugs": {
-    "url": "https://github.com/AegleWorks/quasar-engine/issues"
+    "url": "https://github.com/AegleWorks/Aporhelion/issues"
   },
   "keywords": [
     "quasar",

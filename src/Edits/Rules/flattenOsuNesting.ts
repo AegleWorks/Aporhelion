@@ -71,7 +71,6 @@ import {
   type OptimizationRule,
   type RuleContext,
   type Positioned,
-  positionedChildren,
   endOf,
   openRange,
   closeRange,
@@ -81,6 +80,10 @@ import {
 import { attributeValue, normalizeColorValue } from './tagValue'
 import { maxFontSizeFor } from '../../Utils/FontSizeLimits'
 import type { RedNode } from '../../Syntax/RedNode'
+import type { NativeBBCodeSyntax } from '../../BBCode/NativeBBCodeSyntax'
+import { compileNativeResidentSyntax, findResidentSyntaxRow, residentRowReader } from '../../Syntax/ResidentSyntax'
+import { redOccurrenceNavigation, residentOccurrenceNavigation, type OccurrenceNavigation } from '../../Syntax/OccurrenceNavigation'
+import { residentOsuNewlines } from '../../Semantic/osu/ResidentOsuNewlines'
 import type { OsuSemanticModel } from '../../Semantic/osu/OsuSemanticModel'
 import { isBlockKind } from '../../BBCode/BBCodeToGreenNode'
 import type { NodeKind } from '../../Types/core'
@@ -157,16 +160,17 @@ export interface FlattenOsuNestingContext {
 
 type Outcome = 'drop' | 'split' | 'leave'
 
+type NestingPosition = { start: number; node: Pick<Positioned['node'], 'kind' | 'text' | 'width' | 'leadingWidth' | 'trailingWidth' | 'childCount'> }
+
 interface ForceEntry {
   /** Nearest same-kind ancestor currently governing this branch of the tree. */
-  readonly ancestor: Positioned
+  readonly ancestor: NestingPosition
   /**
    * The direct child of `ancestor` on the path down to here — the boundary a
-   * split closes/reopens around. `null` until the walk has descended exactly
-   * one level below `ancestor` (filled in by the caller on the next step;
-   * see `scan`).
+   * split closes/reopens around. Set by the scan of `ancestor` before
+   * visiting each of its children.
    */
-  readonly topChild: Positioned | null
+  topChild: NestingPosition | null
 }
 
 export class FlattenOsuNestingRule implements OptimizationRule {
@@ -185,10 +189,66 @@ export class FlattenOsuNestingRule implements OptimizationRule {
   constructor(private readonly context: FlattenOsuNestingContext = {}) {}
 
   run(context: RuleContext): PlannedEdit[] {
-    const sink: PlannedEdit[] = []
-    const splitBoundaries = new Set<string>()
     this.redByStart = undefined
-    this.scan({ node: context.root, start: 0 }, new Map(), context.source, splitBoundaries, sink)
+    const children = function* ({ node, start }: Positioned): Iterable<Positioned> {
+      start += node.leadingWidth
+      for (const child of node.children) {
+        yield { node: child, start }
+        start += child.width
+      }
+    }
+    const semantic = this.context.semantic
+    return this.plan({ node: context.root, start: 0 }, context.source, children, (position, sink) => {
+      if (!semantic) return
+      const node = this.ensureRedByStart()?.get(position.start)
+      if (node) this.fixupBlockNewlines(position, node, redOccurrenceNavigation, n => n.range, semantic, sink)
+    })
+  }
+
+  /** Use the export parser's closed rows. Build navigation only for a dropped block. */
+  runNative(arena: NativeBBCodeSyntax, root: number, source: string): PlannedEdit[] {
+    const position = (row: number, start: number) => ({ row, start, node: {
+      kind: arena.kind(row), text: arena.text(row), width: arena.widths[row],
+      leadingWidth: arena.leading[row], trailingWidth: arena.trailing[row], childCount: arena.childCounts[row],
+    } })
+    const children = function* (parent: ReturnType<typeof position>) {
+      let start = parent.start + parent.node.leadingWidth
+      const first = arena.firstChild[parent.row]
+      for (let i = first; i < first + parent.node.childCount; i++) {
+        const row = arena.children[i]
+        yield position(row, start)
+        start += arena.widths[row]
+      }
+    }
+    const navigation = () => {
+      const syntax = compileNativeResidentSyntax(arena, root)
+      const read = residentRowReader(syntax)
+      return { syntax, read, nav: residentOccurrenceNavigation(read, source),
+        semantic: residentOsuNewlines(syntax, source, 'osu', read) }
+    }
+    let rows: ReturnType<typeof navigation> | undefined
+    return this.plan(position(root, 0), source, children, (child, sink) => {
+      const { syntax, read, nav, semantic } = rows ??= navigation()
+      let row = findResidentSyntaxRow(syntax, child.start)
+      while (row !== undefined) {
+        const entry = read(row)!
+        if (entry.start === child.start && entry.kind === child.node.kind) {
+          this.fixupBlockNewlines(child, row, nav, at => {
+            const entry = read(at)!
+            return { start: entry.start, end: entry.start + entry.width }
+          }, semantic, sink)
+          return
+        }
+        row = entry.parent
+      }
+    })
+  }
+
+  private plan<N extends NestingPosition>(
+    root: N, source: string, children: (node: N) => Iterable<N>, block: (node: N, sink: PlannedEdit[]) => void,
+  ): PlannedEdit[] {
+    const sink: PlannedEdit[] = []
+    this.scan(root, new Map(), source, new Set(), sink, children, block)
     sink.sort((a, b) => a.start - b.start || a.end - b.end)
     return sink
   }
@@ -201,59 +261,49 @@ export class FlattenOsuNestingRule implements OptimizationRule {
     return this.redByStart
   }
 
-  private scan(
-    item: Positioned,
-    inForce: ReadonlyMap<string, ForceEntry>,
+  private scan<N extends NestingPosition>(
+    item: N,
+    inForce: Map<string, ForceEntry>,
     source: string,
     splitBoundaries: Set<string>,
     sink: PlannedEdit[],
+    children: (node: N) => Iterable<N>,
+    block: (node: N, sink: PlannedEdit[]) => void,
+    parentEntry?: ForceEntry,
   ): void {
-    for (const child of positionedChildren(item)) {
-      const kind = child.node.kind
-      const tracked = IDEMPOTENT_KINDS.has(kind) || VALUE_KINDS.has(kind)
-
-      let base = inForce
-      const pending = [...base.entries()].filter(([, e]) => e.topChild === null)
-      if (pending.length > 0) {
-        const copy = new Map(base)
-        for (const [k, e] of pending) copy.set(k, { ancestor: e.ancestor, topChild: child })
-        base = copy
+    for (const child of children(item)) {
+      const { node } = child
+      if (parentEntry) parentEntry.topChild = child
+      const kind = node.kind
+      if (!isFlattenOsuNestingCandidate(kind)) {
+        if (node.childCount > 0) this.scan(child, inForce, source, splitBoundaries, sink, children, block)
+        continue
       }
-
-      let nextInForce = base
-      if (tracked) {
-        const entry = base.get(kind)
-        if (entry) {
-          const outcome = this.resolve(kind, entry, child, source, splitBoundaries, sink)
-          if (outcome === 'drop') {
-            nextInForce = base
-          } else {
-            const copy = new Map(base)
-            copy.set(kind, { ancestor: child, topChild: null })
-            nextInForce = copy
-          }
-        } else {
-          const copy = new Map(base)
-          copy.set(kind, { ancestor: child, topChild: null })
-          nextInForce = copy
-        }
+      const previous = inForce.get(kind)
+      if (previous && this.resolve(kind, previous, child, source, splitBoundaries, sink) === 'drop') {
+        if (BLOCK_NEWLINE_KINDS.has(kind)) block(child, sink)
+        if (node.childCount > 0) this.scan(child, inForce, source, splitBoundaries, sink, children, block)
+        continue
       }
-
-      this.scan(child, nextInForce, source, splitBoundaries, sink)
+      if (node.childCount === 0) continue
+      const current: ForceEntry = { ancestor: child, topChild: null }
+      inForce.set(kind, current)
+      this.scan(child, inForce, source, splitBoundaries, sink, children, block, current)
+      if (previous) inForce.set(kind, previous)
+      else inForce.delete(kind)
     }
   }
 
   private resolve(
     kind: string,
     entry: ForceEntry,
-    child: Positioned,
+    child: NestingPosition,
     source: string,
     splitBoundaries: Set<string>,
     sink: PlannedEdit[],
   ): Outcome {
     if (IDEMPOTENT_KINDS.has(kind)) {
       this.dropInner(child, sink)
-      if (BLOCK_NEWLINE_KINDS.has(kind)) this.fixupBlockNewlines(child, source, sink)
       return 'drop'
     }
 
@@ -292,7 +342,7 @@ export class FlattenOsuNestingRule implements OptimizationRule {
     return 'leave'
   }
 
-  private dropInner(child: Positioned, sink: PlannedEdit[]): void {
+  private dropInner(child: NestingPosition, sink: PlannedEdit[]): void {
     if (!hasBothDelimiters(child)) return
     const label = 'Flatten osu!-unsupported nesting'
     sink.push(deletion(openRange(child), this.id, this.priority, label))
@@ -337,116 +387,49 @@ export class FlattenOsuNestingRule implements OptimizationRule {
    *    while chasing the corpus metric (`Tests/ExportOsuNesting.test.ts`
    *    covers this).
    */
-  private fixupBlockNewlines(child: Positioned, source: string, sink: PlannedEdit[]): void {
-    const semantic = this.context.semantic
-    if (!semantic) return
-    const redChild = this.ensureRedByStart()?.get(child.start)
-    if (!redChild) return
-
-    const isNL = (n: RedNode) => n.kind === 'spacing' || n.kind === 'empty_line'
+  private fixupBlockNewlines<N>(
+    child: NestingPosition, node: N, nav: OccurrenceNavigation<N>,
+    range: (node: N) => { start: number; end: number },
+    semantic: { isNewlineSwallowed(node: N): boolean }, sink: PlannedEdit[],
+  ): void {
+    const isNewline = (n: N) => nav.kind(n) === 'spacing' || nav.kind(n) === 'empty_line'
     const label = 'Reconcile newlines around a flattened osu! block tag'
-
-    // ── open side ──
-    {
-      const leading: RedNode[] = []
-      for (const c of redChild.children) {
-        if (isNL(c)) leading.push(c)
-        else break
-      }
-      const prev = redChild.previousSibling
-      // `prev` itself is NEVER touched (see the doc comment: none of these
-      // four kinds' `beforeOpen` rule is anything but `'none'`, so a newline
-      // before `child` is never eaten on `child`'s account). Its mere
-      // EXISTENCE is what matters here, not its current swallow verdict —
-      // it may already be invisible for a reason that has nothing to do
-      // with `child` at all (`[heading]x[/heading]\n[centre]…[/centre]`:
-      // that `\n` is eaten by `heading`'s OWN afterClose, not by anything
-      // `child` (the inner `centre`) does), and inserting a SECOND newline
-      // on top of a real, un-deleted one is a genuine extra blank line —
-      // measured on `docs/ai/gallery-osu/24-zenobia.bbcode` chasing the
-      // corpus metric, see `Tests/ExportOsuNesting.test.ts`'s regression
-      // case for the minimal repro.
-      let sawVisible = !!prev && isNL(prev)
-      for (const n of leading) {
-        if (semantic.isNewlineSwallowed(n)) {
-          sink.push(deletion(n.range, this.id, this.priority, label))
-        } else {
-          sawVisible = true
-        }
-      }
-      // A `prev` that already renders as its own BLOCK (another div, a
-      // `[youtube]` embed, …) already starts `child`'s content on a fresh
-      // line by itself — browsers put whatever follows a block box on a new
-      // line with no `<br>` needed, the same reason the ORIGINAL nested
-      // `[centre]` never needed one to separate from what was outside it.
-      // Inserting here anyway added a real, counted `<br>` real osu! never
-      // had (measured on `docs/ai/gallery/16-galileo.bbcode`'s `[quote]…
-      // [/quote]\n\n[centre][size=85]…` seam — `prev` there is a plain
-      // newline already, so THIS check does not even apply to it; the
-      // symmetric case that DOES need it is caught on the close side, next).
-      // Only `text` (or nothing at all) glues without any separator of its
-      // own — an INLINE tag (`[b]`, `[color]`, …) doesn't either, so it
-      // still needs the inserted newline; `isBlockKind` is what tells the
-      // two apart.
-      if (!sawVisible && prev && !isSelfSeparating(prev.kind)) {
-        sink.push({ start: child.start, end: child.start, text: '\n', ruleId: this.id, priority: this.priority, label })
-      }
+    const insert = (at: number) => {
+      sink.push({ start: at, end: at, text: '\n', ruleId: this.id, priority: this.priority, label })
     }
+    const remove = (n: N) => sink.push(deletion(range(n), this.id, this.priority, label))
 
-    // ── close side ──
-    {
-      const trailing: RedNode[] = []
-      for (let i = redChild.children.length - 1; i >= 0; i--) {
-        const c = redChild.children[i]
-        if (isNL(c)) trailing.unshift(c)
-        else break
-      }
-      let sawVisible = false
-      for (const n of trailing) {
-        if (semantic.isNewlineSwallowed(n)) {
-          sink.push(deletion(n.range, this.id, this.priority, label))
-        } else {
-          sawVisible = true
-        }
-      }
-
-      // The run of sibling newlines `child`'s afterClose budget can still
-      // reach — deleting whichever ones the model says it is still
-      // crediting to `child` specifically (`eatenAfterClosingTag` stops at
-      // the budget on its own, so this never over-deletes into a run that
-      // belongs to something further back). The first NON-swallowed one
-      // found already satisfies "a visible newline sits at the seam", same
-      // as the leading-side `prev` check.
-      let next = redChild.nextSibling
-      let nextExists = !!next
-      while (next && isNL(next)) {
-        if (semantic.isNewlineSwallowed(next)) {
-          sink.push(deletion(next.range, this.id, this.priority, label))
-          next = next.nextSibling
-        } else {
-          sawVisible = true
-          break
-        }
-      }
-
-      // Same block-kind exception as the open side, mirrored: `next` here is
-      // whatever the walk above stopped on — either `null` (ran out) or the
-      // first non-newline sibling. A block one (`[youtube]`, another div, …)
-      // already starts on its own line with no `<br>`; measured on
-      // `docs/ai/gallery/16-galileo.bbcode`'s `…primera vez ✦[/color][/size]
-      // [/centre]\n[youtube]…` seam — the ORIGINAL nested render showed
-      // ZERO `<br>` there (osu-web's own `[youtube]` embed is block-level),
-      // so inserting one after flattening was the actual corpus-metric
-      // regression this whole method exists to close.
-      if (!sawVisible && nextExists && !(next && isSelfSeparating(next.kind))) {
-        const end = endOf(child)
-        sink.push({ start: end, end, text: '\n', ruleId: this.id, priority: this.priority, label })
-      }
+    const previous = nav.previous(node)
+    let visible = previous !== null && isNewline(previous)
+    for (let first = nav.first(node); first !== null && isNewline(first); first = nav.next(first)) {
+      if (semantic.isNewlineSwallowed(first)) remove(first)
+      else visible = true
     }
+    if (!visible && previous !== null && !isSelfSeparating(nav.kind(previous) as NodeKind)) insert(child.start)
+
+    const trailing: N[] = []
+    for (let last = nav.last(node); last !== null && isNewline(last); last = nav.previous(last)) trailing.push(last)
+    visible = false
+    for (let i = trailing.length - 1; i >= 0; i--) {
+      const n = trailing[i]
+      if (semantic.isNewlineSwallowed(n)) remove(n)
+      else visible = true
+    }
+    let next = nav.next(node)
+    const nextExists = next !== null
+    while (next !== null && isNewline(next)) {
+      if (!semantic.isNewlineSwallowed(next)) {
+        visible = true
+        break
+      }
+      remove(next)
+      next = nav.next(next)
+    }
+    if (!visible && nextExists && (next === null || !isSelfSeparating(nav.kind(next) as NodeKind))) insert(endOf(child))
   }
 
   /** Rewrites just the numeric value inside a `[size=N]` opening delimiter. */
-  private rewriteSizeValue(child: Positioned, source: string, compound: number, sink: PlannedEdit[]): void {
+  private rewriteSizeValue(child: NestingPosition, source: string, compound: number, sink: PlannedEdit[]): void {
     const open = openRange(child)
     const openText = source.slice(open.start, open.end)
     const eq = openText.indexOf('=')

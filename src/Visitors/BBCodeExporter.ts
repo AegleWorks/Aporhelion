@@ -10,6 +10,9 @@
 
 import { RedNode, isRedTreeMutated } from '../Syntax/RedNode'
 import {
+  isResidentLiteral, residentRedAtRow, residentRowReader, residentRowsOfKinds, residentSyntaxFor, type ResidentSyntax,
+} from '../Syntax/ResidentSyntax'
+import {
   GREEN_FLAG_HAS_DOLLAR,
   GREEN_FLAG_HAS_SAME_NAME_NEST,
   GREEN_FLAG_NON_CANONICAL_EXPORT,
@@ -17,12 +20,18 @@ import {
 } from '../Syntax/GreenNode'
 import { Visitor } from './Visitor'
 import type { VisitorContext } from './Visitor'
-import { TagRegistry, extractTextContent, type TagDefinition } from '../Model/TagRegistry'
+import { TagRegistry, extractTextContent, segmentsToBBCode, type TagDefinition } from '../Model/TagRegistry'
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { OsuSemanticModel } from '../Semantic/osu/OsuSemanticModel'
-import { parseBBCode } from '../BBCode/Parser'
-import { greenToRedNode, extractGreenNodeMetadata } from '../BBCode/BBCodeToGreenNode'
-import { stringifyEffectParams, GRADIENT_DEFAULTS, type EffectParams, type StyledSegment } from '../Utils/EffectMath'
+import { residentOsuNewlines } from '../Semantic/osu/ResidentOsuNewlines'
+import { parseNativeBBCode } from '../BBCode/NativeBBCodeSyntax'
+import { readTagAttrs } from '../Lexer/BBCodeLexer'
+import { boxTitleAttributes, extractGreenNodeMetadata } from '../BBCode/BBCodeToGreenNode'
+import { residentTitleSyntax } from '../BBCode/ResidentTitle'
+import {
+  evaluateEffect, parseEffectParams, stringifyEffectParams, GRADIENT_DEFAULTS, type EffectKind, type EffectParams,
+  type StyledSegment,
+} from '../Utils/EffectMath'
 import { resolveEditConflicts } from '../Edits/EditPlan'
 import { applyEditsToSource } from '../Edits/applyEdits'
 import { FlattenOsuNestingRule } from '../Edits/Rules/flattenOsuNesting'
@@ -83,56 +92,19 @@ function expandTokenRefs(text: string, resolve: TokenResolverFn): string {
 }
 
 /**
- * Rewrites `osu`-target export text so it never publishes a same-name tag
- * nested inside an identical one — osu!'s per-family lazy pairing mangles
- * that (see `Edits/Rules/flattenOsuNesting.ts`'s doc comment). Re-parses the
- * ALREADY-EXPORTED text (never the source document — `quasar-exporter-no-
- * trivia`'s whole-document-rewrite warning is about the SOURCE, and this
- * text has no author spelling left to lose) with the widest dialect so every
- * tag the exporter could have produced is recognised, runs the rule, and
- * applies its edits. A parse failure (should not happen against Quasar's own
- * export output) fails safe by returning the text untouched rather than
- * throwing out of `export()`.
- *
- * Also hands the rule a THUNK that builds a RedNode view of that SAME parse
- * (`greenToRedNode`, no store — this is a one-off read, not a document the
- * incremental parser will ever touch again) on demand, plus an `osu`
- * {@link OsuSemanticModel} of that same tree, so a dropped
- * BLOCK tag (`center`/`left`/`right`/`heading`) can reconcile the newlines it
- * used to eat against `NEWLINE_RULES` — see `FlattenOsuNestingRule.
- * fixupBlockNewlines`'s own doc comment. A thunk, not the tree itself: most
- * exports have no block-kind same-name nesting at all, and building it
- * unconditionally cost the 547 KB fixture roughly 15× its export budget
- * (`export.perf.test.ts`) for documents that never needed it.
- *
- * Deliberately just this one rule, not the general-purpose cleanup rules
- * (`MergeAdjacentRule`, `ReorderWrappersRule`, …) an earlier version also
- * ran afterward to settle an empty-tag seam a split could leave. Those rules
- * act on the WHOLE document, not just the seam this rule touched, and they
- * reorder/merge tags this rule never came near (`MilHibri.test.ts` caught
- * this: an untouched, author-ordered `[color][b]…[/b][/color]` came back
- * silently reordered to `[b][color]…[/color][/b]`). Changing export output
- * the product rule never asked to change is worse than leaving a rare
- * artifact, so that empty-seam case is instead handled locally, inside
- * `emitSplit` itself (deleting the ancestor's own delimiter on a side with
- * nothing else, rather than duplicating it into an empty pair).
+ * Only exports with potential same-name nesting need an osu! reparse.
+ * The parser's closed rows are enough to plan the edits. Dropped blocks
+ * consult the same newline rules the renderer uses.
  */
 function flattenOsuUnsupportedNesting(source: string): string {
   if (!source || !mayHaveSameNameNesting(source)) return source
-  let root
+  let proposed
   try {
-    // 'osu', not 'lyne': this text was JUST produced for target 'osu', so
-    // every tag in it is already one osu! recognises. Re-parsing with the
-    // wider 'lyne' dialect would be more permissive but is also incomplete
-    // for plain BBCode tags that only exist in the osu!/miliastry table —
-    // `left` is one (`OSU_TAG_TO_KIND_ENTRIES` has it, `LYNE_CANONICAL_TAG_TO_KIND`
-    // does not), and re-parsing it as 'lyne' would silently leave `[left]`
-    // as literal text instead of a tag this rule needs to see.
-    root = parseBBCode(source, { dialect: 'osu' })
+    const { arena, root } = parseNativeBBCode(source, { dialect: 'osu' })
+    proposed = new FlattenOsuNestingRule().runNative(arena, root, source)
   } catch {
     return source
   }
-  const proposed = new FlattenOsuNestingRule({ redRoot: () => greenToRedNode(root), semantic: new OsuSemanticModel('osu') }).run({ source, root })
   if (proposed.length === 0) return source
   const plan = resolveEditConflicts(proposed, source.length)
   return applyEditsToSource(source, plan.accepted)
@@ -140,10 +112,6 @@ function flattenOsuUnsupportedNesting(source: string): string {
 
 // Module-level on purpose: `exportChildren` runs once per node with children,
 // and closures created there were a measurable share of a full export.
-function isGhostKind(n: RedNode): boolean {
-  return n.kind === 'discarded_tag' || n.kind === 'discarded_box_close'
-}
-
 function isNewlineKind(n: RedNode): boolean {
   return n.kind === 'spacing' || n.kind === 'empty_line'
 }
@@ -170,6 +138,51 @@ interface PaintState {
   segments: StyledSegment[]
   segmentOf: Uint32Array
   cursor: number
+}
+
+function createPaintState(text: string, segments: StyledSegment[]): PaintState | null {
+  const segmentOf = new Uint32Array(text.length)
+  let at = 0
+  for (let i = 0; i < segments.length; i++) {
+    const length = segments[i].text.length
+    if (!text.startsWith(segments[i].text, at)) return null
+    segmentOf.fill(i, at, at + length)
+    at += length
+  }
+  return at === text.length ? { text, segments, segmentOf, cursor: 0 } : null
+}
+
+/** Skip line breaks carried by separate syntax nodes when locating the next text run. */
+function alignPaintCursor(paint: PaintState, text: string): boolean {
+  if (text.length === 0 || paint.text.startsWith(text, paint.cursor)) return true
+  let cursor = paint.cursor
+  while (cursor < paint.text.length && paint.text.charCodeAt(cursor) === 0x0a) {
+    cursor++
+    if (paint.text.startsWith(text, cursor)) {
+      paint.cursor = cursor
+      return true
+    }
+  }
+  return false
+}
+
+function paintText(paint: PaintState, text: string): string {
+  if (!alignPaintCursor(paint, text)) return text
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const index = paint.segmentOf[paint.cursor + i]
+    const segment = paint.segments[index]
+    let end = i + 1
+    while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
+    const run = text.slice(i, end)
+    if (segment.color !== undefined) out += `[color=${segment.color}]${run}[/color]`
+    else if (segment.size !== undefined) out += `[size=${segment.size}]${run}[/size]`
+    else out += run
+    i = end
+  }
+  paint.cursor += text.length
+  return out
 }
 
 /** A box title that holds an effect, which osu! would publish as literal tags. */
@@ -549,12 +562,16 @@ export class BBCodeExporter extends Visitor<string> {
    */
   visit(node: RedNode, context?: VisitorContext): string {
     if (context) this.context = context
+    this.beginExport()
+    return this.exportNode(node)
+  }
+
+  private beginExport(): void {
     this.depth = 0
     this.semantic = null
     this.paint = null
     this.expandTokens =
       this.tokenResolver !== undefined && this.shouldResolveTokens() ? this.tokenResolver : null
-    return this.exportNode(node)
   }
 
   /**
@@ -603,24 +620,32 @@ export class BBCodeExporter extends Visitor<string> {
         unmutated &&
         (flags & GREEN_FLAG_NON_CANONICAL_EXPORT) === 0 &&
         (!expandingTokens || (flags & GREEN_FLAG_HAS_DOLLAR) === 0)
+      if (!canPassthrough && unmutated && sourceOpt?.length === green.width) {
+        const syntax = residentSyntaxFor(root)
+        if (syntax && isResidentLiteral(syntax) && (!expandingTokens || (flags & GREEN_FLAG_HAS_DOLLAR) === 0)) {
+          return sourceOpt.replace(/\r\n?/g, '\n')
+        }
+        if (syntax) {
+          this.beginExport()
+          const raw = exportResidentFormatting(syntax, sourceOpt, this.target, this.expandTokens, row => {
+            const projected = residentRedAtRow(root, row)
+            return projected ? this.exportNode(projected) : undefined
+          }, row => {
+            const projected = residentRedAtRow(root, row)
+            return projected ? this.getTagAttributes(projected) : undefined
+          })
+          if (raw !== undefined) return this.target === 'osu' ? flattenOsuUnsupportedNesting(raw) : raw
+        }
+      }
       const needsFlattenCheck =
         this.target === 'osu' &&
         (!unmutated || (flags & (GREEN_FLAG_NON_CANONICAL_EXPORT | GREEN_FLAG_HAS_SAME_NAME_NEST)) !== 0)
 
-      // O(1) exact passthrough: when the parsed Green tree proves every node
-      // serializes identically to its source span (and no osu! nesting flatten
-      // can trigger), return `source` directly without walking or materializing
-      // the Red tree.
-      if (
-        canPassthrough &&
-        !needsFlattenCheck &&
-        sourceOpt !== undefined &&
-        sourceOpt.length === green.width
-      ) {
-        return sourceOpt
-      }
-
-      const raw = this.visit(root)
+      // When serialization would reproduce the source, avoid the Red walk
+      // even if osu! still has to flatten nesting in that exact text.
+      const raw = canPassthrough && sourceOpt !== undefined && sourceOpt.length === green.width
+        ? sourceOpt
+        : this.visit(root)
       // osu! cannot nest a tag inside an identical one (see
       // `Edits/Rules/flattenOsuNesting.ts`'s doc comment and the
       // `quasar-nested-color-is-supported` memory) — every other target is
@@ -720,22 +745,7 @@ export class BBCodeExporter extends Visitor<string> {
           continue
         }
 
-        const region = children.slice(regionStart, i)
-        const semantic = this.semanticModel()
-        const pendingRealRule = pendingRealChild ? semantic.closingBudget(pendingRealChild) : null
-        const newlineNodes = region.filter(isNewlineKind)
-        const naturalCount = pendingRealRule ? Math.min(newlineNodes.length, pendingRealRule.afterClose) : 0
-
-        let newlineIndex = 0
-        for (const regionChild of region) {
-          if (isGhostKind(regionChild)) {
-            out += this.exportNode(regionChild) // always '' — see exportNode
-            continue
-          }
-          const k = newlineIndex++
-          const swallowed = semantic.isNewlineSwallowed(regionChild)
-          if (k < naturalCount || !swallowed) out += '\n'
-        }
+        out += this.exportGhostNewlines(children.slice(regionStart, i).filter(isNewlineKind), pendingRealChild)
         pendingRealChild = null
         continue
       }
@@ -747,68 +757,31 @@ export class BBCodeExporter extends Visitor<string> {
     return out
   }
 
+  private exportGhostNewlines(newlines: readonly RedNode[], previous: RedNode | null): string {
+    const semantic = this.semanticModel()
+    const naturalCount = previous ? semantic.closingBudget(previous)?.afterClose ?? 0 : 0
+    let out = ''
+    for (let i = 0; i < newlines.length; i++) {
+      if (i < naturalCount || !semantic.isNewlineSwallowed(newlines[i])) out += '\n'
+    }
+    return out
+  }
+
   /**
    * Export an effect's children with its segments painted onto their text.
    * `null` when the segments do not spell the children's text, so the caller
    * can fall back to the plain segments.
    */
-  private paintChildren(node: RedNode, segments: StyledSegment[]): string | null {
-    const text = extractTextContent(node)
-    const segmentOf = new Uint32Array(text.length)
-    let at = 0
-    for (let i = 0; i < segments.length; i++) {
-      const len = segments[i].text.length
-      if (text.slice(at, at + len) !== segments[i].text) return null
-      segmentOf.fill(i, at, at + len)
-      at += len
-    }
-    if (at !== text.length) return null
+  private paintChildren(node: RedNode, segments: StyledSegment[], text = extractTextContent(node)): string | null {
+    const paint = createPaintState(text, segments)
+    if (!paint) return null
     const outer = this.paint
-    this.paint = { text, segments, segmentOf, cursor: 0 }
+    this.paint = paint
     try {
       return this.exportChildren(node)
     } finally {
       this.paint = outer
     }
-  }
-
-  /**
-   * Align `p.cursor` to `needle`, skipping only intervening `\n` characters
-   * emitted by `spacing`/`empty_line` nodes. Handles needles that themselves
-   * begin with `\n` (e.g. `[imagemap]\nhttps://...`).
-   */
-  private alignPaintCursor(p: PaintState, needle: string): boolean {
-    if (needle.length === 0) return true
-    if (p.text.startsWith(needle, p.cursor)) return true
-    let c = p.cursor
-    while (c < p.text.length && p.text.charCodeAt(c) === 0x0A) {
-      c++
-      if (p.text.startsWith(needle, c)) {
-        p.cursor = c
-        return true
-      }
-    }
-    return false
-  }
-
-  /** One text node's share of the painted effect, as styled runs. */
-  private paintText(text: string): string {
-    const p = this.paint!
-    if (!this.alignPaintCursor(p, text)) return text
-    let out = ''
-    let i = 0
-    while (i < text.length) {
-      const seg = p.segments[p.segmentOf[p.cursor + i]]
-      let j = i + 1
-      while (j < text.length && p.segmentOf[p.cursor + j] === p.segmentOf[p.cursor + i]) j++
-      const run = text.slice(i, j)
-      if (seg.color !== undefined) out += `[color=${seg.color}]${run}[/color]`
-      else if (seg.size !== undefined) out += `[size=${seg.size}]${run}[/size]`
-      else out += run
-      i = j
-    }
-    p.cursor += text.length
-    return out
   }
 
   private exportNode(node: RedNode): string {
@@ -828,19 +801,17 @@ export class BBCodeExporter extends Visitor<string> {
       } finally {
         this.paint = outer
         const skipped = extractTextContent(node)
-        if (this.alignPaintCursor(outer, skipped)) {
+        if (alignPaintCursor(outer, skipped)) {
           outer.cursor += skipped.length
         }
       }
     }
 
-    const tagDef = this.registry.getByKind(node.kind)
-
     // Text nodes
     if (node.kind === 'text') {
       let out: string
       if (this.paint !== null) {
-        out = this.paintText(node.text)
+        out = paintText(this.paint, node.text)
       } else {
         out = node.text
         if (this.expandTokens !== null) out = expandTokenRefs(out, this.expandTokens)
@@ -897,6 +868,7 @@ export class BBCodeExporter extends Visitor<string> {
       return this.exportChildren(node)
     }
 
+    const tagDef = this.registry.getByKind(node.kind)
     // Custom tag handlers from registry
     // When target is 'miliastry', skip custom handlers for Miliastry-native tags
     // so they serialize as-is instead of expanding to osu!-compatible formats.
@@ -906,7 +878,7 @@ export class BBCodeExporter extends Visitor<string> {
         source: this.context.source,
         visitChildren: (n) => this.exportChildren(n),
         renderChild: () => ({ kind: 'text', text: '', children: [], props: {} }),
-        paintChildren: (n, segments) => this.paintChildren(n, segments),
+        paintChildren: (n, segments, text) => this.paintChildren(n, segments, text),
       })
     }
 
@@ -1250,5 +1222,334 @@ export class BBCodeExporter extends Visitor<string> {
     }
 
     return ''
+  }
+}
+
+const RESIDENT_FORMAT_KINDS = new Set([
+  'bold', 'italic', 'underline', 'strikethrough', 'center', 'left', 'right', 'spoiler', 'quote', 'color', 'font_size',
+  'inline_code', 'url', 'image', 'video', 'audio', 'list', 'list_item', 'heading', 'box', 'boxw', 'spoilerbox',
+  'notice', 'wnotice', 'profile', 'email', 'font', 'gradient',
+])
+const RESIDENT_RAW_BODY_KINDS = new Set(['code', 'imagemap'])
+const RESIDENT_TRANSPARENT_KINDS = new Set(['document', 'paragraph', 'group'])
+const RESIDENT_GHOST_KINDS = new Set(['discarded_tag', 'discarded_box_close'])
+const RESIDENT_EFFECTS = new Set<EffectKind>(['gradient', 'grow', 'sinewave', 'rainbow', 'paint'])
+const RESIDENT_EFFECT_FORMAT = new Set(['bold', 'italic', 'underline', 'strikethrough', 'spoiler', 'font_size', 'color', 'url'])
+const RESIDENT_EFFECT_MEDIA = new Set(['image', 'video', 'audio', 'code', 'imagemap'])
+const RESIDENT_FORMAT_TEXT_RE = /[\[\]\\]/
+const RESIDENT_OPEN = /^\[([a-z_*]+)(?=[=\s\]])/i
+const RESIDENT_CANONICAL_HEX = /^\[color=#[0-9a-fA-F]{6}\]$/
+const RESIDENT_TITLE_TAG = /\[\/?(?!b\b|i\b|u\b|s\b|color\b|size\b|c\b)[a-z]/i
+
+function residentExportTitle(raw: string, target: ExportTarget, resolve: TokenResolverFn | null,
+  fragments: Map<string, ResidentSyntax>): string | undefined {
+  const { rawTitle, emptyTitle, color } = boxTitleAttributes(raw)
+  let title = resolve ? expandTokenRefs(rawTitle, resolve) : rawTitle
+  if (target === 'osu' && RESIDENT_TITLE_TAG.test(rawTitle)) {
+    const fragment = residentTitleSyntax(rawTitle, fragments)
+    const expands = fragment.kinds.some(kind => MILIASTRY_INTERNAL_TAGS.has(kind) || MILIASTRY_ONLY_TAGS.has(kind) || LYNE_ONLY_TAGS.has(kind))
+    if (expands) {
+      const serialized = exportResidentFormatting(fragment, rawTitle, target, resolve, () => undefined, () => undefined, fragments, true)
+      if (serialized === undefined) return
+      title = serialized
+    }
+  }
+  const accent = resolve && color?.startsWith('$') ? resolveTokenValue(color, resolve) : color
+  return title || accent ? `=${title}${accent ? `:${accent}` : ''}` : emptyTitle ? '=' : ''
+}
+
+function residentAttrs(
+  kind: string, raw: string | undefined, target: ExportTarget, resolve: TokenResolverFn | null,
+): string | undefined {
+  if (raw === undefined) return kind === 'url' ? undefined : ''
+  const quoted = raw.slice(1)
+  const value = quoted.startsWith('"') && quoted.endsWith('"') || quoted.startsWith("'") && quoted.endsWith("'")
+    ? quoted.slice(1, -1) : quoted
+  const token = (text: string) => resolve && text.startsWith('$') ? resolveTokenValue(text, resolve) : text
+  switch (kind) {
+    case 'color': return `=${normalizeColorToHex(token(value || quoted), target)}`
+    case 'font_size': return value ? `=${clampFontSizeValue(token(value), target)}` : raw
+    case 'url': return value ? `=${value}` : undefined
+    case 'email': {
+      const address = value.replace('mailto:', '')
+      return address ? `=${address}` : ''
+    }
+    case 'font': return value ? `=${token(value)}` : raw
+    case 'image': return value && !/^https?:\/\//i.test(value) ? `=${value}` : `=${token(quoted)}`
+    case 'video':
+    case 'audio': return ''
+    case 'heading': return target === 'osu' ? '' : `=${token(quoted)}`
+    case 'gradient': return token(quoted) === quoted ? raw : undefined
+    case 'quote':
+      return value ? `="${resolve ? expandTokenRefs(value, resolve) : value}"` : raw
+    case 'notice':
+    case 'wnotice':
+      return value ? `=${token(value)}` : raw
+    default:
+      return `=${token(quoted)}`
+  }
+}
+
+function residentUnpaintedBody(
+  source: string, read: ReturnType<typeof residentRowReader>, from: number, to: number,
+  kind: string, target: ExportTarget, resolve: TokenResolverFn | null,
+): { text: string; published: string } | undefined {
+  let text = ''
+  let published = ''
+  for (let row = from; row < to; row++) {
+    const body = read(row)
+    if (!body || body.size !== 1) return
+    if (kind === 'imagemap' && (body.kind === 'spacing' || body.kind === 'empty_line')) {
+      text += '\n'
+      published += '\n'
+    } else if (body.kind === 'text') {
+      const raw = source.slice(body.start, body.start + body.width)
+      if (!RESIDENT_RAW_BODY_KINDS.has(kind) && RESIDENT_FORMAT_TEXT_RE.test(raw)) return
+      text += raw
+      published += resolve ? expandTokenRefs(raw, resolve) : raw
+    } else return
+  }
+  if (kind === 'imagemap' && target === 'osu' && published) {
+    if (!published.startsWith('\n')) published = '\n' + published
+    if (!published.endsWith('\n')) published += '\n'
+  }
+  return { text, published }
+}
+
+function exportResidentEffect(
+  kind: EffectKind, source: string, read: ReturnType<typeof residentRowReader>, row: number,
+  end: number, start: number, leading: number, target: ExportTarget, resolve: TokenResolverFn | null,
+): { text: string; rendered: string } | undefined {
+  const opening = RESIDENT_OPEN.exec(source.slice(start, start + leading))
+  if (!opening || opening[1].toLowerCase() !== kind) return
+  const attr = readTagAttrs(source, start + opening[0].length, start + leading - 1, kind)
+  if (attr && !attr.startsWith('=')) return
+  let text = ''
+  let formatted = false
+  const parts: { value: string; paint: boolean; consume?: string }[] = []
+  const closes: { row: number; value: string }[] = []
+  for (let child = row + 1; child <= end; child++) {
+    while (closes.at(-1)?.row === child) parts.push({ value: closes.pop()!.value, paint: false })
+    if (child === end) break
+    const node = read(child)
+    if (!node || child + node.size > end) return
+    if (node.kind === 'spacing' || node.kind === 'empty_line') {
+      text += '\n'
+      parts.push({ value: '\n', paint: false })
+    } else if (node.kind === 'text') {
+      const value = source.slice(node.start, node.start + node.width)
+      if (RESIDENT_FORMAT_TEXT_RE.test(value)) return
+      text += value
+      parts.push({ value, paint: true })
+    } else if (RESIDENT_EFFECTS.has(node.kind as EffectKind)) {
+      const nested = exportResidentEffect(node.kind as EffectKind, source, read, child, child + node.size,
+        node.start, node.leading, target, resolve)
+      if (!nested) return
+      text += nested.text
+      formatted = true
+      parts.push({ value: nested.rendered, paint: false, consume: nested.text })
+      child += node.size - 1
+    } else if (RESIDENT_EFFECT_MEDIA.has(node.kind)) {
+      const tag = KIND_TO_TAG_NAME[node.kind]
+      const open = RESIDENT_OPEN.exec(source.slice(node.start, node.start + node.leading))
+      const close = source.slice(node.start + node.width - node.trailing, node.start + node.width)
+      const imagemap = node.kind === 'imagemap'
+      if (open?.[1].toLowerCase() !== tag || close.toLowerCase() !== `[/${tag}]` || (!imagemap && node.size !== 2)) return
+      const raw = readTagAttrs(source, node.start + open[0].length, node.start + node.leading - 1, tag)
+      if (raw && !raw.startsWith('=')) return
+      if (raw && (node.kind === 'code' || imagemap)) return
+      const attrs = residentAttrs(node.kind, raw || undefined, target, resolve)
+      if (attrs === undefined) return
+      const body = residentUnpaintedBody(source, read, child + 1, child + node.size, node.kind, target, resolve)
+      if (!body) return
+      text += body.text
+      formatted = true
+      parts.push({ value: `[${tag}${attrs}]${body.published}[/${tag}]`, paint: false, consume: body.text })
+      child += node.size - 1
+    } else if (RESIDENT_EFFECT_FORMAT.has(node.kind)) {
+      const tag = KIND_TO_TAG_NAME[node.kind]
+      const opener = source.slice(node.start, node.start + node.leading)
+      const close = source.slice(node.start + node.width - node.trailing, node.start + node.width)
+      if (close.toLowerCase() !== `[/${tag}]`) return
+      let attrs = ''
+      if (node.kind === 'font_size') {
+        const raw = /^\[size(=\d+)\]$/i.exec(opener)?.[1]
+        if (!raw) return
+        attrs = residentAttrs(node.kind, raw, target, resolve) ?? ''
+      } else if (node.kind === 'color' || node.kind === 'url') {
+        const raw = (node.kind === 'color' ? /^\[color(=#[0-9a-f]{6})\]$/i : /^\[url(=https?:\/\/[^\s\[\]'"]+)\]$/i).exec(opener)?.[1]
+        if (!raw) return
+        attrs = residentAttrs(node.kind, raw, target, resolve) ?? ''
+      } else if (opener.toLowerCase() !== `[${tag}]`) return
+      formatted = true
+      parts.push({ value: `[${tag}${attrs}]`, paint: false })
+      closes.push({ row: child + node.size, value: `[/${tag}]` })
+    } else return
+  }
+  if (!text) return
+  let value = attr.slice(1)
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1)
+  }
+  const params = parseEffectParams(value)
+  const styled = evaluateEffect(text, kind, params)
+  if (styled.length === 0) return
+  const paint = formatted && createPaintState(text, styled)
+  if (!paint) return { text, rendered: segmentsToBBCode(styled) }
+  let rendered = ''
+  for (const part of parts) {
+    if (part.consume !== undefined && alignPaintCursor(paint, part.consume)) paint.cursor += part.consume.length
+    rendered += part.paint ? paintText(paint, part.value) : part.value
+  }
+  return { text, rendered }
+}
+
+interface GhostRegion {
+  readonly end: number
+  readonly newlines: readonly number[]
+  readonly previous?: number
+}
+
+/** Keep the sibling region together wherever a removed closer affects newline budgets. */
+function residentGhostRegions(
+  syntax: ResidentSyntax, read: ReturnType<typeof residentRowReader>, target: ExportTarget,
+): Map<number, GhostRegion> | undefined {
+  const parents = new Set<number>()
+  for (const row of residentRowsOfKinds(syntax, RESIDENT_GHOST_KINDS)) {
+    const parent = read(row)?.parent
+    if (parent === undefined) return
+    parents.add(parent)
+  }
+  const regions = new Map<number, GhostRegion>()
+  for (const parent of parents) {
+    const owner = read(parent)
+    if (!owner) return
+    // The degraded wrappers export each child directly and retain all newlines.
+    if (target === 'osu' && (LYNE_ONLY_TAGS.has(owner.kind) || MILIASTRY_ONLY_TAGS.has(owner.kind)) &&
+      owner.kind !== 'group') continue
+    const end = parent + owner.size
+    let previous: number | undefined
+    for (let row = parent + 1; row < end;) {
+      const entry = read(row)
+      if (!entry || entry.size < 1) return
+      const start = row
+      let part: typeof entry | undefined = entry
+      let hasGhost = false
+      const newlines: number[] = []
+      while (row < end && part && part.size > 0) {
+        if (RESIDENT_GHOST_KINDS.has(part.kind)) hasGhost = true
+        else if (part.kind === 'spacing' || part.kind === 'empty_line') newlines.push(row)
+        else break
+        row += part.size
+        part = read(row)
+      }
+      if (row === start) {
+        previous = row
+        row += entry.size
+      } else {
+        if (hasGhost) regions.set(start, { end: row, newlines, previous })
+        previous = undefined
+      }
+    }
+  }
+  return regions
+}
+
+function exportResidentFormatting(
+  syntax: ResidentSyntax, source: string, target: ExportTarget, resolve: TokenResolverFn | null,
+  fallback: (row: number) => string | undefined, attributes: (row: number) => string | undefined,
+  fragments = new Map<string, ResidentSyntax>(), titleSlot = false,
+): string | undefined {
+  const at = residentRowReader(syntax)
+  const ghostRegions = residentGhostRegions(syntax, at, target)
+  if (!ghostRegions || (titleSlot && ghostRegions.size)) return
+  const semantic = ghostRegions.size ? residentOsuNewlines(syntax, source, target, at) : undefined
+  const closes: { end: number; text: string }[] = []
+  let out = ''
+  for (let row = 0; row <= syntax.rowCount; row++) {
+    while (closes.at(-1)?.end === row) out += closes.pop()!.text
+    if (row === syntax.rowCount) return out
+    const region = ghostRegions.get(row)
+    if (region && semantic) {
+      const { previous, newlines } = region
+      const naturalCount = previous === undefined ? 0 : semantic.closingBudget(previous)?.afterClose ?? 0
+      for (let i = 0; i < newlines.length; i++) {
+        if (i < naturalCount || !semantic.isNewlineSwallowed(newlines[i])) out += '\n'
+      }
+      row = region.end - 1
+      continue
+    }
+    const node = at(row)
+    if (!node) return
+    const { kind, start, width, leading, size } = node
+    if (RESIDENT_TRANSPARENT_KINDS.has(kind)) continue
+    if (RESIDENT_GHOST_KINDS.has(kind)) {
+      row += size - 1
+      continue
+    }
+    if (kind === 'spacing' || kind === 'empty_line') {
+      out += '\n'
+      continue
+    }
+    if (kind === 'text') {
+      const text = source.slice(start, start + width)
+      if (!RESIDENT_FORMAT_TEXT_RE.test(text)) {
+        out += resolve ? expandTokenRefs(text, resolve) : text
+        continue
+      }
+    }
+    if (target === 'osu' && kind !== 'composition' && (MILIASTRY_ONLY_TAGS.has(kind) || LYNE_ONLY_TAGS.has(kind))) continue
+    if (target !== 'miliastry' && RESIDENT_EFFECTS.has(kind as EffectKind)) {
+      const value = exportResidentEffect(kind as EffectKind, source, at, row, row + size, start, leading, target, resolve)
+      if (value !== undefined) {
+        out += value.rendered
+        row += size - 1
+        continue
+      }
+    }
+    if (RESIDENT_RAW_BODY_KINDS.has(kind)) {
+      const opening = source.slice(start, start + leading)
+      if (opening.toLowerCase() === `[${kind}]`) {
+        const body = residentUnpaintedBody(source, at, row + 1, row + size, kind, target, resolve)
+        if (body) {
+          out += `[${kind}]${body.published}[/${kind}]`
+          row += size - 1
+          continue
+        }
+      }
+    }
+    if (RESIDENT_FORMAT_KINDS.has(kind)) {
+      const rawOpening = source.slice(start, start + leading)
+      if (kind === 'color' && leading === 15 && RESIDENT_CANONICAL_HEX.test(rawOpening)) {
+        out += rawOpening
+        closes.push({ end: row + size, text: '[/color]' })
+        continue
+      }
+      const opening = RESIDENT_OPEN.exec(rawOpening)
+      const name = opening?.[1].toLowerCase()
+      const tag = KIND_TO_TAG_NAME[kind]
+      if (opening && name && (name === tag || kind === 'center' && name === 'center')) {
+        const raw = readTagAttrs(source, start + opening[0].length, start + leading - 1, name)
+        const box = kind === 'box' || kind === 'boxw' || kind === 'spoilerbox'
+        let attrs = raw && !raw.startsWith('=') ? undefined : box ? residentExportTitle(raw, target, resolve, fragments)
+          : residentAttrs(kind, raw || undefined, target, resolve)
+        if (kind === 'url' && (raw === '' || raw === '=' || raw === '=""' || raw === "=''")) {
+          const first = size > 1 ? at(row + 1) : undefined
+          const href = first?.kind === 'text' ? source.slice(first.start, first.start + first.width) : ''
+          if (!RESIDENT_FORMAT_TEXT_RE.test(href)) attrs = `=${href}`
+        }
+        if (attrs === undefined && box) attrs = attributes(row)
+        if (attrs !== undefined) {
+          const emittedTag = target === 'osu' && kind === 'spoilerbox' && attrs ? 'box' : tag
+          out += kind === 'list_item' ? '[*]' : `[${emittedTag}${attrs}]`
+          if (kind !== 'list_item') closes.push({ end: row + size, text: `[/${emittedTag}]` })
+          continue
+        }
+      }
+    }
+    const rendered = fallback(row)
+    if (rendered === undefined) return
+    out += rendered
+    row += size - 1
   }
 }

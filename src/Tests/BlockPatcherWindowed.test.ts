@@ -14,14 +14,17 @@
  * boundaries, block insertions/deletions).
  */
 
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
+import { compileBBCodePages } from '../BBCode/BBCodePages'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { morphHTML } from '../Visitors/DOMMorpher'
 import { patchBlocksInto } from '../Visitors/BlockPatcher'
 import { patchEditableRun } from '../Visitors/EditableRunPatch'
+import { sliceRootForViewport } from '../Visitors/ViewportVirtualizer'
 import { getBlockSplice, registerBlockWindow } from '../Incremental/BlockSplice'
 import { findPreviewTextLeaf } from '../Visitors/PreviewTextLeaves'
+import type { NodeId } from '../Types/core'
 
 const renderer = new HTMLRenderer()
 
@@ -63,6 +66,150 @@ function padded(prefix: string, n = 240): string {
 }
 
 describe('patchBlocksInto — windowed path (model-attached change range)', () => {
+  it('paints simple links and images from a saved native revision and resolves their markers', () => {
+    const line = '[url=https://example.test/?a=1&b=2]Site[/url]\n\n[img]https://example.test/p.png[/img]\n\n'
+    const source = line.repeat(320)
+    const compiledPages = compileBBCodePages(source, 'miliastry', { preferNative: true })
+    const model = new BBCodeDocumentModel({ source, compiledPages, nativeSyntax: true, autoAnalyze: false })
+    const root = model.redRoot!
+    const options = { idMode: 'all', lineHandles: true, textLeafIds: true } as const
+    const renderer = new HTMLRenderer(options)
+    const window = sliceRootForViewport(root, 0, 6)
+    const el = document.createElement('div')
+
+    patchBlocksInto(el, window, { renderer })
+    expect(root.redTree).not.toHaveProperty('realized')
+    const link = el.querySelector('a')!
+    const image = el.querySelector('img')!
+    expect(link.getAttribute('href')).toBe('https://example.test/?a=1&b=2')
+    expect(image.getAttribute('src')).toBe('https://example.test/p.png')
+    expect(root.findById(image.dataset.nodeId as NodeId)?.kind).toBe('image')
+    expect(root.findById(link.querySelector('span')!.getAttribute('data-bb-leaf') as NodeId)?.text).toBe('Site')
+    const reference = new class extends HTMLRenderer {}(options)
+    expect(el.innerHTML).toBe(reference.render(window))
+  })
+
+  it('uses the first rich viewport render for the patch cache and preserves open boxes on edit', () => {
+    const source = '[box=[b]Title[/b]]\n[center][size=140][color=#ABC]Editable[/color][/size][/center]\n' +
+      '[list][*]first[*]second[/list]\n[/box]\n\n' + 'unmounted paragraph\n\n'.repeat(220)
+    const compiledPages = compileBBCodePages(source, 'miliastry', { preferNative: true })
+    expect(compiledPages?.native).toBeDefined()
+    const model = new BBCodeDocumentModel({ source, compiledPages, nativeSyntax: true, autoAnalyze: false })
+    const viewport = () => sliceRootForViewport(model.redRoot!, 0, 8)
+    const options = { lineHandles: true, textLeafIds: true }
+    const renderer = new HTMLRenderer(options)
+    const reference = new class extends HTMLRenderer {}(options)
+    const renderBlocks = vi.spyOn(renderer, 'renderDocumentBlocks')
+    const el = document.createElement('div')
+    const expected = document.createElement('div')
+
+    patchBlocksInto(el, viewport(), { renderer })
+    expected.innerHTML = reference.render(viewport())
+    expect(el.innerHTML).toBe(expected.innerHTML)
+    expect(renderBlocks).toHaveBeenCalledTimes(1)
+    expect(renderBlocks.mock.results[0].value).toHaveLength(8)
+    const details = el.querySelector('details')!
+    details.open = true
+    const leaves = Array.from(details.querySelectorAll('[data-bb-leaf]'))
+    const leaf = leaves.find(node => node.textContent === 'Editable')!
+    const text = leaves.find(node => node.textContent === 'first')!.firstChild!
+    const marker = leaf.getAttribute('data-bb-leaf') as NodeId
+    const start = source.indexOf('Editable')
+    expect(model.redRoot!.findById(marker)?.range).toEqual({ start, end: start + 'Editable'.length })
+    const selection = document.createRange()
+    selection.setStart(text, 2)
+    selection.collapse(true)
+
+    model.applyChange({ start: start + 'Editable'.length, end: start + 'Editable'.length, text: ' here' })
+    expect(patchBlocksInto(el, viewport(), { renderer })).toMatchObject({ mode: 'blocks', windowed: true })
+    expect(el.querySelector('details')).toBe(details)
+    expect(details.open).toBe(true)
+    expect(selection.startContainer).toBe(text)
+    expect(selection.startOffset).toBe(2)
+    expected.innerHTML = reference.render(viewport())
+    expected.querySelector('details')!.open = true
+    expect(el.innerHTML).toBe(expected.innerHTML)
+  })
+
+  it('paints native interactive formatting, resolves markers, and changes only the edited block', () => {
+    const line = '[b][color=#ff0055]Bright[/color][/b] and [size=250][i]large[/i][/size] 😀\n\n'
+    const source = line.repeat(450)
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const renderer = new HTMLRenderer({ lineHandles: true, textLeafIds: true })
+    const el = document.createElement('div')
+    expect(patchBlocksInto(el, model.redRoot, { renderer }).mode).toBe('full')
+    expect(model.redRoot!.redTree).not.toHaveProperty('realized')
+    const first = el.firstElementChild!
+    const last = el.lastElementChild
+    expect(first.querySelector('span[style="font-size:200%;"] em')?.textContent).toBe('large')
+    const bold = first.querySelector('strong')!
+    const leaf = bold.querySelector<HTMLElement>('[data-bb-leaf]')!
+    const text = leaf.firstChild
+    const marker = leaf.getAttribute('data-bb-leaf') as NodeId
+    const node = model.redRoot!.findById(marker)!
+    expect(node.id).toBe(marker)
+    expect(node.range).toEqual({ start: source.indexOf('Bright'), end: source.indexOf('Bright') + 6 })
+    expect(model.redRoot!.findById(bold.getAttribute('data-node-id') as NodeId)?.kind).toBe('bold')
+
+    const start = source.indexOf('Bright') + 2
+    const serialize = vi.spyOn(renderer, 'renderResidentBlocks')
+    model.applyChange({ start, end: start + 1, text: 'ee' })
+    expect(patchBlocksInto(el, model.redRoot, { renderer })).toMatchObject({ mode: 'blocks', windowed: true, patched: 1 })
+    expect(serialize).not.toHaveBeenCalled()
+    expect(leaf.firstChild).toBe(text)
+    serialize.mockRestore()
+    expect(el.firstElementChild).toBe(first)
+    expect(el.lastElementChild).toBe(last)
+    expect(el.innerHTML).toBe(renderer.render(model.redRoot!))
+    const legacy = new class extends HTMLRenderer {}({ lineHandles: true, textLeafIds: true })
+    expect(el.innerHTML).toBe(legacy.render(model.redRoot!))
+  })
+
+  it.each(['miliastry', 'osu'] as const)('paints the mounted lines of a long box with exact interactive HTML (%s)', dialect => {
+    const line = '[SIZE=25.5][b][color=#ff0055]Bright[/color][/b][/size] and [i]plain[/i] 😀\n\n'
+    const source = '[box=Supported]\n' + line.repeat(650) + '[/box]'
+    const model = new BBCodeDocumentModel({ source, dialect, nativeSyntax: true, autoAnalyze: false })
+    const root = model.redRoot!
+    const box = root.childAt(0)!
+    const options = { dialect, lineHandles: true, textLeafIds: true }
+    const renderer = new HTMLRenderer(options)
+    const legacy = new class extends HTMLRenderer {}(options)
+    const expected = legacy.renderWindowedBox(box, 30, 90, 20, 40)
+    const slice = vi.spyOn(box, 'sliceChildren')
+    const html = renderer.renderWindowedBox(box, 30, 90, 20, 40)
+    expect(slice).not.toHaveBeenCalled()
+    expect(html).toBe(expected)
+    const host = document.createElement('div')
+    host.innerHTML = html
+    expect(host.querySelector('span[style^="font-size:"] strong')?.textContent).toBe('Bright')
+    const leaf = host.querySelector('strong [data-bb-leaf]')!
+    const id = leaf.getAttribute('data-bb-leaf') as NodeId
+    expect(root.findById(id)?.text).toBe('Bright')
+  })
+
+  it('paints spanning osu! links in a resident box window with the same selection markers', () => {
+    const dialect = 'osu'
+    const source = '[box=[b]Drawer[/b]]\n' + 'https://a.example/x[b]Bold[/b]TAIL plain text\n\n'.repeat(500) + '[/box]'
+    const model = new BBCodeDocumentModel({ source, dialect, nativeSyntax: true, autoAnalyze: false })
+    const root = model.redRoot!
+    const box = root.childAt(0)!
+    const options = { dialect, idMode: 'blocks', lineHandles: true, textLeafIds: true } as const
+    const compatibility = new HTMLRenderer({ ...options, residentOsuMarkup: false })
+    const expected = compatibility.renderWindowedBox(box, 29, 92, 5, 10)
+    const slice = vi.spyOn(box, 'sliceChildren')
+    try {
+      const renderer = new HTMLRenderer(options)
+      renderer.setTokens({ variables: { owner: 'Drawer owner' } })
+      const actual = renderer.renderWindowedBox(box, 29, 92, 5, 10)
+      expect(actual).toBe(expected)
+      expect(actual).toContain('<a href="https://a.example/x" rel="nofollow">')
+      const host = document.createElement('div')
+      host.innerHTML = actual
+      expect(host.querySelector('.bbcode-spoilerbox__link-text strong')?.textContent).toBe('Drawer')
+      expect(slice).not.toHaveBeenCalled()
+    } finally { slice.mockRestore() }
+  })
+
   it('applies an exact UTF-16 delta to the existing marked text node', () => {
     const paragraph = 'A literal paragraph with editing text.\n\n'
     const model = new BBCodeDocumentModel({ source: paragraph.repeat(100) + 'tail', autoAnalyze: false })

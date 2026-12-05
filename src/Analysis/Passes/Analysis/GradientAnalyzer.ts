@@ -45,6 +45,7 @@ import { extractHex, sigmoid, extractSequences, checkFormattingBreaks } from '..
 const MIN_SEQUENCE_LENGTH = 3
 const SIGMOID_STEEPNESS = 6
 
+
 const WEIGHTS = {
   uniformPerceptualSpacing: 0.30,
   contiguousWrappers: 0.25,
@@ -233,6 +234,7 @@ export class GradientAnalyzer implements AnalyzerPass {
     nodeStart: number,
     sink: CollapsibleGradient[],
     minConfidence: number = 0.6,
+    ranks?: number[],
   ): number {
     // El corte por arriba: la inmensa mayoría de los nodos del documento son
     // hojas o no tienen suficientes hijos `color` seguidos como para formar
@@ -246,22 +248,21 @@ export class GradientAnalyzer implements AnalyzerPass {
     if (children.length < MIN_SEQUENCE_LENGTH) return 0
     if (sum === null && countColorChildren(children) < MIN_SEQUENCE_LENGTH) return 0
 
-    const offsets = childOffsets(node, nodeStart)
     const sequences = extractSequences(children, 'color', extractHex)
     let found = 0
 
     for (const seq of sequences) {
       const colors = seq.values as string[]
       if (colors.length < MIN_SEQUENCE_LENGTH) continue
+      const variation = this.collapsibleVariation(colors, checkFormattingBreaks(children, seq, 'color'), minConfidence)
+      if (!variation) continue
 
-      let textLen = 0
       const textChunks: string[] = []
       for (let i = seq.startIdx; i < seq.endIdx; i++) {
         const child = children[i]
         if (child.kind === 'color') {
-          for (const textChild of child.children as GreenNode[]) {
+          for (const textChild of child.children) {
             if (textChild.kind === 'text') {
-              textLen += textChild.text.length
               textChunks.push(textChild.text)
             } else if (textChild.kind === 'spacing' || textChild.kind === 'empty_line') {
               textChunks.push('\n')
@@ -273,37 +274,29 @@ export class GradientAnalyzer implements AnalyzerPass {
       }
 
       const combinedText = textChunks.join('')
-      const hasBreaks = checkFormattingBreaks(children, seq, 'color')
-      const { stops, easing } = this.detectStops(colors)
-      const diag = this.buildDiagnostics(colors, stops)
-      const minCharsPerSegment = (colors.length - 1) / (stops.length - 1)
-      const maxDelta = diag.maxStepDelta ?? 0
-      const hasValidInterpolation = colors.length > 3
-        ? minCharsPerSegment >= 1.5 && diag.maxPerceptualError < 0.12 && maxDelta <= 0.45
-        : (stops.length === 2 && diag.monotonic && diag.maxPerceptualError < 0.10 && maxDelta <= 0.40)
-      const { score: rawScore } = this.calculateRawScore(diag, hasBreaks)
-      const confidence = sigmoid(rawScore, SIGMOID_STEEPNESS)
-
-      if (confidence >= minConfidence && stops.length >= 2 && hasValidInterpolation) {
-        const range = {
-          start: offsets[seq.startIdx],
-          end: offsets[seq.endIdx],
-        }
-        const replacementText = formatGradientTag(stops, colors, easing, combinedText)
-        sink.push({
-          range,
-          colors,
-          stops,
-          easing,
-          combinedText,
-          replacementText,
-          confidence,
-          colorCount: colors.length,
-        })
-        found++
-      }
+      const base = nodeStart + node.leadingWidth
+      const range = { start: base + node.childStartOffset(seq.startIdx), end: base + node.childStartOffset(seq.endIdx) }
+      sink.push({ ...variation, range, colors, combinedText, colorCount: colors.length,
+        replacementText: formatGradientTag(variation.stops, colors, variation.easing, combinedText) })
+      ranks?.push(seq.startIdx)
+      found++
     }
     return found
+  }
+
+  private collapsibleVariation(colors: string[], hasBreaks: boolean, minimum = 0.6) {
+    const { stops, easing } = this.detectStops(colors)
+    if (stops.length < 2) return
+    const diag = this.buildDiagnostics(colors, stops)
+    const minCharsPerSegment = (colors.length - 1) / (stops.length - 1)
+    const maxDelta = diag.maxStepDelta ?? 0
+    const valid = colors.length > 3
+      ? minCharsPerSegment >= 1.5 && diag.maxPerceptualError < 0.12 && maxDelta <= 0.45
+      : stops.length === 2 && diag.monotonic && diag.maxPerceptualError < 0.10 && maxDelta <= 0.40
+    if (!valid) return
+    const { score } = this.calculateRawScore(diag, hasBreaks)
+    const confidence = sigmoid(score, SIGMOID_STEEPNESS)
+    if (confidence >= minimum) return { stops, easing, confidence }
   }
 
   // ── Sequence Detection ──────────────────────────────────────────
@@ -694,7 +687,7 @@ export function collapsibleGradientsAt(
   nodeStart: number,
   sink: CollapsibleGradient[],
   minConfidence = 0.6,
+  ranks?: number[],
 ): number {
-  return sharedAnalyzer.collapsibleGradientsAt(node, nodeStart, sink, minConfidence)
+  return sharedAnalyzer.collapsibleGradientsAt(node, nodeStart, sink, minConfidence, ranks)
 }
-

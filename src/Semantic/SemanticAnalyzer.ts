@@ -25,10 +25,17 @@ import {
   GREEN_FLAG_HAS_URL,
   GREEN_FLAG_LINT_UNCLEAN,
   GREEN_FLAG_NON_CANONICAL_EXPORT,
+  sameNameTagFlag,
   type GreenNode,
 } from '../Syntax/GreenNode'
 import type { GreenSumNode } from '../Syntax/ChildSumTree'
 import { RedNode, NO_DIAGNOSTICS, isRedTreeMutated } from '../Syntax/RedNode'
+import {
+  compileResidentSyntax, isResidentLiteral, residentAncestors, residentRedAtRow, residentRowForNode, residentRowReader, residentSyntaxFor,
+  residentSyntaxIfReady, type ResidentSyntax,
+} from '../Syntax/ResidentSyntax'
+import { redOccurrenceNavigation, residentOccurrenceNavigation, type OccurrenceNavigation } from '../Syntax/OccurrenceNavigation'
+import { isParsedRoot } from '../Syntax/PlainBlocks'
 import { getBBCodeTagNames, isBlockKind, tagToNodeKind, type BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
 import { MAX_NESTING_DEPTH } from '../BBCode/Parser'
 import type { NodeKind } from '../Types/core'
@@ -55,6 +62,7 @@ import { nodeAttrValue } from '../Syntax/nodeAttr'
 import { maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { osuPitfallValidators } from './osuPitfalls'
 import { CROSSABLE_DIV_KINDS } from './osu/newlineRules'
+import { validateResidentSyntax, type ResidentValidator } from './ResidentValidation'
 
 function findTokenReferences(node: RedNode): string[] {
   const tokens = new Set<string>()
@@ -575,6 +583,7 @@ function emptyCandidates(): Candidates {
  * content rather than syntax.
  */
 const scratchGradients: CollapsibleGradient[] = []
+const scratchGradientRanks: number[] = []
 
 function hasEnoughDirectColors(green: GreenNode): boolean {
   if ((green.syntaxFlags & GREEN_FLAG_HAS_COLOR_RUN) === 0) return false
@@ -649,21 +658,12 @@ function collectCandidatesAt(
 
   if (green.childCount >= 3 && hasEnoughDirectColors(green)) {
     scratchGradients.length = 0
-    if (collapsibleGradientsAt(green, start, scratchGradients) > 0) {
-      const children = node.children
-      // Each run starts at one of the children; items come out in child
-      // order, so one forward cursor over the offsets finds them all.
-      let offset = start + green.leadingWidth
-      let i = 0
-      for (let k = 0; k < scratchGradients.length; k++) {
-        const item = scratchGradients[k]
-        while (i < children.length && offset < item.range.start) {
-          offset += children[i].green.width
-          i++
-        }
-        if (i < children.length && offset === item.range.start) {
-          out.gradients.push({ parent: node, node: children[i], start: offset, item })
-        }
+    scratchGradientRanks.length = 0
+    if (collapsibleGradientsAt(green, start, scratchGradients, undefined, scratchGradientRanks) > 0) {
+      for (let i = 0; i < scratchGradients.length; i++) {
+        const item = scratchGradients[i]
+        const projected = node.childAt(scratchGradientRanks[i])
+        if (projected) out.gradients.push({ parent: node, node: projected, start: item.range.start, item })
       }
       scratchGradients.length = 0
     }
@@ -1025,6 +1025,65 @@ const URL_SCHEME_RE = /^([a-z][a-z0-9+.\-]*:)/i
  */
 const MAX_QUOTE_DEPTH = 3
 
+interface DiagnosticRows {
+  readonly syntax: ResidentSyntax
+  readonly read: ReturnType<typeof residentRowReader>
+  readonly navigation: OccurrenceNavigation<number>
+}
+const diagnosticRows = new WeakMap<AnalyzerContext, DiagnosticRows | null>()
+
+function diagnosticOccurrence(node: RedNode, context: AnalyzerContext) {
+  let rows = diagnosticRows.get(context)
+  if (rows === undefined) {
+    const syntax = residentSyntaxIfReady(node.root)
+    rows = null
+    if (syntax && context.sourceReader?.length === syntax.sourceWidth) {
+      const read = residentRowReader(syntax)
+      rows = { syntax, read, navigation: residentOccurrenceNavigation(read, context.sourceReader) }
+    }
+    diagnosticRows.set(context, rows)
+  }
+  if (!rows) return
+  const row = residentRowForNode(rows.syntax, node, rows.read)
+  return row === undefined ? undefined : { row, rows }
+}
+
+function quoteAncestorCount(node: RedNode, context: AnalyzerContext): number {
+  const occurrence = diagnosticOccurrence(node, context)
+  let depth = 0
+  if (occurrence) {
+    for (const { entry } of residentAncestors(occurrence.rows.read, occurrence.row)) {
+      if (entry.kind === 'quote') depth++
+    }
+  } else {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (parent.kind === 'quote') depth++
+    }
+  }
+  return depth
+}
+
+/** Find the syntactic ancestor before reading any compatibility attributes. */
+function sameKindAncestor(node: RedNode, ctx: AnalyzerContext): { size?: string } | undefined {
+  const occurrence = diagnosticOccurrence(node, ctx)
+  if (occurrence) {
+    for (const { row, entry } of residentAncestors(occurrence.rows.read, occurrence.row)) {
+      if (entry.kind !== node.kind) continue
+      if (entry.kind !== 'font_size') return {}
+      const source = ctx.sourceReader ?? ctx.source
+      const opening = source.slice(entry.start, entry.start + entry.leading)
+      const value = /^\[size=(\d+(?:\.\d+)?)\]$/i.exec(opening)?.[1]
+      if (value !== undefined) return { size: value }
+      const ancestor = residentRedAtRow(node.root, row)
+      return ancestor ? { size: nodeAttrValue(ancestor) } : undefined
+    }
+    return
+  }
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.kind === node.kind) return node.kind === 'font_size' ? { size: nodeAttrValue(parent) } : {}
+  }
+}
+
 /**
  * Inline kinds that mean nothing when nested inside themselves.
  *
@@ -1048,10 +1107,6 @@ const INVISIBLE_WHEN_EMPTY = new Set<NodeKind>([
   'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'font', 'url',
 ])
 
-function isLineBreakNode(node: RedNode | null): boolean {
-  return node === null || node.kind === 'spacing' || node.kind === 'empty_line'
-}
-
 /**
  * Whether deleting this empty element leaves the page as it was — what an
  * automatic `empty-tag` fix promises. Three things must hold:
@@ -1065,9 +1120,14 @@ function isLineBreakNode(node: RedNode | null): boolean {
  *
  * Both of the last two were found on the real corpus (`docs/ai/examples/3`).
  */
-function emptyTagDeletesInvisibly(node: RedNode): boolean {
+function emptyTagDeletesInvisibly(node: RedNode, context: AnalyzerContext): boolean {
   if (!INVISIBLE_WHEN_EMPTY.has(node.kind as NodeKind) || node.green.trailingWidth === 0) return false
-  return !(edgeIsLineBreak(node, 'previous') && edgeIsLineBreak(node, 'next'))
+  const occurrence = diagnosticOccurrence(node, context)
+  if (occurrence) {
+    const { row, rows: { navigation } } = occurrence
+    return !(edgeIsLineBreak(row, navigation, 'previous') && edgeIsLineBreak(row, navigation, 'next'))
+  }
+  return !(edgeIsLineBreak(node, redOccurrenceNavigation, 'previous') && edgeIsLineBreak(node, redOccurrenceNavigation, 'next'))
 }
 
 /**
@@ -1077,13 +1137,16 @@ function emptyTagDeletesInvisibly(node: RedNode): boolean {
  * this the empty `[i]` of `[b][i][/i][/b] text` counted as alone on its line
  * and never got the automatic fix.
  */
-function edgeIsLineBreak(node: RedNode, side: 'previous' | 'next'): boolean {
-  let current: RedNode = node
+function edgeIsLineBreak<N>(node: N, navigation: OccurrenceNavigation<N>, side: 'previous' | 'next'): boolean {
+  let current = node
   for (;;) {
-    const sibling = side === 'previous' ? current.previousSibling : current.nextSibling
-    if (sibling !== null) return isLineBreakNode(sibling)
-    const parent = current.parent
-    if (!parent || isBlockKind(parent.kind as NodeKind)) return true
+    const sibling = navigation[side](current)
+    if (sibling !== null) {
+      const kind = navigation.kind(sibling)
+      return kind === 'spacing' || kind === 'empty_line'
+    }
+    const parent = navigation.parent(current)
+    if (parent === null || isBlockKind(navigation.kind(parent) as NodeKind)) return true
     current = parent
   }
 }
@@ -1388,7 +1451,7 @@ function ancestorBitOf(kind: string): number {
     case 'url': return GREEN_FLAG_HAS_URL
     case 'notice': return GREEN_FLAG_HAS_NOTICE
     case 'inline_code': return GREEN_FLAG_HAS_INLINE_CODE
-    default: return 0
+    default: return sameNameTagFlag(kind)
   }
 }
 
@@ -1418,6 +1481,20 @@ function collectSubtree(
   collectCandidatesAt(node, start, inCode, source, out)
   const code = inCode || node.kind === 'code'
   const nextMask = ancestorMask | ancestorBitOf(node.kind)
+
+  if (allowMaterializedSkip && node.kind === 'code' && node.childCount > 0) {
+    let frames = 0
+    for (let parent: RedNode | null = node; parent; parent = parent.parent) {
+      if (parent.green.leadingWidth > 0) frames++
+    }
+    // The built-in report for syntax inside raw code belongs to the code
+    // node. Below the depth limit its raw text leaves have no own verdict.
+    if (frames < MAX_NESTING_DEPTH &&
+      node.green.children.every(child => child.kind === 'text' && child.childCount === 0)) {
+      if (skipped) skipped.count += node.green.nodeCount - 1
+      return
+    }
+  }
 
   const sumTree = node.green.sumTree
   if (
@@ -1666,6 +1743,7 @@ export interface SemanticAnalyzerOptions {
 
 export class SemanticAnalyzer {
   private validators: Map<string, Validator> = new Map()
+  private readonly residentValidators = new Map<string, ResidentValidator>()
 
   /**
    * The same validators, arranged for the walk instead of for lookup.
@@ -1757,6 +1835,23 @@ export class SemanticAnalyzer {
     this.validators.delete(code)
     this._dispatchDirty = true
     this._validatorsVersion++
+  }
+
+  registerResident(validator: ResidentValidator): () => void {
+    this.residentValidators.set(validator.code, validator)
+    this._validatorsVersion++
+    return () => {
+      if (this.residentValidators.get(validator.code) !== validator) return
+      this.residentValidators.delete(validator.code)
+      this._validatorsVersion++
+    }
+  }
+
+  private validateResident(root: RedNode, source: SourceReader, diagnostics: DiagnosticCollection): void {
+    if (this.residentValidators.size === 0 || !isParsedRoot(root) || isRedTreeMutated(root) ||
+      root.green.width !== source.length) return
+    const syntax = residentSyntaxFor(root) ?? compileResidentSyntax(root.green)
+    validateResidentSyntax(syntax, source, this.dialect, this._tokenResolver, this.residentValidators.values(), diagnostics)
   }
 
   /** Whether any registered validator declared `'document'` scope. */
@@ -1895,24 +1990,32 @@ export class SemanticAnalyzer {
     const candidates = emptyCandidates()
     const nodes: RedNode[] = []
     const skipped = { count: 0 }
-    collectSubtree(
-      root,
-      root.range.start,
-      false,
-      source,
-      candidates,
-      nodes,
-      fastGreenSkip,
-      0,
-      skipped,
-      allowMaterializedSkip,
-    )
+    const resident = allowMaterializedSkip ? residentSyntaxFor(root) : undefined
+    if (resident && isResidentLiteral(resident)) {
+      nodes.push(root)
+      collectCandidatesAt(root, root.range.start, false, source, candidates)
+      skipped.count = resident.rowCount - 1
+    } else {
+      collectSubtree(
+        root,
+        root.range.start,
+        false,
+        source,
+        candidates,
+        nodes,
+        fastGreenSkip,
+        0,
+        skipped,
+        allowMaterializedSkip,
+      )
+    }
     const maps = deriveMaps(candidates)
 
     const diagnostics = createDiagnosticCollection()
     const flags = { sawAllNodes: false }
     const context = this.makeContext(root, source, diagnostics, maps, flags)
     this.validateNodes(nodes, context, diagnostics)
+    this.validateResident(root, source, diagnostics)
 
     // Diagnostic-bearing nodes come out in pass order, which is pre-order —
     // the same order the collection's items are in.
@@ -2166,6 +2269,7 @@ export class SemanticAnalyzer {
       const own = entry.node.diagnostics
       for (let k = 0; k < own.length; k++) addDiagnostic(diagnostics, own[k])
     }
+    this.validateResident(root, source, diagnostics)
 
     this._snapshot = {
       root,
@@ -2559,7 +2663,7 @@ export class SemanticAnalyzer {
         for (let n = node.nextSibling; n; n = isBlockKind(n.kind as NodeKind) ? null : (n.childAt(0) ?? null)) out.push(n)
         return out
       },
-      validate: (node) => {
+      validate: (node, ctx) => {
         // Cheap gate first. This validator runs on every node, and the
         // valued-but-empty test reads two lazy range getters and a Set — it
         // used to do all of that for nodes with children, whose answer was
@@ -2595,7 +2699,7 @@ export class SemanticAnalyzer {
               // shows its header, an empty `[*]` its bullet, an empty
               // `[centre]` a line break — deleting those changes the page.
               data: { range: { start: node.range.start, end: node.range.end } },
-              ...(emptyTagDeletesInvisibly(node) ? { equivalenceKey: 'empty-tag' } : {}),
+              ...(emptyTagDeletesInvisibly(node, ctx) ? { equivalenceKey: 'empty-tag' } : {}),
             },
           )
         }
@@ -2673,7 +2777,7 @@ export class SemanticAnalyzer {
       code: 'nesting-too-deep',
       severity: 'warning',
       kinds: ['text'],
-      validate: (node) => {
+      validate: (node, ctx) => {
         const text = node.text
         if (text.length < 3 || text.charCodeAt(0) !== 0x5b /* [ */ || text.charCodeAt(1) === 0x2f /* / */) return null
         if (text.charCodeAt(text.length - 1) !== 0x5d /* ] */) return null
@@ -2681,7 +2785,12 @@ export class SemanticAnalyzer {
         const name = OPENING_TAG_RE.exec(text)?.[1]?.toLowerCase()
         if (!name || tagToNodeKind(name, this.dialect) === 'custom') return null
         let frames = 0
-        for (let a = node.parent; a !== null; a = a.parent) if (a.green.leadingWidth > 0) frames++
+        const occurrence = diagnosticOccurrence(node, ctx)
+        if (occurrence) {
+          for (const { entry } of residentAncestors(occurrence.rows.read, occurrence.row)) if (entry.leading > 0) frames++
+        } else {
+          for (let a = node.parent; a !== null; a = a.parent) if (a.green.leadingWidth > 0) frames++
+        }
         if (frames < MAX_NESTING_DEPTH) return null
         return createDiagnostic(
           'nesting-too-deep',
@@ -2745,7 +2854,7 @@ export class SemanticAnalyzer {
       code: 'nested-structure',
       kinds: ['code'],
       severity: 'warning',
-      validate: (node) => {
+      validate: (node, ctx) => {
         if (node.kind !== 'code') return null
 
         // Instead of underlining the entire [code] block, we find the exact
@@ -2753,13 +2862,10 @@ export class SemanticAnalyzer {
         const diagnostics: Diagnostic[] = []
         const regex = /\[\/?[a-zA-Z0-9_*-]+(?:=[^\]]*)?\]/g
 
-        for (let i = 0; i < node.children.length; i++) {
-          const child = node.children[i]
-          if (child.kind !== 'text') continue
-
+        const inspect = (text: string, offset: number): void => {
           let match: RegExpExecArray | null
-          while ((match = regex.exec(child.text)) !== null) {
-            const start = child.range.start + match.index
+          while ((match = regex.exec(text)) !== null) {
+            const start = offset + match.index
             const end = start + match[0].length
 
             diagnostics.push(createDiagnostic(
@@ -2769,6 +2875,16 @@ export class SemanticAnalyzer {
               { nodeId: node.id, nodeKind: node.kind, range: { start, end } },
             ))
           }
+        }
+        const occurrence = diagnosticOccurrence(node, ctx)
+        if (occurrence) {
+          const { row, rows: { navigation, read } } = occurrence
+          for (let child = navigation.first(row); child !== null; child = navigation.next(child)) {
+            const entry = read(child)!
+            if (entry.kind === 'text') inspect(navigation.text(child), entry.start)
+          }
+        } else {
+          for (const child of node.children) if (child.kind === 'text') inspect(child.text, child.range.start)
         }
 
         return diagnostics.length > 0 ? diagnostics : null
@@ -2841,7 +2957,7 @@ export class SemanticAnalyzer {
       severity: 'warning',
       kinds: ['url'],
       validate: (node, ctx) => {
-        if (node.children.length > 0) return null
+        if (node.childCount > 0) return null
         const href = String(node.metadata?.href ?? '').trim()
         if (!href) return null
 
@@ -2882,10 +2998,7 @@ export class SemanticAnalyzer {
       severity: 'warning',
       kinds: ['quote'],
       validate: (node, ctx) => {
-        let depth = 0
-        for (let current = node.parent; current; current = current.parent) {
-          if (current.kind === 'quote') depth++
-        }
+        const depth = quoteAncestorCount(node, ctx)
         if (depth < MAX_QUOTE_DEPTH) return null
 
         return createDiagnostic(
@@ -3096,15 +3209,12 @@ export class SemanticAnalyzer {
       severity: 'warning',
       kinds: [...OSU_UNSUPPORTED_NESTING_KINDS, 'font_size'],
       validate: (node, ctx) => {
-        let ancestor: RedNode | null = null
-        for (let p = node.parent; p; p = p.parent) {
-          if (p.kind === node.kind) { ancestor = p; break }
-        }
+        const ancestor = sameKindAncestor(node, ctx)
         if (!ancestor) return null
 
         if (node.kind === 'font_size') {
           const innerRaw = nodeAttrValue(node)
-          const outerRaw = nodeAttrValue(ancestor)
+          const outerRaw = ancestor.size
           const inner = Number(innerRaw)
           const outer = Number(outerRaw)
           if (!Number.isFinite(inner) || !Number.isFinite(outer)) return null

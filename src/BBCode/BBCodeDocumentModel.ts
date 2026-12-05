@@ -29,15 +29,20 @@ import type { ReparseParseOptions } from '../Incremental/IncrementalParser'
 import { GreenNodePool, type InterningMode } from '../Syntax/GreenNodePool'
 import { GreenNode, greenLeaf } from '../Syntax/GreenNode'
 import { RedNode } from '../Syntax/RedNode'
+import { compileNativeResidentSyntax, MAX_RESIDENT_NODES, rememberResidentSyntax, type ResidentSyntax } from '../Syntax/ResidentSyntax'
+import { bindResidentPreview, ResidentPreviewIds } from '../Syntax/ResidentPreview'
 import { isParsedRoot, markParsedRoot } from '../Syntax/PlainBlocks'
 import { greenToRedNode, greenToRedNodeReusing, tagToNodeKind, type BBCodeDialect } from './BBCodeToGreenNode'
 import { rememberNeutralTag } from './FrameCheckpoints'
-import { parseTokensToGreen, type ParseOptions, type RootParseCheckpoint } from './Parser'
+import { parseTokensToGreen, parseTokensWithOutput, type ParseOptions, type RootParseCheckpoint } from './Parser'
+import { NativeBBCodeSyntax } from './NativeBBCodeSyntax'
 import { createBBCodeScanner, isRawBBCodeToken } from '../Lexer/BBCodeLexer'
 import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { renderBBCode, renderBBCodeMany, type BBCodeRenderOptions } from './BBCodeBatch'
-import { compileLiteralBBCodePages, openBBCodePages, pageCheckpoints, type BBCodePages } from './BBCodePages'
+import {
+  compileBBCodePages, compileLiteralBBCodePages, encodeLiveBBCodePages, openBBCodePages, pageCheckpoints, type BBCodePages,
+} from './BBCodePages'
 import type { TextChange } from '../Incremental/ChangeTracker'
 import { rememberBracketParagraph } from '../Incremental/BracketParagraph'
 import { rememberQuoteCloseRun } from '../Incremental/restartFrameEdit'
@@ -62,6 +67,8 @@ const PARSE_FRAGMENT_MAX_CHARS = 512_000
 export interface BBCodeDocumentModelOptions extends DocumentModelOptions {
   /** Optional sidecar for the exact source this model is opening. */
   compiledPages?: BBCodePages
+  /** Use native rows for fresh paged documents and their edited fragments. */
+  nativeSyntax?: boolean
   /** Source BBCode text to parse */
   source?: string
   /** Language identifier (default: 'bbcode') */
@@ -95,16 +102,26 @@ export interface BBCodeDocumentModelOptions extends DocumentModelOptions {
 
 // ─── BBCodeDocumentModel ────────────────────────────────────
 
+const residentOwners = new WeakMap<RedNode, BBCodeDocumentModel>()
+
+/** Capture persistence inputs before later editor revisions replace the live root. */
+export function captureBBCodePagesForSave(root: RedNode, source: string, dialect: BBCodeDialect): (() => BBCodePages | undefined) | undefined {
+  return residentOwners.get(root)?.capturePagesForSave(root, source, dialect)
+}
+
 export class BBCodeDocumentModel extends DocumentModel {
   private _strictMode: boolean
   private _dialect: BBCodeDialect
   private _pairing: 'quasar' | 'osu'
   private readonly recordCheckpoints: boolean
+  private readonly nativeSyntax: boolean
   /** Per-document interner, or null when interning is off. */
   private _interner: GreenNodePool | null
   /** Memoized parser `extraTags`, rebuilt only when the registry changes. */
   private _extraTags: ReadonlyMap<string, import('../Types/core').NodeKind> | null = null
   private _extraTagsVersion: number = -1
+  private readonly _compiledResidents = new WeakMap<GreenNode, ResidentSyntax>()
+  private readonly residentPreviewIds = new ResidentPreviewIds()
 
   constructor(options: BBCodeDocumentModelOptions = {}) {
     // `source` is deliberately empty here: the base constructor would parse it
@@ -128,12 +145,15 @@ export class BBCodeDocumentModel extends DocumentModel {
       // pass this through"); it never enables incremental for a caller that
       // asked for it explicitly with `'quasar'` pairing.
       incremental: pairing === 'osu' ? false : options.incremental,
+      incrementalMinSourceLength: options.nativeSyntax && pairing === 'quasar' && !options.strictMode && !options.interning
+        ? 0 : options.incrementalMinSourceLength,
       reuseRed: options.reuseRed,
     })
     this._strictMode = options.strictMode ?? false
     this._dialect = options.dialect ?? options.mode ?? 'miliastry'
     this._pairing = pairing
     this.recordCheckpoints = pairing === 'quasar' && options.incremental !== false
+    this.nativeSyntax = options.nativeSyntax === true && this.recordCheckpoints
     // The analyzer is built by `super()`, before this line could have run,
     // so the dialect it suggests unknown-tag replacements from is set here.
     this.semanticAnalyzer.dialect = this._dialect
@@ -163,6 +183,16 @@ export class BBCodeDocumentModel extends DocumentModel {
     return this.redRoot
   }
 
+  capturePagesForSave(root: RedNode, source: string, dialect: BBCodeDialect): (() => BBCodePages | undefined) | undefined {
+    if (root !== this.redRoot || dialect !== this._dialect || this._pairing !== 'quasar' ||
+      this._strictMode || this._interner || this.tagRegistry.customTags()) return
+    const revision = this.captureResidentRevision()
+    if (!revision || source !== revision.source.toString()) return
+    const { green, syntax, registryVersion } = revision
+    const checkpoints = this.incrementalParser.checkpointsFor(green, registryVersion)
+    return () => encodeLiveBBCodePages(source, dialect, green, syntax, checkpoints)
+  }
+
   /** Apply a sequence of exact edits as one document revision and one event. */
   applyChanges(changes: readonly TextChange[], baseVersion: number, origin = 'local', expectedSource?: SourceReader): boolean {
     return this.applyChangeBatch(changes, baseVersion, origin, expectedSource)
@@ -173,7 +203,7 @@ export class BBCodeDocumentModel extends DocumentModel {
     // With the registry, so a plugin tag renders through its handler
     // instead of as bare children.
     const r = renderer ?? new HTMLRenderer({ dialect: this._dialect, theme: this._dialect === 'lyne' ? 'lyne' : 'osu', registry: this.tagRegistry })
-    return r.render(this.redRoot)
+    return r.render(this.redRoot, this.sourceReader)
   }
 
   /**
@@ -217,9 +247,18 @@ export class BBCodeDocumentModel extends DocumentModel {
       }
       if (this._pairing === 'quasar' && !this._interner && !options?.frameResume && options?.normalizeParagraphs !== false &&
         !options?.depth && options?.checkpoint?.initialAutoClosed == null) {
-        const pages = compileLiteralBBCodePages(source, this._dialect)
+        const pages = compileLiteralBBCodePages(source, this._dialect, { residentSyntax: options === undefined })
         const literal = pages && this.pageTree(pages, source, options)
         if (literal) return literal
+      }
+      if (this.nativeSyntax && !options && !this._strictMode && !this._interner && !this.tagRegistry.customTags()) {
+        const pages = source.length > 0 && compileBBCodePages(source, this._dialect, { preferNative: true })
+        const root = pages && this.pageTree(pages, source)
+        if (root) {
+          rememberBracketParagraph(root, source)
+          rememberQuoteCloseRun(root, source)
+          return root
+        }
       }
       // 1. Check fragment cache BEFORE allocating a lexer scanner.
       const resume = options?.frameResume
@@ -281,7 +320,7 @@ export class BBCodeDocumentModel extends DocumentModel {
           : cacheKey !== null
             ? { stackDepthAtEnd: 0, endAutoClosed: null }
             : undefined)
-      const green = parseTokensToGreen(input, source, {
+      const parseOptions: ParseOptions = {
         strictMode: this._strictMode,
         dialect: this._dialect,
         normalizeParagraphs: options?.normalizeParagraphs ?? true,
@@ -293,7 +332,19 @@ export class BBCodeDocumentModel extends DocumentModel {
         frameCheckpoints: !this._interner && (checkpoints !== undefined || resume !== undefined),
         frameResume: resume,
         parseStateOut: state,
-      })
+      }
+      const arena = this.nativeSyntax && (options || this._extraTags) && !this._strictMode && !this._interner
+        ? new NativeBBCodeSyntax(source.length) : undefined
+      let green: GreenNode
+      if (arena) {
+        const row = parseTokensWithOutput(input, source, parseOptions, arena)
+        green = arena.projectFragment(row, options !== undefined)
+        if (!options && green.kind === 'document' && green.width === source.length && green.nodeCount <= MAX_RESIDENT_NODES) {
+          this._compiledResidents.set(green, compileNativeResidentSyntax(arena, row))
+        }
+      } else {
+        green = parseTokensToGreen(input, source, parseOptions)
+      }
 
       if (cacheKey !== null && state) {
         if (PARSE_FRAGMENT_CACHE.size >= PARSE_FRAGMENT_CACHE_MAX) {
@@ -325,9 +376,10 @@ export class BBCodeDocumentModel extends DocumentModel {
 
   private pageTree(pages: BBCodePages, source: string, options?: ReparseParseOptions): GreenNode | undefined {
     if (this._pairing !== 'quasar' || this._interner ||
-      (pages.mixed && (this._strictMode || this.tagRegistry.customTags()))) return undefined
+      ((pages.mixed || pages.native) && (this._strictMode || this.tagRegistry.customTags()))) return undefined
     const root = openBBCodePages(pages, source, this._dialect)
     if (!root) return undefined
+    if (!options && pages.residentSyntax) this._compiledResidents.set(root, pages.residentSyntax)
     const state = options?.checkpoint?.output
     if (state) {
       state.stackDepthAtEnd = 0
@@ -336,7 +388,11 @@ export class BBCodeDocumentModel extends DocumentModel {
         for (const mark of pageCheckpoints(pages)) state.rootCheckpoints.push(mark)
       }
     } else if (!options && this.recordCheckpoints) {
-      this.incrementalParser.rememberDeferredCheckpoints(root, () => pageCheckpoints(pages), this.tagRegistry.version)
+      if (pages.native) {
+        this.incrementalParser.rememberCheckpoints(root, pageCheckpoints(pages), this.tagRegistry.version)
+      } else {
+        this.incrementalParser.rememberDeferredCheckpoints(root, () => pageCheckpoints(pages), this.tagRegistry.version)
+      }
       this.incrementalParser.rememberFrameVersion(root, this.tagRegistry.version)
     }
     return root
@@ -346,8 +402,8 @@ export class BBCodeDocumentModel extends DocumentModel {
    * Build a RedNode from a GreenNode, extracting metadata
    * from BBCode attributes in the process.
    */
-  protected buildRedFromGreen(green: GreenNode): RedNode {
-    return markParsedRoot(greenToRedNode(green))
+  protected buildRedFromGreen(green: GreenNode, deferWide = false): RedNode {
+    return this.attachCompiledResident(markParsedRoot(greenToRedNode(green, null, undefined, 0, deferWide)))
   }
 
   /**
@@ -361,7 +417,22 @@ export class BBCodeDocumentModel extends DocumentModel {
     stats?: { adopted: number },
   ): RedNode {
     const current = greenToRedNodeReusing(green, oldRed, 0, stats)
-    return isParsedRoot(oldRed) ? markParsedRoot(current) : current
+    return isParsedRoot(oldRed) ? this.attachCompiledResident(markParsedRoot(current)) : current
+  }
+
+  private attachCompiledResident(root: RedNode): RedNode {
+    residentOwners.set(root, this)
+    if (this.nativeSyntax) bindResidentPreview(root, this.sourceReader, this.residentPreviewIds)
+    const resident = this._compiledResidents.get(root.green)
+    if (resident) {
+      this._compiledResidents.delete(root.green)
+      rememberResidentSyntax(root, resident)
+    }
+    return root
+  }
+
+  protected onRevisionReplayed(root: RedNode): void {
+    this.attachCompiledResident(root)
   }
 
   /**

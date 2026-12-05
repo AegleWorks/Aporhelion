@@ -6,6 +6,8 @@ import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import type { RedNode } from '../Syntax/RedNode'
 import type { NodeKind } from '../Types/core'
 import type { TagDefinition } from '../Model/TagRegistry'
+import { createDiagnostic } from '../Types/diagnostics'
+import { captureResidentMove, residentOccurrenceId, restoreResidentMove } from '../Syntax/ResidentSyntax'
 
 /**
  * A plugin tag must live the FULL life of a tag: lex → parse → tree → render
@@ -49,6 +51,89 @@ const wiggleTag: TagDefinition = {
 }
 
 describe('plugin tags — full pipeline', () => {
+  it('recomputes ancestry after a certified move and revision restore while preserving occurrence identity', () => {
+    const copy = '[b]Same[/b]'
+    const source = `[quote]Intro ${copy}[/quote]\n\n[box=Here]Before ${copy} after[/box]`
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const api = new PluginAPI(model)
+    const before = model.captureResidentRevision()!
+    const start = source.indexOf(copy)
+    const move = captureResidentMove(model.redRoot!, start, start + copy.length)!
+    const movingId = residentOccurrenceId(move.syntax, move.row)
+    api.registerPlugin({ name: 'box-context', version: '1.0.0' }, {
+      residentValidators: [{
+        code: 'box-context',
+        kinds: ['bold'],
+        validate(node, context) {
+          if (![...context.ancestors(node.row)].some(parent => parent.kind === 'box')) return null
+          const [label] = context.children(node.row)
+          return createDiagnostic('box-context', 'Box content', 'warning', {
+            range: { start: label.start, end: label.end }, data: { id: node.id },
+          })
+        },
+      }],
+    })
+    const findings = () => model.analyze().diagnostics.warnings.filter(diagnostic => diagnostic.code === 'box-context')
+    const initial = findings()
+    expect(initial).toHaveLength(1)
+    expect(initial[0].data).toMatchObject({ id: expect.any(String) })
+    expect(initial[0].data).not.toMatchObject({ id: movingId })
+    model.applyChange({ start, end: start + copy.length, text: '' })
+    const destination = model.source.indexOf(' after')
+    model.applyChange({ start: destination, end: destination, text: copy })
+    expect(restoreResidentMove(model.redRoot!, move, destination)).toBe(true)
+    expect(findings()).toMatchObject([{ data: initial[0].data }, {
+      range: { start: destination + 3, end: destination + 7 }, data: { id: movingId },
+    }])
+    expect(model.restoreResidentRevision(before)).toBeDefined()
+    expect(findings()).toEqual(initial)
+  })
+
+  it('runs a native validator through PluginAPI without materializing Red children', () => {
+    const source = 'Accept a paragraph with text 😀.\n\n'.repeat(450) + 'review this'
+    const model = new BBCodeDocumentModel({ source, nativeSyntax: true, autoAnalyze: false })
+    const api = new PluginAPI(model)
+    api.registerPlugin({ name: 'proofreader', version: '1.0.0' }, {
+      residentValidators: [{
+        code: 'review',
+        kinds: ['paragraph'],
+        validate(node, context) {
+          if (context.source.slice(node.start, node.end) !== 'review this') return null
+          const word = context.atOffset(node.start + 1)
+          const parent = word && context.node(word.parentRow!)
+          expect(parent?.id).toBe(node.id)
+          return createDiagnostic('review', 'Review this paragraph', 'warning', {
+            range: { start: node.start, end: node.end }, data: { note: 'review' }, equivalenceKey: 'review',
+          })
+        },
+      }],
+    })
+    const diagnostics = model.analyze().diagnostics
+    expect(diagnostics.warnings).toMatchObject([{
+      code: 'review', range: { start: source.length - 11, end: source.length }, data: { note: 'review' },
+    }])
+    expect(model.redRoot!.redTree).not.toHaveProperty('realized')
+    model.applyChange({ start: 4, end: 4, text: 'more ' })
+    expect(model.analyze().diagnostics.warnings[0]?.range?.start).toBe(source.length - 6)
+    api.unregisterPlugin('proofreader')
+    expect(model.analyze().diagnostics.warnings).toEqual([])
+  })
+
+  it('finds a plugin container and its exact spans in native revisions after editing', () => {
+    const model = new BBCodeDocumentModel({ nativeSyntax: true, autoAnalyze: false })
+    const api = new PluginAPI(model)
+    api.registerPlugin({ name: 'blur-plugin', version: '1.0.0' }, { tags: [blurTag] })
+    const source = '[quote]A [blur][b]nested[/b][/blur] word[/quote]'
+    model.rebuild(source)
+    const start = source.indexOf('[blur]')
+    const end = source.indexOf('[/blur]') + '[/blur]'.length
+    expect(api.findSyntaxOccurrences('blur')).toEqual([{ start, end, innerStart: start + 6, innerEnd: end - 7 }])
+    model.applyChange({ start: 8, end: 8, text: 'More ' })
+    expect(api.findSyntaxOccurrences('blur')).toEqual([{ start: start + 5, end: end + 5,
+      innerStart: start + 11, innerEnd: end - 2 }])
+    expect(model.toHTML()).toContain('⟦blur⟧')
+  })
+
   it('parses a registered tag as a real container, with attrs and nesting', () => {
     const model = new BBCodeDocumentModel({ source: '' })
     model.tagRegistry.register(blurTag)
