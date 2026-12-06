@@ -51,12 +51,17 @@ import type { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import type { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { patchBlocksInto, type PatchBlocksStats } from '../Visitors/BlockPatcher'
 import { morphHTML } from '../Visitors/DOMMorpher'
+import { HTMLDocumentModel } from '../HTML/HTMLDocumentModel'
+import type { VNextSyntaxBackend } from '../VNext/VNextSyntaxBackend'
+import { walkPreorder } from '../VNext/SyntaxCursor'
 import { reconcileVisualDOMToBBCode, type ReconcileResult } from './SurgicalReconciler'
 
 /** A document as the canvas sees it: a text and the tree parsed from exactly it. */
 export interface CanvasSnapshot {
   readonly source: string
   readonly root: RedNode | null
+  /** Live Quasar vNext backend when running without legacy `RedNode` trees. */
+  readonly vnextBackend?: VNextSyntaxBackend | null
 }
 
 /**
@@ -111,6 +116,7 @@ export function changeBetween(a: string, b: string): TextChange | null {
 export interface CanvasModel {
   readonly source: string
   readonly redRoot: RedNode | null
+  readonly vnextBackend?: VNextSyntaxBackend | null
   applyChange(change: TextChange, origin?: string, resultingSource?: string): void
 }
 
@@ -125,7 +131,11 @@ export class OwnedCanvasHost implements CanvasHost {
   constructor(private readonly createModel: (source: string) => CanvasModel) {}
 
   current(): CanvasSnapshot {
-    return { source: this.model?.source ?? '', root: this.model?.redRoot ?? null }
+    return {
+      source: this.model?.source ?? '',
+      root: this.model?.redRoot ?? null,
+      vnextBackend: this.model?.vnextBackend ?? null,
+    }
   }
 
   apply(changes: readonly TextChange[]): void {
@@ -209,6 +219,11 @@ export class CanvasDocument {
     return this.painted?.root ?? null
   }
 
+  /** The live Quasar vNext backend when running natively without `RedNode`. */
+  get vnextBackend(): VNextSyntaxBackend | null {
+    return this.painted?.vnextBackend ?? null
+  }
+
   get host(): CanvasHost {
     return this.options.host
   }
@@ -232,7 +247,7 @@ export class CanvasDocument {
     const next = this.options.host.current()
     const prev = this.painted
     const repaint = options.repaint || this.stale || !prev
-    if (!repaint && next.source === prev!.source && next.root === prev!.root) return null
+    if (!repaint && next.source === prev!.source && next.root === prev!.root && next.vnextBackend === prev!.vnextBackend) return null
     this.painted = next
     this.stale = false
     if (repaint) return this.patch({ forceRebuild: true })
@@ -267,6 +282,13 @@ export class CanvasDocument {
   /** The canvas' DOM, back into edits against `source` — only the blocks the user touched. */
   reconcile(): ReconcileResult {
     this.collect()
+    const vnext = this.vnextBackend
+    if (!this.root && vnext) {
+      const result = this.reconcileVNext(vnext)
+      this.dirty.clear()
+      this.structural = false
+      return result
+    }
     const dirty = this.structural ? undefined : [...this.dirty]
     this.lastDirtyBlocks = dirty ? dirty.length : null
     const result = reconcileVisualDOMToBBCode(
@@ -280,6 +302,86 @@ export class CanvasDocument {
     this.dirty.clear()
     this.structural = false
     return result
+  }
+
+  /**
+   * Native vNext WYSIWYG reconciliation (zero `RedNode` required):
+   * - Single-wrapper inline/effect documents (e.g. FloatingColorizer `[gradient=...]text[/gradient]`):
+   *   maps visible text directly into the innermost wrapper's `[innerStart, innerEnd)` span,
+   *   preserving outer tags and parameters intact.
+   * - General documents: converts edited HTML via `HTMLDocumentModel` + `exporter` and computes
+   *   the minimal `TextChange` against `this.source`.
+   */
+  private reconcileVNext(vnext: VNextSyntaxBackend): ReconcileResult {
+    const rawHtml = this.container.innerHTML.replace(/\u200B/g, '')
+    const visibleText = (this.container.innerText ?? this.container.textContent ?? '')
+      .replace(/\u200B/g, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\n$/, '')
+
+    const emptyCounts = { textLeaves: 0, lineRuns: 0, filledLines: 0, reserialized: 0, deletions: 0 }
+
+    if (!rawHtml.trim() || rawHtml.trim() === '<br>' || rawHtml.trim() === '<p><br></p>') {
+      if (this.source === '') {
+        return { edits: [], hasChanges: false, resultingSource: '', route: 'unchanged', counts: emptyCounts }
+      }
+      return {
+        edits: [{ start: 0, end: this.source.length, text: '' }],
+        hasChanges: true,
+        resultingSource: '',
+        route: 'surgical',
+        counts: { ...emptyCounts, deletions: 1 },
+      }
+    }
+
+    // Fast path for single-chain wrapped text (e.g. `[b][gradient=...]hello[/gradient][/b]`):
+    // if the document has a single contiguous text payload inside wrappers, replace only
+    // that inner payload so effect/gradient/color tags survive every keystroke.
+    const rev = vnext.store.current
+    let innermostStart = 0
+    let innermostEnd = this.source.length
+    let hasWrapper = false
+    let nonTextSiblings = 0
+    walkPreorder(rev.syntax, (n) => {
+      if (n.kindName === 'document' || n.kindName === 'root' || n.kindName === 'paragraph') return
+      if (n.kindName === 'text' || n.kindName === 'spacing' || n.kindName === 'empty_line') return
+      if (n.utf16Start <= innermostStart && n.utf16End >= innermostEnd) {
+        hasWrapper = true
+        innermostStart = n.utf16Start + n.leading
+        innermostEnd = n.utf16End - n.trailing
+      } else {
+        nonTextSiblings++
+      }
+    })
+
+    if (hasWrapper && nonTextSiblings === 0 && innermostEnd >= innermostStart) {
+      const prevInner = this.source.slice(innermostStart, innermostEnd)
+      if (prevInner === visibleText) {
+        return { edits: [], hasChanges: false, resultingSource: this.source, route: 'unchanged', counts: emptyCounts }
+      }
+      const edit: TextChange = { start: innermostStart, end: innermostEnd, text: visibleText }
+      const resultingSource = this.source.slice(0, innermostStart) + visibleText + this.source.slice(innermostEnd)
+      return {
+        edits: [edit],
+        hasChanges: true,
+        resultingSource,
+        route: 'surgical',
+        counts: { ...emptyCounts, textLeaves: 1 },
+      }
+    }
+
+    const htmlDoc = HTMLDocumentModel.fromHTML(rawHtml)
+    const nextSource = htmlDoc.redRoot
+      ? this.options.exporter.export(htmlDoc.redRoot).trim()
+      : visibleText
+    const change = changeBetween(this.source, nextSource)
+    return {
+      edits: change ? [change] : [],
+      hasChanges: change !== null,
+      resultingSource: nextSource,
+      route: change ? 'full' : 'unchanged',
+      counts: { ...emptyCounts, reserialized: change ? 1 : 0 },
+    }
   }
 
   /**
@@ -318,7 +420,17 @@ export class CanvasDocument {
 
   private patch(extra: { forceRebuild?: boolean; change?: TextChangeRange | null }): PatchBlocksStats {
     this.collect()
-    const stats = patchBlocksInto(this.container, this.root, { renderer: this.options.renderer, ...extra })
+    const vnext = this.vnextBackend
+    let stats: PatchBlocksStats
+    if (!this.root && vnext) {
+      const html = this.source.length > 0
+        ? vnext.renderHtml({ theme: 'osu', emitOccurrenceIds: true, emitNodeIds: true, allowBlobImages: true })
+        : ''
+      morphHTML(this.container, html)
+      stats = { mode: 'full', total: 1, patched: 1, windowed: false }
+    } else {
+      stats = patchBlocksInto(this.container, this.root, { renderer: this.options.renderer, ...extra })
+    }
     // The patch's own mutations are not the user's; and after it the canvas
     // matches its render again.
     this.observer?.takeRecords()

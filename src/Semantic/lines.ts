@@ -112,7 +112,11 @@ export function isLineId(id: string): boolean {
 function lineAt(container: RedNode, from: number, children?: readonly RedNode[]): TextLine {
   const count = children?.length ?? container.childCount
   let to = from
-  while (to < count && !breaksLine(children?.[to].kind ?? container.green.childAt(to)!.kind)) to++
+  while (to < count) {
+    const kid = children?.[to] ?? (container.green ? container.green.childAt(to) : container.childAt(to))
+    if (!kid || breaksLine(kid.kind)) break
+    to++
+  }
   const first = children?.[from] ?? container.childAt(from)!
   const last = children?.[to - 1] ?? container.childAt(to - 1)!
   return {
@@ -160,8 +164,12 @@ export function lineOf(node: RedNode): TextLine | null {
     parent = parent.parent
   }
   if (parent === null || breaksLine(child.kind)) return null
-  let from = child.index
-  while (from > 0 && !breaksLine(parent.green.childAt(from - 1)!.kind)) from--
+  let from = child.index ?? (child as unknown as { indexInParent?: number }).indexInParent ?? 0
+  while (from > 0) {
+    const prevChild = parent.green ? parent.green.childAt(from - 1) : parent.childAt(from - 1)
+    if (!prevChild || breaksLine(prevChild.kind)) break
+    from--
+  }
   return lineAt(parent, from)
 }
 

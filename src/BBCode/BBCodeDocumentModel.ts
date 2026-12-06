@@ -46,6 +46,20 @@ import {
 import type { TextChange } from '../Incremental/ChangeTracker'
 import { rememberBracketParagraph } from '../Incremental/BracketParagraph'
 import { rememberQuoteCloseRun } from '../Incremental/restartFrameEdit'
+import { SourceText } from '../Source/SourceText'
+import { commonPrefixSuffix } from '../Utils/textDiff'
+import type { DocumentEvent } from '../Events/EventBus'
+import type { AnalyzeResult } from '../Semantic/SemanticAnalyzer'
+import {
+  addDiagnostic,
+  createDiagnostic,
+  createDiagnosticCollection,
+  type DiagnosticCollection,
+} from '../Types/diagnostics'
+import type { EngineBackendKind } from '../VNext/backendContract'
+import type { CompatRedNodeView } from '../VNext/CompatRedView'
+import { recordLegacyAccess } from '../VNext/VNextLegacyGuard'
+import { VNextSyntaxBackend } from '../VNext/VNextSyntaxBackend'
 
 interface CachedGreenFragment {
   readonly green: GreenNode
@@ -98,6 +112,13 @@ export interface BBCodeDocumentModelOptions extends DocumentModelOptions {
    * into one.
    */
   interning?: InterningMode
+  /**
+   * Authoritative syntax backend for this document instance.
+   * - `'aporhelion'` (default): legacy GreenNode/RedNode engine.
+   * - `'vnext'`: Quasar vNext Chunked Columnar B-Tree engine (`VNextSyntaxBackend`).
+   * Exactly ONE backend is instantiated per document; they are never synchronized.
+   */
+  engineBackend?: EngineBackendKind
 }
 
 // ─── BBCodeDocumentModel ────────────────────────────────────
@@ -113,6 +134,15 @@ export class BBCodeDocumentModel extends DocumentModel {
   private _strictMode: boolean
   private _dialect: BBCodeDialect
   private _pairing: 'quasar' | 'osu'
+  private readonly _engineBackend: EngineBackendKind
+  private _vnextBackend: VNextSyntaxBackend | null = null
+  private _vnextVersion: number = 0
+  private _vnextAutoAnalyze: boolean = true
+  private _vnextDiagnostics: DiagnosticCollection | null = null
+  private _vnextLastAnalyze: AnalyzeResult | null = null
+  private _vnextAnalyzedRevId: number = -1
+  private _vnextSourceText: SourceText | null = null
+  private _vnextSourceTextRevId: number = -1
   private readonly recordCheckpoints: boolean
   private readonly nativeSyntax: boolean
   /** Per-document interner, or null when interning is off. */
@@ -152,12 +182,26 @@ export class BBCodeDocumentModel extends DocumentModel {
     this._strictMode = options.strictMode ?? false
     this._dialect = options.dialect ?? options.mode ?? 'miliastry'
     this._pairing = pairing
+    const testBackendOverride =
+      typeof process !== 'undefined' && process.env?.QUASAR_TEST_BACKEND === 'vnext' ? 'vnext' : undefined
+    this._engineBackend = options.engineBackend ?? testBackendOverride ?? 'aporhelion'
+    this._vnextAutoAnalyze = options.autoAnalyze ?? true
     this.recordCheckpoints = pairing === 'quasar' && options.incremental !== false
     this.nativeSyntax = options.nativeSyntax === true && this.recordCheckpoints
     // The analyzer is built by `super()`, before this line could have run,
     // so the dialect it suggests unknown-tag replacements from is set here.
     this.semanticAnalyzer.dialect = this._dialect
     this._interner = options.interning ? GreenNodePool.create(options.interning) : null
+    if (this._engineBackend === 'vnext') {
+      // Single authoritative backend: never construct GreenNode/RedNode trees when vNext owns the document.
+      // Any legacy `compiledPages` sidecar is safely ignored; vNext parses authoritatively from UTF-16 `source`.
+      this._vnextBackend = this.openVNextBackend(options.source ?? '')
+      if (this._vnextAutoAnalyze && options.source) {
+        this.analyze()
+      }
+      return
+    }
+    recordLegacyAccess('BBCodeDocumentModel(aporhelion)', `dialect=${this._dialect}`)
     if (options.source) {
       const restored = options.compiledPages && this.pageTree(options.compiledPages, options.source)
       if (restored) {
@@ -169,6 +213,27 @@ export class BBCodeDocumentModel extends DocumentModel {
       } else this.rebuild(options.source)
       if (this.greenRoot) this.incrementalParser.warmBracketParagraph(this.greenRoot, options.source)
     }
+  }
+
+  get engineBackend(): EngineBackendKind {
+    return this._engineBackend
+  }
+
+  /** Authoritative vNext backend handle when `engineBackend === 'vnext'`, else `null`. */
+  get vnextBackend(): VNextSyntaxBackend | null {
+    return this._vnextBackend
+  }
+
+  /**
+   * Strictly temporary, read-only (`Object.freeze`) Red-shaped projection when
+   * running on `engineBackend: 'vnext'`. Returns `null` on `'aporhelion'`.
+   */
+  compatRedView(): CompatRedNodeView | null {
+    if (this._vnextBackend) {
+      recordLegacyAccess('BBCodeDocumentModel.compatRedView')
+      return this._vnextBackend.compatRedRoot()
+    }
+    return null
   }
 
   get dialect(): BBCodeDialect {
@@ -183,7 +248,320 @@ export class BBCodeDocumentModel extends DocumentModel {
     return this.redRoot
   }
 
+  override get source(): string {
+    if (this._vnextBackend) {
+      const snap = this._vnextBackend.current
+      return snap.sliceSource(0, snap.utf16Length)
+    }
+    return super.source
+  }
+
+  override get sourceLength(): number {
+    if (this._vnextBackend) return this._vnextBackend.current.utf16Length
+    return super.sourceLength
+  }
+
+  override get sourceText(): SourceText {
+    if (this._vnextBackend) {
+      const revId = this._vnextBackend.current.revisionId as number
+      if (this._vnextSourceText === null || this._vnextSourceTextRevId !== revId) {
+        this._vnextSourceText = new SourceText(this.source)
+        this._vnextSourceTextRevId = revId
+      }
+      return this._vnextSourceText
+    }
+    return super.sourceText
+  }
+
+  override get version(): number {
+    if (this._vnextBackend) return this._vnextVersion
+    return super.version
+  }
+
+  override get diagnostics(): DiagnosticCollection | null {
+    if (this._vnextBackend) return this._vnextDiagnostics
+    return super.diagnostics
+  }
+
+  override get lastAnalyze(): AnalyzeResult | null {
+    if (this._vnextBackend) return this._vnextLastAnalyze
+    return super.lastAnalyze
+  }
+
+  override toString(): string {
+    return this.source
+  }
+
+  override rebuild(source: string): void {
+    if (this._vnextBackend) {
+      this._vnextBackend.dispose()
+      this._vnextBackend = this.openVNextBackend(source)
+      this._vnextVersion++
+      this._vnextSourceText = null
+      this._vnextSourceTextRevId = -1
+      this._vnextDiagnostics = null
+      this._vnextLastAnalyze = null
+      if (this._vnextAutoAnalyze) {
+        this.analyze()
+      }
+      if (this.events.hasListeners('document_changed') || this.events.recordHistory) {
+        this.events.emit({
+          type: 'document_changed',
+          kind: 'full_rebuild',
+          version: this._vnextVersion,
+          source,
+          nodeMatch: null,
+          timestamp: Date.now(),
+        } as unknown as DocumentEvent)
+      }
+      return
+    }
+    super.rebuild(source)
+  }
+
+  override applyChange(change: TextChange, origin: string = 'local', resultingSource?: SourceReader): void {
+    if (this._vnextBackend) {
+      const outcome = this._vnextBackend.applyEdit({
+        start: change.start,
+        end: change.end,
+        insertedText: change.text,
+      })
+      if (!outcome.ok) {
+        throw outcome.error
+      }
+      this._vnextVersion++
+      this._vnextSourceText = null
+      this._vnextSourceTextRevId = -1
+      this.afterVNextMutation(change, origin)
+      return
+    }
+    super.applyChange(change, origin, resultingSource)
+  }
+
+  override applyTextUpdate(newSource: string, origin: string = 'local'): void {
+    if (this._vnextBackend) {
+      const currentSource = this.source
+      if (currentSource === newSource) return
+      const { prefix: start, suffixStartA: oldEnd, suffixStartB: newEnd } = commonPrefixSuffix(currentSource, newSource)
+      this.applyChange({ start, end: oldEnd, text: newSource.slice(start, newEnd) }, origin, newSource)
+      return
+    }
+    super.applyTextUpdate(newSource, origin)
+  }
+
+  /** Apply a sequence of exact edits as one document revision and one event. */
+  applyChanges(changes: readonly TextChange[], baseVersion: number, origin = 'local', expectedSource?: SourceReader): boolean {
+    if (this._vnextBackend) {
+      if (baseVersion !== this._vnextVersion) return false
+      const outcome = this._vnextBackend.applyEdits(
+        changes.map((c) => ({ start: c.start, end: c.end, insertedText: c.text })),
+      )
+      if (!outcome.ok) return false
+      this._vnextVersion++
+      this._vnextSourceText = null
+      this._vnextSourceTextRevId = -1
+      const last = changes[changes.length - 1]
+      if (last) {
+        this.afterVNextMutation(last, origin, changes)
+      }
+      return true
+    }
+    return this.applyChangeBatch(changes, baseVersion, origin, expectedSource)
+  }
+
+  override undo(): boolean {
+    if (this._vnextBackend) {
+      const snap = this._vnextBackend.undo()
+      if (!snap) return false
+      this._vnextVersion++
+      this._vnextSourceText = null
+      this._vnextSourceTextRevId = -1
+      if (this.events.hasListeners('undo_performed') || this.events.recordHistory) {
+        this.events.emit({
+          type: 'undo_performed',
+          version: this._vnextVersion,
+          source: this.source,
+          timestamp: Date.now(),
+        } as unknown as DocumentEvent)
+      }
+      if (this._vnextAutoAnalyze) {
+        this._vnextBackend.scheduleDiagnostics(10)
+      }
+      return true
+    }
+    return super.undo()
+  }
+
+  override redo(): boolean {
+    if (this._vnextBackend) {
+      const snap = this._vnextBackend.redo()
+      if (!snap) return false
+      this._vnextVersion++
+      this._vnextSourceText = null
+      this._vnextSourceTextRevId = -1
+      if (this.events.hasListeners('redo_performed') || this.events.recordHistory) {
+        this.events.emit({
+          type: 'redo_performed',
+          version: this._vnextVersion,
+          source: this.source,
+          timestamp: Date.now(),
+        } as unknown as DocumentEvent)
+      }
+      if (this._vnextAutoAnalyze) {
+        this._vnextBackend.scheduleDiagnostics(10)
+      }
+      return true
+    }
+    return super.redo()
+  }
+
+  override analyze(): AnalyzeResult {
+    if (this._vnextBackend) {
+      const revId = this._vnextBackend.current.revisionId as number
+      if (this._vnextLastAnalyze && this._vnextAnalyzedRevId === revId) {
+        return this._vnextLastAnalyze
+      }
+      const t0 = performance.now()
+      const raw = this._vnextBackend.diagnostics()
+      const duration = performance.now() - t0
+      const collection = createDiagnosticCollection()
+      for (const d of raw) {
+        const autoEquiv =
+          d.code === 'unclosed-tag' ||
+          d.code === 'empty-tag' ||
+          d.code === 'deprecated-tag' ||
+          d.code === 'box-missing-equals' ||
+          d.code === 'missing-url-protocol'
+            ? d.code
+            : undefined
+        addDiagnostic(
+          collection,
+          createDiagnostic(d.code, d.message, d.severity, {
+            range: { start: d.start, end: d.end },
+            nodeKind: (d.nodeKind as import('../Types/core').NodeKind | undefined) ?? null,
+            data: d.data,
+            equivalenceKey: autoEquiv,
+            fixes: d.fixes ? [...d.fixes] : undefined,
+            related: d.related?.map((r) => ({
+              message: r.message,
+              range: { start: r.start, end: r.end },
+              nodeId: null,
+            })),
+            source: 'quasar-vnext',
+          }),
+        )
+      }
+      const result: AnalyzeResult = {
+        diagnostics: collection,
+        duration,
+        nodesAnalyzed: this._vnextBackend.current.nodeCount,
+        scope: 'full',
+        window: null,
+      }
+      this._vnextDiagnostics = collection
+      this._vnextLastAnalyze = result
+      this._vnextAnalyzedRevId = revId
+      return result
+    }
+    return super.analyze()
+  }
+
+  override ensureAnalyzed(): void {
+    if (this._vnextBackend) {
+      if (this._vnextAutoAnalyze) {
+        this.analyze()
+      }
+      return
+    }
+    super.ensureAnalyzed()
+  }
+
+  override asFixAllTarget() {
+    if (this._vnextBackend) {
+      const baseTarget = super.asFixAllTarget()
+      return {
+        ...baseTarget,
+        getDiagnostics: () => {
+          this.ensureAnalyzed()
+          return this.diagnostics?.items ?? []
+        },
+        findNode: () => null,
+      }
+    }
+    return super.asFixAllTarget()
+  }
+
+  exportBBCode(): string {
+    if (this._vnextBackend) {
+      return this._vnextBackend.exportBBCode().text
+    }
+    if (!this.redRoot) return ''
+    return this.exportSource(this.redRoot)
+  }
+
+  dispose(): void {
+    if (this._vnextBackend) {
+      this._vnextBackend.dispose()
+    }
+  }
+
+  private openVNextBackend(source: string): VNextSyntaxBackend {
+    const backend = VNextSyntaxBackend.open(source, {
+      dialect: this._dialect,
+      pairing: this._pairing,
+      strictMode: this._strictMode,
+      tagRegistryVersion: this.tagRegistry.version,
+    })
+    backend.on('diagnostics_updated', ({ revisionId, diagnostics }) => {
+      // Revision-stamped guard: ignore any stale emission that does not match live revision
+      if (!this._vnextBackend || this._vnextBackend.current.revisionId !== revisionId) return
+      const collection = createDiagnosticCollection()
+      for (const d of diagnostics) {
+        addDiagnostic(
+          collection,
+          createDiagnostic(d.code, d.message, d.severity, {
+            range: { start: d.start, end: d.end },
+            source: 'quasar-vnext',
+          }),
+        )
+      }
+      this._vnextDiagnostics = collection
+      if (this.events.hasListeners('diagnostics_updated') || this.events.recordHistory) {
+        this.events.emit({
+          type: 'diagnostics_updated',
+          version: this._vnextVersion,
+          revisionId,
+          diagnostics: collection,
+          timestamp: Date.now(),
+        } as unknown as DocumentEvent)
+      }
+    })
+    return backend
+  }
+
+  private afterVNextMutation(change: TextChange, origin: string, changes?: readonly TextChange[]): void {
+    if (!this._vnextBackend) return
+    if (this.events.hasListeners('document_changed') || this.events.recordHistory) {
+      this.events.emit({
+        type: 'document_changed',
+        kind: 'text_changed',
+        version: this._vnextVersion,
+        revisionId: this._vnextBackend.current.revisionId,
+        source: this.source,
+        nodeMatch: null,
+        change,
+        ...(changes ? { changes } : {}),
+        origin,
+        timestamp: Date.now(),
+      } as unknown as DocumentEvent)
+    }
+    if (this._vnextAutoAnalyze) {
+      this._vnextBackend.scheduleDiagnostics(10)
+    }
+  }
+
   capturePagesForSave(root: RedNode, source: string, dialect: BBCodeDialect): (() => BBCodePages | undefined) | undefined {
+    if (this._vnextBackend) return undefined
     if (root !== this.redRoot || dialect !== this._dialect || this._pairing !== 'quasar' ||
       this._strictMode || this._interner || this.tagRegistry.customTags()) return
     const revision = this.captureResidentRevision()
@@ -193,12 +571,16 @@ export class BBCodeDocumentModel extends DocumentModel {
     return () => encodeLiveBBCodePages(source, dialect, green, syntax, checkpoints)
   }
 
-  /** Apply a sequence of exact edits as one document revision and one event. */
-  applyChanges(changes: readonly TextChange[], baseVersion: number, origin = 'local', expectedSource?: SourceReader): boolean {
-    return this.applyChangeBatch(changes, baseVersion, origin, expectedSource)
-  }
-
   toHTML(renderer?: HTMLRenderer): string {
+    if (this._vnextBackend) {
+      const explicitTokens = renderer
+        ? (renderer as unknown as { options?: { tokens?: import('../Tokens').TokenSource } }).options?.tokens
+        : undefined
+      return this._vnextBackend.renderHtml({
+        theme: this._dialect === 'lyne' ? 'lyne' : 'osu',
+        ...(explicitTokens ? { tokens: explicitTokens } : {}),
+      })
+    }
     if (!this.redRoot) return ''
     // With the registry, so a plugin tag renders through its handler
     // instead of as bare children.

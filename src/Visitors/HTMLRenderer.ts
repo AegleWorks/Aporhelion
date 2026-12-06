@@ -734,10 +734,14 @@ export class HTMLRenderer extends Visitor<string> {
     this.osuLinkContext = ''
     this.osuLinkForward = ''
     this.osuLinkSwallow = ''
-    const document = root.root
+    const document = root.root ?? root
     const resident = this.isOsu() ? residentPreviewDataIfReady(getBlockWindowRoot(document)) : undefined
     this.residentOsu = resident ? { ...resident, read: residentRowReader(resident.syntax) } : undefined
-    const snapshot = document.green
+    const snapshot = document?.green
+    if (!snapshot) {
+      this.semantic = new OsuSemanticModel(this.options.dialect, false)
+      return
+    }
     const literal = isParsedRoot(document) && isPlainDocument(snapshot)
     let semantic = this.semanticBySnapshot.get(snapshot)
     if (semantic === undefined || semantic.literalDocument !== literal) {
@@ -850,7 +854,7 @@ export class HTMLRenderer extends Visitor<string> {
     }
     const interactive = this.renderResidentBlocks(root)
     if (interactive !== undefined) return interactive
-    if (source?.length === root.green.width && this.noIds && !this.options.textLeafIds &&
+    if (root.green && source?.length === root.green.width && this.noIds && !this.options.textLeafIds &&
       this.supportsPlainBlockSplices() && this.tokenResolver === undefined) {
       const resident = residentSyntaxFor(root)
       if (resident) {
@@ -1671,7 +1675,9 @@ export class HTMLRenderer extends Visitor<string> {
     // An element whose closer a box title claimed (see `isClaimedByBoxTitle`):
     // osu! swallowed its opener as plain text, so it shows as written, its
     // content unwrapped, its closer gone.
-    if (node.green.trailingWidth > 0 && node.green.leadingWidth > 0 && this.semantic.isClaimedElement(node)) {
+    const nodeLeading = node.green ? node.green.leadingWidth : (node.innerStart - node.range.start)
+    const nodeTrailing = node.green ? node.green.trailingWidth : (node.range.end - node.innerEnd)
+    if (nodeTrailing > 0 && nodeLeading > 0 && this.semantic.isClaimedElement(node)) {
       const tag = this.semantic.claimedTagOf(node) ?? node.kind
       return this.escapeHtml(`[${tag}${node.text}]`) + this.renderChildren(node)
     }

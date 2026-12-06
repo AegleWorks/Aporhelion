@@ -613,14 +613,14 @@ export class BBCodeExporter extends Visitor<string> {
       }
 
       const green = root.green
-      const flags = green.syntaxFlags
-      const unmutated = !isRedTreeMutated(root) && this.registry.customTags() === null
+      const flags = green ? green.syntaxFlags : GREEN_FLAG_NON_CANONICAL_EXPORT
+      const unmutated = Boolean(green) && !isRedTreeMutated(root) && this.registry.customTags() === null
       const expandingTokens = this.tokenResolver !== undefined && this.shouldResolveTokens()
       const canPassthrough =
         unmutated &&
         (flags & GREEN_FLAG_NON_CANONICAL_EXPORT) === 0 &&
         (!expandingTokens || (flags & GREEN_FLAG_HAS_DOLLAR) === 0)
-      if (!canPassthrough && unmutated && sourceOpt?.length === green.width) {
+      if (!canPassthrough && unmutated && green && sourceOpt?.length === green.width) {
         const syntax = residentSyntaxFor(root)
         if (syntax && isResidentLiteral(syntax) && (!expandingTokens || (flags & GREEN_FLAG_HAS_DOLLAR) === 0)) {
           return sourceOpt.replace(/\r\n?/g, '\n')

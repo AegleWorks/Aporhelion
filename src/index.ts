@@ -592,3 +592,128 @@ export {
 export { convertMarkdownToOsu, type MarkdownToOsuResult } from './Markdown/MarkdownToOsu'
 export { type MarkdownLoss } from './Markdown/MarkdownLoss'
 export { exportPortableMarkdown, type PortableMarkdownResult } from './Visitors/PortableMarkdownExporter'
+
+// ── Quasar vNext (Phase 6A alternative backend contract — opt-in, default remains 'aporhelion') ──
+export {
+  resolveConfiguredEngineBackend,
+  registerPendingEditFlusher,
+  flushPendingEditsBeforeTransition,
+  isBackendTransitionInProgress,
+  subscribeBackendTransition,
+  executeSafeBackendTransition,
+  type SafeBackendTransitionOptions,
+  type SafeBackendTransitionResult,
+} from './VNext/backendContract'
+export type {
+  EngineBackendKind,
+  DocumentSyntaxBackend,
+  BackendSnapshotHandle,
+  BackendNodeView,
+  BackendRevisionDelta,
+  BackendDiagnostic,
+  BackendEventMap,
+  BackendEventName,
+  BackendEventListener,
+  BackendTransactionOutcome,
+} from './VNext/backendContract'
+export type { OccurrenceId, RevisionId } from './VNext/contracts'
+export { VNextSyntaxBackend } from './VNext/VNextSyntaxBackend'
+export { VNextDocumentStore } from './VNext/VNextDocumentStore'
+export {
+  VNextDifferentialChunkStore,
+  PersistenceCorruptionError,
+  type DifferentialSaveMetrics,
+} from './VNext/VNextPersistence'
+export { VNextIndexedDBChunkStore } from './VNext/VNextIndexedDBStore'
+export {
+  patchVNextBlocksInto,
+  tryPatchVNextFastProse,
+  clearVNextPatchState,
+  type VNextPatchStats,
+} from './VNext/VNextBlockPatcher'
+export {
+  provideNeutralDocumentColors,
+  provideNeutralDocumentSymbols,
+  provideNeutralCodeActions,
+  provideNeutralHover,
+  type NeutralColorSwatch,
+  type NeutralDocumentSymbol,
+  type NeutralCodeAction,
+  type NeutralHoverInfo,
+} from './VNext/VNextMonacoProviders'
+export {
+  VNextEditingSession,
+  type EditingMode,
+  type NeutralBlockInfo,
+  type NeutralNodeMatch,
+  type CaretContext,
+  type PaletteEntry,
+  type EditingSessionEvent,
+} from './VNext/VNextEditingSession'
+export {
+  VNextQueryViewsCache,
+  type OutlineEntry,
+  type DetectedSection,
+  type ColorSpan,
+  type DocumentStatsView,
+  type FusedQueryViewsResult,
+} from './VNext/VNextQueryViews'
+export type { CompatRedNodeView } from './VNext/CompatRedView'
+export {
+  VNextLegacyAccessError,
+  setVNextLegacyGuardMode,
+  getVNextLegacyGuardMode,
+  isVNextLegacyGuardActive,
+  resetVNextLegacyAccessLog,
+  getVNextLegacyAccessLog,
+  withLegacyGuardSuppressed,
+  recordLegacyAccess,
+  type LegacyGuardMode,
+  type LegacyAccessRecord,
+} from './VNext/VNextLegacyGuard'
+export {
+  renderVNextDocumentHtml,
+  type VNextRenderOptions,
+} from './VNext/VNextRenderer'
+export { buildVNextRemapPlan } from './VNext/VNextRestyleAnalyzer'
+export {
+  walkPreorder,
+  findAtOffset as findVNextAtOffset,
+  findByOccurrenceId as findVNextByOccurrenceId,
+  extractSourceAttrText as extractVNextSourceAttrText,
+} from './VNext/SyntaxCursor'
+export type { VNextDocumentRevision } from './VNext/DocumentRevision'
+export type {
+  VNextChildBranch,
+  VNextContainerNode,
+  VNextSyntaxChunk,
+  VNextSyntaxSnapshot,
+} from './VNext/SyntaxSnapshot'
+export {
+  VNEXT_ENGINE_VERSION,
+  classifyDocSizeBucket,
+  classifyLegacyApiCode,
+  detectBrowserFamily,
+  validateVNextTelemetryEvent,
+  setVNextTelemetrySink,
+  resetVNextTelemetryCounters,
+  getVNextTelemetryCounters,
+  emitVNextTelemetry,
+  VNextTelemetryAggregator,
+  type VNextTelemetryBatchSummary,
+  type VNextTelemetryBackend,
+  type VNextDocSizeBucket,
+  type VNextBrowserFamily,
+  type VNextEditSurface,
+  type VNextRepairType,
+  type VNextBootSource,
+  type VNextPersistenceOp,
+  type VNextPersistenceOutcome,
+  type VNextLockMode,
+  type VNextLegacyApiCode,
+  type VNextFallbackErrorCode,
+  type VNextSessionDurationBucket,
+  type VNextTelemetryEvent,
+  type VNextTelemetrySink,
+  type VNextTelemetryCounters,
+} from './VNext/VNextTelemetry'

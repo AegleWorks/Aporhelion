@@ -1,0 +1,1342 @@
+/**
+ * Quasar vNext — Phase 5: Full Feature-Parity Single-Path HTML Renderer
+ *
+ * Reads directly from VNextSyntaxSnapshot + SourceSnapshot with:
+ *  - On-demand attrText extraction
+ *  - OsuSemanticOverlay (`computeBoxTitleClaims` — renders claimed closers with original tag spelling)
+ *  - VNextPluginRegistry custom tag handlers
+ *  - Design Tokens (`toTokenResolver` / `resolveTokenValue`)
+ *  - EffectMath (`gradient`, `grow`, `sinewave`, `rainbow`, `paint`)
+ *  - osu! Cards (`profilecard`, `beatmap`, `progress`, `score`)
+ *  - Composition / Pane layout (`parseCompositionSpec` / `parsePaneSpec` / `placePanes`)
+ *  - External resolvers (`mediaProxy`, `entityLinkResolver`, `mentionResolver`, `timestampResolver`)
+ */
+
+import { parseImgAttr, sanitizeColor, sanitizeFontSize, sanitizeFontFamily } from '../Syntax/nodeAttr'
+import { osuPurifiedHref } from '../Osu/osuUrl'
+import { OSU_LINK_RE, mayLinkifyOsuText } from '../Visitors/OsuLinkProjection'
+import { OsuInlineMarkup } from '../Visitors/OsuInlineMarkup'
+import { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from '../Semantic/osu/newlineRules'
+import {
+  CODE_LEAF_PREFIX,
+  SWALLOWED_NEWLINE_ATTR,
+  TEXT_LEAF_ATTR,
+  TITLE_LEAF_PREFIX,
+  editableCodeEdges,
+} from '../Visitors/domMarkers'
+import { toTokenResolver, resolveTokenValue } from '../Tokens'
+import { attributeVocabularyFor } from '../Utils/TagVocabulary'
+import { evaluateEffect, parseEffectParams, type EffectKind } from '../Utils/EffectMath'
+import { beatmapCardHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
+import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/compositionSpec'
+import type { OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
+import type { VNextDocumentRevision } from './DocumentRevision'
+import type { VNextDedicatedQueries } from './SemanticOverlays'
+import { extractSourceAttrText } from './SyntaxCursor'
+import {
+  VNextChildBranch,
+  VNextContainerNode,
+  VNextSyntaxChunk,
+  VNextSyntaxSnapshot,
+} from './SyntaxSnapshot'
+import type { VNextExternalResolvers } from './VNextPlugins'
+
+export const VNEXT_RENDERER_COVERAGE = Object.freeze({
+  implemented: [
+    'bold', 'italic', 'underline', 'strikethrough', 'color (sanitized + Design Tokens)',
+    'font_size (sanitized + Design Tokens)', 'url (scheme-sanitized)', 'email', 'image (with mediaProxy)',
+    'audio (player widget with global 20% default + Lyne theme)', 'inline_code', 'code', 'quote', 'notice',
+    'center', 'left', 'right', 'heading', 'list', 'list_item',
+    'box / boxw / spoilerbox (with rich titleSubtree + OsuTitleClaims overlay)', 'spoiler',
+    'osu! block-closing newline-eating', 'Lyne / osu / miliastry theme CSS classes',
+    'paragraph', 'spacing', 'empty_line', 'text (HTML-escaped + mentionResolver + timestampResolver)',
+    'EffectMath (gradient, grow, sinewave, rainbow)', 'osu! cards (profilecard, beatmap, progress, score)',
+    'composition / pane layout', 'VNextPluginRegistry custom tags', 'entityLinkResolver (profile, guild, map)',
+    'data-occ-id markers',
+  ],
+  remainingNuances: [],
+})
+
+const BLOCK_NEWLINE_EATER_KINDS: ReadonlySet<string> = new Set([
+  'box', 'boxw', 'spoilerbox', 'quote', 'notice', 'center', 'left', 'right', 'heading', 'list', 'code', 'imagemap',
+])
+
+const BLOCK_OPEN_NEWLINE_EATER_KINDS: ReadonlySet<string> = new Set([
+  'box', 'boxw', 'spoilerbox', 'notice', 'center', 'left', 'right', 'quote', 'heading',
+])
+
+const BLOCK_INNER_EDGE_TRIM_KINDS: ReadonlySet<string> = new Set([
+  'box', 'boxw', 'spoilerbox', 'notice',
+])
+
+const AUTOLINK_SUPPRESS_KINDS: ReadonlySet<string> = new Set([
+  'url', 'email', 'profile', 'code', 'inline_code', 'audio', 'image', 'imagemap',
+])
+
+const MEDIA_CHILD_KINDS: ReadonlySet<string> = new Set([
+  'image', 'imagemap', 'video', 'audio',
+])
+
+const OSU_CUT_BLOCK_KINDS: ReadonlySet<string> = new Set([
+  'box', 'boxw', 'spoilerbox', 'notice', 'wnotice', 'quote', 'heading', 'code',
+  'list', 'list_item', 'center', 'right', 'left', 'imagemap',
+])
+
+const OSU_REOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
+  'bold', 'italic', 'underline', 'strikethrough', 'inline_code',
+])
+
+const OSU_NONREOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
+  'color', 'font_size', 'heading', 'spoiler',
+])
+
+const EFFECT_KINDS: ReadonlySet<string> = new Set(['gradient', 'grow', 'sinewave', 'rainbow'])
+const ENTITY_KINDS: ReadonlySet<string> = new Set(['profile', 'guild', 'map'])
+
+function escapeHtml(str: string): string {
+  let out = ''
+  let last = 0
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i)
+    let rep: string | null = null
+    if (c === 38 /* & */) rep = '&amp;'
+    else if (c === 60 /* < */) rep = '&lt;'
+    else if (c === 62 /* > */) rep = '&gt;'
+    else if (c === 34 /* " */) rep = '&quot;'
+    else if (c === 39 /* ' */) rep = '&#39;'
+    if (rep !== null) {
+      if (i > last) out += str.slice(last, i)
+      out += rep
+      last = i + 1
+    }
+  }
+  return last === 0 ? str : (last < str.length ? out + str.slice(last) : out)
+}
+
+function stripAttrEq(raw: string | undefined): string {
+  if (!raw) return ''
+  return raw.startsWith('=') ? raw.slice(1) : raw
+}
+
+function safeHref(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim()
+  if (/^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed)) {
+    return escapeHtml(trimmed)
+  }
+  return null
+}
+
+function linkifyOsuUrls(html: string): string {
+  return html.replace(OSU_LINK_RE, (_whole, prefix: string, target: string) => {
+    const raw = target.startsWith('www.') ? `http://${target}`
+      : target.includes(':') ? target
+      : `mailto:${target}`
+    const href = osuPurifiedHref(raw)
+    return `${prefix}<a${href ? ` href="${href}"` : ''} rel="nofollow">${target}</a>`
+  })
+}
+
+function startsWithAt(str: string, prefix: string, at: number): boolean {
+  if (at + prefix.length > str.length) return false
+  for (let i = 0; i < prefix.length; i++) {
+    if (str.charCodeAt(at + i) !== prefix.charCodeAt(i)) return false
+  }
+  return true
+}
+
+function isAsciiBlankLine(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    const c = line.charCodeAt(i)
+    if (c !== 32 && c !== 9 && c !== 12 && c !== 11 && c !== 13) return false
+  }
+  return true
+}
+
+function isIndentedLine(line: string, text: string): boolean {
+  let at = 0
+  while (at < line.length) {
+    const c = line.charCodeAt(at)
+    if (c !== 32 && c !== 9 && c !== 12 && c !== 11 && c !== 13) break
+    at++
+  }
+  return line.length - at === text.length && startsWithAt(line, text, at)
+}
+
+function isHttpLine(line: string): boolean {
+  let at = 0
+  while (at < line.length) {
+    const c = line.charCodeAt(at)
+    if (c !== 32 && c !== 9 && c !== 12 && c !== 11 && c !== 13) break
+    at++
+  }
+  return (line.length > at + 8 && startsWithAt(line, 'https://', at))
+    || (line.length > at + 7 && startsWithAt(line, 'http://', at))
+}
+
+function isOsuImagemapAreaLine(line: string): boolean {
+  const n = line.length
+  let at = 0
+  while (at < n) {
+    const c = line.charCodeAt(at)
+    if (c !== 32 && c !== 9 && c !== 12 && c !== 11 && c !== 13) break
+    at++
+  }
+  if (at === n) return false
+  for (let field = 0; field < 4; field++) {
+    const start = at
+    while (at < n) {
+      const c = line.charCodeAt(at)
+      if ((c < 48 || c > 57) && c !== 46) break
+      at++
+    }
+    if (at === start || line.charCodeAt(at) !== 32) return false
+    at++
+  }
+  if (line.charCodeAt(at) === 35 /* # */) return true
+  for (const scheme of ['https://', 'http://', 'mailto:']) {
+    const from = at + scheme.length
+    if (!startsWithAt(line, scheme, at) || from >= n) continue
+    let i = from
+    while (i < n) {
+      const c = line.charCodeAt(i)
+      if (c === 32 || c === 9 || c === 12 || c === 11 || c === 13) break
+      i++
+    }
+    return i > from
+  }
+  return false
+}
+
+function isOsuImagemapBody(rawText: string): boolean {
+  const lines = `[imagemap]${rawText}[/imagemap]`.split('\n')
+  if (lines[0] !== '[imagemap]' || !isIndentedLine(lines[lines.length - 1], '[/imagemap]')) return false
+  let i = 1
+  const last = lines.length - 1
+  while (i < last && isAsciiBlankLine(lines[i])) i++
+  if (i >= last || !isHttpLine(lines[i])) return false
+  i++
+  let areas = 0
+  for (; i < last; i++) {
+    if (isAsciiBlankLine(lines[i])) continue
+    if (!isOsuImagemapAreaLine(lines[i])) return false
+    areas++
+  }
+  return areas > 0
+}
+
+function parseImagemapFields(line: string): {
+  x: number; y: number; w: number; h: number; url: string; label: string
+} | null {
+  const n = line.length
+  let at = 0
+  let field = 0
+  let a = '', b = '', c = '', d = '', e = ''
+  let labelAt = n
+  while (field < 5) {
+    let end = at
+    while (end < n) {
+      const ch = line.charCodeAt(end)
+      if (ch === 32 || ch === 9) break
+      end += 1
+    }
+    const value = line.slice(at, end)
+    if (value === '') return null
+    switch (field) {
+      case 0: a = value; break
+      case 1: b = value; break
+      case 2: c = value; break
+      case 3: d = value; break
+      default: e = value
+    }
+    field++
+    at = end
+    while (at < n) {
+      const ch = line.charCodeAt(at)
+      if (ch !== 32 && ch !== 9) break
+      at += 1
+    }
+    if (field >= 4) labelAt = at
+  }
+  let label = ''
+  if (labelAt < n) {
+    label = line.slice(labelAt)
+    if (label.includes('  ') || label.includes('\t')) label = label.split(/[ \t]+/).join(' ')
+  }
+  return { x: parseFloat(a), y: parseFloat(b), w: parseFloat(c), h: parseFloat(d), url: e, label }
+}
+
+function renderImagemapHtml(
+  rawText: string,
+  idAttr: string,
+  isOsu: boolean,
+  mediaProxy?: (url: string) => string,
+): string {
+  if (isOsu && !isOsuImagemapBody(rawText)) {
+    return `<span${idAttr}>${escapeHtml(`[imagemap]${rawText}[/imagemap]`)}</span>`
+  }
+  const textLines = rawText.split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
+  if (textLines.length === 0) {
+    return `<div class="media-error" data-bb-empty="imagemap">[imagemap] missing image URL</div>`
+  }
+  const rawImageUrl = textLines[0]
+  if (!rawImageUrl.startsWith('http://') && !rawImageUrl.startsWith('https://')) {
+    return `<div class="media-error" data-bb-empty="imagemap">[imagemap] invalid image URL: ${escapeHtml(rawImageUrl)}</div>`
+  }
+  const imageUrl = mediaProxy ? mediaProxy(rawImageUrl) : rawImageUrl
+  let areas = ''
+  for (let i = 1; i < textLines.length; i++) {
+    const fields = parseImagemapFields(textLines[i])
+    if (fields === null) continue
+    const { x, y, w, h, url, label } = fields
+    if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(w) || Number.isNaN(h)) continue
+    let areaUrl = url
+    if (areaUrl && !areaUrl.startsWith('http://') && !areaUrl.startsWith('https://') && !areaUrl.startsWith('mailto:')) {
+      areaUrl = 'https://' + areaUrl
+    }
+    if (isOsu) {
+      const pos = `left:${x}%;top:${y}%;width:${w}%;height:${h}%;`
+      const title = ` title="${escapeHtml(label)}"`
+      const href = osuPurifiedHref(areaUrl)
+      areas += url === '#'
+        ? `<span class="imagemap__link" style="${pos}"${title}></span>`
+        : `<a class="imagemap__link"${href ? ` href="${escapeHtml(href)}"` : ''} style="${pos}"${title}></a>`
+    } else {
+      areas += `<a href="${escapeHtml(areaUrl)}" target="_blank" rel="noopener" class="imagemap-area bbcode-imap-area" style="position:absolute;left:${x}%;top:${y}%;width:${w}%;height:${h}%;" title="${escapeHtml(label || 'Link')}"></a>`
+    }
+  }
+  if (isOsu) {
+    return `<div${idAttr} class="imagemap"><img class="imagemap__image" loading="lazy" src="${escapeHtml(imageUrl)}" alt="">${areas}</div>`
+  }
+  return `<div${idAttr} class="imagemap-container bbcode-imagemap" style="position:relative;display:inline-block;"><img src="${escapeHtml(imageUrl)}" alt="imagemap" style="max-width:100%;height:auto;display:block;">${areas}</div>`
+}
+
+function chunkSubtreeHasMedia(
+  chunk: VNextSyntaxChunk,
+  slot: number,
+  sz: number,
+  kinds: readonly string[],
+): boolean {
+  const end = slot + sz
+  for (let i = slot + 1; i < end; i++) {
+    if (MEDIA_CHILD_KINDS.has(kinds[chunk.kindId(i)])) return true
+  }
+  return false
+}
+
+function branchHasMedia(
+  item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
+  kinds: readonly string[],
+): boolean {
+  if (item.kind === 'chunk') {
+    for (let r = 0; r < item.rootCount; r++) {
+      const slot = item.rootSlot(r)
+      if (MEDIA_CHILD_KINDS.has(kinds[item.kindId(slot)])) return true
+      if (chunkSubtreeHasMedia(item, slot, item.subtreeSize(slot), kinds)) return true
+    }
+    return false
+  }
+  if (item.kind === 'container') {
+    if (MEDIA_CHILD_KINDS.has(kinds[item.kindId])) return true
+    return branchHasMedia(item.body, kinds)
+  }
+  for (let i = 0; i < item.children.length; i++) {
+    if (branchHasMedia(item.children[i], kinds)) return true
+  }
+  return false
+}
+
+function parseKeyValuePairs(raw: string): Record<string, string> {
+  const map: Record<string, string> = {}
+  const parts = raw.split(/[|\n;]/)
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    // If the segment has multiple space-separated key=value pairs (e.g. `user="Dos Palabras" pp=9876`), parse them
+    const kvMatches = [...trimmed.matchAll(/([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s|\n;\]]+))/g)]
+    if (kvMatches.length >= 2) {
+      for (const m of kvMatches) {
+        map[m[1].toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? '').trim()
+      }
+      continue
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq > 0) {
+      const k = trimmed.slice(0, eq).trim().toLowerCase()
+      if (/^[a-z0-9_-]+$/.test(k)) {
+        map[k] = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
+      }
+    }
+  }
+  return map
+}
+
+export interface VNextRenderOptions extends VNextExternalResolvers {
+  /** Emit `data-occ-id="<OccurrenceId>"` on block/container elements for DOM reconciliation. */
+  readonly emitOccurrenceIds?: boolean
+  /**
+   * Emit `data-node-id="<OccurrenceId>"` directly on rendered HTML elements
+   * (blocks, inlines, media, empty lines) for bidirectional editor ↔ preview
+   * navigation and highlighting, without adding extra wrapper elements.
+   */
+  readonly emitNodeIds?: boolean
+  /**
+   * Folio editable mode: emits `data-node-id="<OccurrenceId>"` on elements,
+   * `<span data-bb-leaf="<OccurrenceId>">` on text leaves, `title:` leaf spans
+   * on plain box titles, and `data-bb-swallowed` markers on swallowed newlines.
+   */
+  readonly folioMode?: boolean
+  /**
+   * Explicitly allow safe `blob:` image URLs for transient local preview surfaces ONLY.
+   * Defaults to `false` so standard rendering and exports NEVER emit temporary `blob:` URLs.
+   */
+  readonly allowBlobImages?: boolean
+  /** Visual theme for markup classes ('osu' | 'lyne' | 'miliastry'). Default: 'osu'. */
+  readonly theme?: 'osu' | 'lyne' | 'miliastry'
+  /** Optional revision + dedicatedQueries to enable OsuSemanticOverlay (OsuTitleClaims). */
+  readonly revision?: VNextDocumentRevision
+  readonly dedicatedQueries?: VNextDedicatedQueries
+  /**
+   * Render ONLY the single subtree matching `onlyOccurrenceId` in O(log N),
+   * used by the delta-driven fast-prose DOM patcher to avoid full-document HTML rendering.
+   */
+  readonly onlyOccurrenceId?: OccurrenceId
+  /**
+   * Render ONLY top-level subtrees overlapping `[start, end)` in UTF-16 coordinates,
+   * used by native vNext windowing on very large documents.
+   */
+  readonly windowRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset }
+}
+
+export function renderVNextDocumentHtml(
+  snapshot: VNextSyntaxSnapshot,
+  source: SourceSnapshot,
+  options: VNextRenderOptions = {},
+): string {
+  const out: string[] = []
+  const kinds = snapshot.kinds
+  const emitIds = options.emitOccurrenceIds === true
+  const folioMode = options.folioMode === true
+  const emitNodeIds = options.emitNodeIds === true || folioMode
+  const nodeAndOccAttr = (id: OccurrenceId) =>
+    emitNodeIds
+      ? (emitIds ? ` data-node-id="${id}" data-occ-id="${id}"` : ` data-node-id="${id}"`)
+      : (emitIds ? ` data-occ-id="${id}"` : '')
+  const inlineNodeAttr = (id: OccurrenceId) => (emitNodeIds ? ` data-node-id="${id}"` : '')
+  const theme = options.theme ?? 'osu'
+  const isLyne = theme === 'lyne'
+  const isOsu = theme === 'osu'
+  const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
+  const plugins = options.pluginRegistry
+  const activeClaimedTags = new Map<OccurrenceId, string>()
+  let eatNewlinesRemaining = 0
+  let eatFromGhost = false
+  let ghostSwallowedRun = false
+  let suppressAutolinkDepth = 0
+  let youtubeEmbeds = 0
+  const inlineMarkup = isOsu ? new OsuInlineMarkup() : null
+
+  const afterOpenBudget = (kind: string): number => {
+    const r = NEWLINE_RULES[kind]
+    if (!r) return 0
+    if (r.afterOpen === 'all' || r.afterOpen === 'whitespace') return Infinity
+    if (r.afterOpen === 'one') return 1
+    return 0
+  }
+
+  const afterCloseBudget = (kind: string): number => {
+    const r = NEWLINE_RULES[kind]
+    if (r) return r.afterClose
+    return BLOCK_NEWLINE_EATER_KINDS.has(kind) ? 1 : 0
+  }
+
+  const convertTrailingBreaksToSwallowed = (startIdx: number, trimOneOsuEdge: boolean): void => {
+    // Convert all trailing `<br>` / `<div class="bb-empty-line"><br></div>` before a block closer
+    // into swallowed newline markers (`<span data-bb-nl hidden></span>`).
+    let idx = out.length - 1
+    while (idx >= startIdx) {
+      const piece = out[idx]
+      if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>'))) {
+        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden></span>`
+        idx--
+      } else if (piece.startsWith('<div class="bb-empty-line"')) {
+        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden></span>`
+        idx--
+      } else if (piece.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+        idx--
+      } else {
+        break
+      }
+    }
+    if (trimOneOsuEdge && out.length > startIdx) {
+      const last = out[out.length - 1]
+      if (last.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+        out.pop()
+      }
+    }
+  }
+
+  const capture = (fn: () => void): string => {
+    const startLen = out.length
+    fn()
+    if (out.length === startLen) return ''
+    const joined = out.slice(startLen).join('')
+    out.length = startLen
+    return joined
+  }
+
+  const renderTextWithResolvers = (rawText: string): string => {
+    let html = escapeHtml(rawText)
+    if (isOsu && suppressAutolinkDepth === 0 && mayLinkifyOsuText(rawText)) {
+      html = linkifyOsuUrls(html)
+    }
+    if (!options.mentionResolver && !options.timestampResolver) return html
+    if (options.mentionResolver) {
+      html = html.replace(/@([A-Za-z0-9_-]{2,32})/g, (full, name: string) => {
+        const res = options.mentionResolver!(name)
+        return res ? `<a class="bbcode-mention" href="${escapeHtml(res.href)}">@${escapeHtml(name)}</a>` : full
+      })
+    }
+    if (options.timestampResolver) {
+      html = html.replace(/\b(\d{1,2}):(\d{2})(?::(\d{3}))?\b/g, (full, m: string, s: string, ms?: string) => {
+        const totalMs = (Number(m) * 60 + Number(s)) * 1000 + (ms ? Number(ms) : 0)
+        const res = options.timestampResolver!(totalMs, full)
+        return res ? `<a class="bbcode-timestamp" href="${escapeHtml(res.href)}">${escapeHtml(full)}</a>` : full
+      })
+    }
+    return html
+  }
+
+  const renderEffect = (kind: string, attrRaw: string, innerText: string, occId: OccurrenceId): string => {
+    const params = parseEffectParams(attrRaw)
+    const segments = evaluateEffect(innerText, kind as EffectKind, params)
+    let html = `<span${inlineNodeAttr(occId)} class="bb-effect-${kind} bbcode-effect bbcode-effect--${kind}">`
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]
+      const escaped = escapeHtml(seg.text).replace(/\r\n|\r|\n/g, '<br>')
+      const styles: string[] = []
+      if (seg.color) styles.push(`color:${escapeHtml(seg.color)}`)
+      if (seg.size) styles.push(`font-size:${seg.size}%`)
+      html += styles.length > 0
+        ? `<span style="${styles.join(';')}">${escaped}</span>`
+        : escaped
+    }
+    if (innerText.endsWith('\n')) {
+      html += '<span data-bb-tail="1">\u200B</span>'
+    }
+    return html + '</span>'
+  }
+
+  const renderCard = (kind: string, attrRaw: string, innerText: string, idAttr: string): string => {
+    const kv = parseKeyValuePairs(`${attrRaw}\n${innerText}`)
+    if (kind === 'profilecard') {
+      return profileCardHTML({
+        id: idAttr,
+        user: kv.username ?? kv.user ?? (innerText.trim() || 'Player'),
+        country: kv.country ?? '',
+        rank: kv.rank ?? '',
+        countryRank: kv.countryrank ?? '',
+        pp: kv.pp ?? '',
+        acc: kv.acc ?? '',
+        avatar: kv.avatar ? (options.mediaProxy ? options.mediaProxy(kv.avatar) : kv.avatar) : '',
+        cover: kv.cover ? (options.mediaProxy ? options.mediaProxy(kv.cover) : kv.cover) : '',
+        body: '',
+      }, escapeHtml)
+    }
+    if (kind === 'beatmap') {
+      return beatmapCardHTML({
+        id: idAttr,
+        title: kv.title ?? (innerText.trim() || 'Beatmap'),
+        artist: kv.artist ?? '',
+        diff: kv.diff ?? '',
+        mapper: kv.creator ?? kv.mapper ?? '',
+        sr: kv.sr ?? kv.stars ?? '',
+        status: kv.status ?? 'ranked',
+        cover: kv.cover ? (options.mediaProxy ? options.mediaProxy(kv.cover) : kv.cover) : '',
+        bpm: kv.bpm ?? '',
+        length: kv.length ?? '',
+        body: '',
+      }, escapeHtml)
+    }
+    if (kind === 'progress') {
+      const val = Number(kv.value ?? attrRaw ?? '50')
+      return progressHTML({
+        id: idAttr,
+        percent: Number.isFinite(val) ? Math.max(0, Math.min(100, val)) : 50,
+        label: kv.label ?? innerText.trim(),
+        level: kv.level ?? '',
+        color: kv.color ?? '',
+      }, escapeHtml)
+    }
+    return scoreHTML({
+      id: idAttr,
+      grade: kv.grade ?? kv.rank ?? 'S',
+      artist: kv.artist ?? '',
+      title: kv.beatmap ?? kv.map ?? kv.title ?? (innerText.trim() || 'Score'),
+      diff: kv.diff ?? '',
+      mapper: kv.mapper ?? '',
+      mods: kv.mods ?? '',
+      acc: kv.acc ?? '',
+      combo: kv.combo ?? '',
+      pp: kv.pp ?? '',
+    }, escapeHtml)
+  }
+
+  const openAndClose = (
+    kind: string,
+    occId: OccurrenceId,
+    start: Utf16Offset,
+    leading: Utf16Length,
+    storedAttr: string | undefined,
+    titleSubtree: VNextSyntaxSnapshot | undefined,
+    hasMediaChild = false,
+    innerFallbackText?: string,
+  ): [string, string] => {
+    const idAttr = nodeAndOccAttr(occId)
+    const inlineIdAttr = inlineNodeAttr(occId)
+    switch (kind) {
+      case 'bold': return [`<strong${inlineIdAttr}>`, '</strong>']
+      case 'italic': return [`<em${inlineIdAttr}>`, '</em>']
+      case 'underline': return [`<u${inlineIdAttr}>`, '</u>']
+      case 'strikethrough': return [`<s${inlineIdAttr}>`, '</s>']
+      case 'spoiler': return [`<span class="bbcode-spoiler"${inlineIdAttr}>`, '</span>']
+      case 'inline_code': return [`<code class="bbcode-inline-code"${inlineIdAttr}>`, '</code>']
+      case 'code':
+        return [`<pre class="${isLyne ? 'lyne-code' : 'bbcode-code'}"${idAttr}><code>`, '</code></pre>']
+      case 'quote': {
+        if (isOsu) {
+          const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+          const header = raw ? `<div style="margin-bottom:8px"><strong>${escapeHtml(raw)} wrote:</strong></div>` : ''
+          return [`<blockquote${idAttr}>${header}`, '</blockquote>']
+        }
+        return [`<blockquote class="${isLyne ? 'lyne-quote' : 'bbcode-quote'}"${idAttr}>`, '</blockquote>']
+      }
+      case 'notice':
+        return isOsu
+          ? [`<div${idAttr} class="well">`, '</div>']
+          : [`<div class="${isLyne ? 'lyne-notice' : 'bbcode-notice'}"${idAttr}>`, '</div>']
+      case 'center': return [isOsu ? `<div class="bbcode__align-centre"${idAttr}>` : `<div style="text-align:center;"${idAttr}>`, '</div>']
+      case 'left': return [isOsu ? `<div class="bbcode__align-left"${idAttr}>` : `<div style="text-align:left;"${idAttr}>`, '</div>']
+      case 'right': return [isOsu ? `<div class="bbcode__align-right"${idAttr}>` : `<div style="text-align:right;"${idAttr}>`, '</div>']
+      case 'heading': {
+        if (isOsu) {
+          const rawWithEq = (storedAttr ?? extractSourceAttrText(source, start, leading)) ?? ''
+          const bareAttr = rawWithEq.startsWith('=') && rawWithEq.length > 1 ? '' : ' data-bare-level="1"'
+          return [`<h2${idAttr}${bareAttr}>`, '</h2>']
+        }
+        return [`<h2 class="${isLyne ? 'lyne-heading' : 'bbcode-heading'}"${idAttr}>`, '</h2>']
+      }
+      case 'list': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const tag = raw.length > 0 ? 'ol' : 'ul'
+        return isOsu
+          ? [`<${tag}${idAttr}>`, `</${tag}>`]
+          : [`<${tag} class="bbcode-list"${idAttr}>`, `</${tag}>`]
+      }
+      case 'list_item': return [`<li${inlineIdAttr}>`, '</li>']
+      case 'imagemap': return [`<div class="bbcode-imagemap"${idAttr}>`, '</div>']
+      case 'paragraph': return [`<span class="bb-paragraph"${idAttr}>`, '</span>']
+      case 'color': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
+        const safe = sanitizeColor(resolved)
+        return safe ? [`<span${inlineIdAttr} style="color:${safe};">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
+      }
+      case 'font_size': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
+        const safe = sanitizeFontSize(resolved)
+        return safe ? [`<span${inlineIdAttr} style="font-size:${safe}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
+      }
+      case 'url': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const candidate = raw || (innerFallbackText?.trim() ?? '')
+        const safe = safeHref(candidate)
+        const href = isOsu && safe ? osuPurifiedHref(candidate.trim()) : safe
+        const imgCls = hasMediaChild ? ' class="bb-link-img"' : ''
+        return href
+          ? [`<a${inlineIdAttr}${imgCls} href="${isOsu ? escapeHtml(href) : href}" target="_blank" rel="noopener">`, '</a>']
+          : [`<span${inlineIdAttr} class="bbcode-url">`, '</span>']
+      }
+      case 'email': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        return raw ? [`<a${inlineIdAttr} href="mailto:${escapeHtml(raw)}">`, '</a>'] : [`<span${inlineIdAttr}>`, '</span>']
+      }
+      case 'profile': {
+        const val = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const innerText = innerFallbackText ?? ''
+        const entity = ` data-entity="profile"${val ? ` data-entity-value="${escapeHtml(val)}"` : ''}`
+        if (isOsu) {
+          const key = val || `@${innerText}`
+          const href = osuPurifiedHref(`https://osu.ppy.sh/users/${encodeURIComponent(key)}`)
+          return [
+            `<a${inlineIdAttr}${entity} class="user-name js-usercard" data-user-id="${escapeHtml(key)}"${href ? ` href="${href}"` : ''}>`,
+            '</a>',
+          ]
+        }
+        const url = isLyne
+          ? `/u/${encodeURIComponent(val || innerText)}`
+          : `https://osu.ppy.sh/users/${escapeHtml(val || innerText)}`
+        return [`<strong${entity}><a${inlineIdAttr} href="${url}" target="_blank" rel="noopener">`, '</a></strong>']
+      }
+      case 'box':
+      case 'boxw':
+      case 'spoilerbox': {
+        // Populate OsuSemanticOverlay title claims purely on entry to this box
+        if (options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu') {
+          const claims = options.dedicatedQueries.computeBoxTitleClaims(options.revision, occId)
+          for (const [claimedOcc, tagSpelling] of claims) activeClaimedTags.set(claimedOcc, tagSpelling)
+        }
+        const rawWithEq = (storedAttr ?? extractSourceAttrText(source, start, leading)) ?? ''
+        const hasExplicitEq = rawWithEq.startsWith('=')
+        const rawAttr = stripAttrEq(rawWithEq)
+        const defaultLabel = isOsu ? 'SPOILER' : 'Spoiler'
+        const displayTitle = hasExplicitEq ? rawAttr : (rawAttr || defaultLabel)
+        const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
+        const titleHtml = titleSubtree
+          ? renderVNextDocumentHtml(titleSubtree, {
+              utf16Length: rawAttr.length,
+              reader: rawAttr,
+              slice: (s, e) => rawAttr.slice(s, e),
+              checksumUtf16: () => 0,
+            }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined })
+          : folioMode
+            ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${escapeHtml(displayTitle)}</span>`
+            : escapeHtml(displayTitle)
+        const bodyNodeAttr = options.emitNodeIds === true && !folioMode ? ` data-node-id="${occId}:body"` : ''
+        if (isOsu) {
+          return [
+            `<div${idAttr} class="js-spoilerbox bbcode-spoilerbox"${bareTitleAttr}><a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#"><span class="bbcode-spoilerbox__link-icon"></span><span class="bbcode-spoilerbox__link-text">${titleHtml}</span></a><div${bodyNodeAttr} class="js-spoilerbox__body bbcode-spoilerbox__body">`,
+            '</div></div>',
+          ]
+        }
+        if (isLyne) {
+          return [
+            `<details class="lyne-box"${idAttr}><summary>${titleHtml}</summary><div${bodyNodeAttr} class="lyne-box__body">`,
+            '</div></details>',
+          ]
+        }
+        return [
+          `<details${idAttr} class="${kind === 'boxw' ? 'box boxw' : 'box'}"${bareTitleAttr} style="--box-accent:initial;--box-border:initial;--box-bg:initial;"><summary><span class="bb-box-heading">${titleHtml}</span></summary><div${bodyNodeAttr} class="bbcode-box-body">`,
+          '</div></details>',
+        ]
+      }
+      case 'composition': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const spec = parseCompositionSpec(raw)
+        return [`<div class="bbcode-composition" data-mode="${escapeHtml(spec.mode)}" data-width="${spec.width}"${idAttr}>`, '</div>']
+      }
+      case 'pane': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const spec = parsePaneSpec(raw)
+        void placePanes
+        return [`<div class="bbcode-pane" data-align="${escapeHtml(spec.align ?? 'left')}"${idAttr}>`, '</div>']
+      }
+      case 'font': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
+        const safe = sanitizeFontFamily(resolved)
+        return safe ? [`<span${inlineIdAttr} style="font-family:${escapeHtml(safe)}">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
+      }
+      case 'effect': {
+        const openTag = source.slice(start, start + leading)
+        const tagMatch = /^\[([a-z0-9_-]+)/i.exec(openTag)
+        const tagName = tagMatch ? tagMatch[1].toLowerCase() : 'effect'
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        if (tagName !== 'effect') {
+          if (tagName === 'glow') {
+            const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
+            const c = sanitizeColor(resolved) || '#ffffff'
+            return [`<span class="bb-glow" style="text-shadow:0 0 4px ${c}">`, '</span>']
+          }
+          return [`<span class="bb-${escapeHtml(tagName)}">`, '</span>']
+        }
+        const [variantRaw, param] = raw.split(':')
+        const variant = (variantRaw ?? '').toLowerCase()
+        const vocab = attributeVocabularyFor('effect')
+        const isKnown = vocab ? vocab.values.includes(variant) && variant !== vocab.fallback : false
+        if (!isKnown) return ['<span class="bb-effect">', '</span>']
+        if (variant === 'glow') {
+          const c = param ? sanitizeColor(tokenResolver ? (resolveTokenValue(param, tokenResolver) ?? param) : param) : '#ffffff'
+          return [`<span class="bb-glow" style="text-shadow:0 0 4px ${c || '#ffffff'}">`, '</span>']
+        }
+        return [`<span class="bb-${escapeHtml(variant)}">`, '</span>']
+      }
+      case 'glow': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
+        const c = sanitizeColor(resolved) || '#ffffff'
+        return [`<span class="bb-glow" style="text-shadow:0 0 4px ${c}">`, '</span>']
+      }
+      case 'shimmer':
+      case 'neon':
+      case 'fire':
+      case 'ice':
+      case 'shadow':
+      case 'outline': {
+        return [`<span class="bb-${kind}">`, '</span>']
+      }
+      case 'anim': {
+        const openTag = source.slice(start, start + leading)
+        const tagMatch = /^\[([a-z0-9_-]+)/i.exec(openTag)
+        const tagName = tagMatch ? tagMatch[1].toLowerCase() : 'anim'
+        if (tagName !== 'anim') {
+          return [`<span class="bb-${escapeHtml(tagName)}">`, '</span>']
+        }
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)).toLowerCase()
+        const variant = raw.split(':')[0]
+        const vocab = attributeVocabularyFor('anim')
+        const isKnown = vocab ? vocab.values.includes(variant) && variant !== vocab.fallback : false
+        return isKnown ? [`<span class="bb-${escapeHtml(variant)}">`, '</span>'] : ['<span class="bb-anim">', '</span>']
+      }
+      case 'wave':
+      case 'glitch':
+      case 'typewriter':
+      case 'pulse':
+      case 'bounce':
+      case 'shake':
+      case 'sparkle':
+      case 'levitate': {
+        return [`<span class="bb-${kind}">`, '</span>']
+      }
+      case 'container': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const [variantRaw, accentRaw] = raw.split(':')
+        const variant = (variantRaw ?? '').trim().toLowerCase()
+        const vocab = attributeVocabularyFor('container')
+        const isKnown = vocab ? vocab.values.includes(variant) && variant !== vocab.fallback : false
+        if (!isKnown) return [`<div class="bb-container"${idAttr}>`, '</div>']
+        const accent = accentRaw ? sanitizeColor(tokenResolver ? (resolveTokenValue(accentRaw, tokenResolver) ?? accentRaw) : accentRaw) : null
+        const styleAttr = accent ? ` style="--neon-color:${accent};"` : ''
+        const cls = variant === 'card' || variant === 'neon-box' || variant === 'neonbox' || variant === 'glass'
+          ? `bb-cut-panel bb-${variant === 'neonbox' ? 'neon-box' : variant}`
+          : `bb-container bb-${escapeHtml(variant)}`
+        return [`<div class="${cls}"${styleAttr}${idAttr}>`, '</div>']
+      }
+      case 'neon_box':
+      case 'neon-box': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const accent = raw ? sanitizeColor(tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw) : null
+        const styleAttr = accent ? ` style="--neon-color:${accent};"` : ''
+        return [`<div class="bb-cut-panel bb-neon-box"${styleAttr}${idAttr}>`, '</div>']
+      }
+      case 'style':
+      case 'style_tag':
+      case 'custom_style': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)).replace(/^["']|["']$/g, '')
+        const allowedProps = new Set(['display', 'opacity', 'color', 'background', 'background-color', 'padding', 'margin', 'border', 'border-radius', 'font-weight', 'font-size', 'text-align', 'gap', 'flex-direction', 'align-items', 'justify-content'])
+        const safeParts: string[] = []
+        for (const decl of raw.split(';')) {
+          const idx = decl.indexOf(':')
+          if (idx <= 0) continue
+          const prop = decl.slice(0, idx).trim().toLowerCase()
+          const val = decl.slice(idx + 1).trim()
+          if (!allowedProps.has(prop) || /expression\s*\(|javascript:|url\s*\(/i.test(val)) continue
+          safeParts.push(`${prop}:${val}`)
+        }
+        return safeParts.length > 0
+          ? [`<span style="${escapeHtml(safeParts.join(';'))}">`, '</span>']
+          : ['<span>', '</span>']
+      }
+      case 'wnotice': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const color = raw ? sanitizeColor(tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw) : null
+        const styleAttr = color ? ` style="border-left-color:${color};"` : ''
+        return [`<div class="bb-wnotice"${styleAttr}${idAttr}><span class="bb-wnotice-icon">⚠</span>`, '</div>']
+      }
+      case 'tables': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)).toLowerCase()
+        const vocab = attributeVocabularyFor('tables')
+        const mods = raw.split(',').map((m) => m.trim()).filter((m) => m && vocab?.values.includes(m) && m !== vocab.fallback)
+        const cls = mods.length > 0
+          ? `bb-table ${mods.map((m) => `bb-table-${escapeHtml(m)}`).join(' ')}`
+          : 'bb-table'
+        return [`<table class="${cls}"${idAttr}><tbody>`, '</tbody></table>']
+      }
+      case 'row': return ['<tr class="bb-tr">', '</tr>']
+      case 'th': return ['<th class="bb-th">', '</th>']
+      case 'col': return ['<td class="bb-td">', '</td>']
+      case 'columns': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const [countRaw, accentRaw] = raw.split(':')
+        const cols = Math.max(1, Math.min(6, parseInt(countRaw || '2', 10) || 2))
+        const accent = accentRaw ? sanitizeColor(tokenResolver ? (resolveTokenValue(accentRaw, tokenResolver) ?? accentRaw) : accentRaw) : null
+        return accent
+          ? [`<div class="bb-columns bb-columns-surface" style="column-count:${cols};--columns-accent:${accent};"${idAttr}>`, '</div>']
+          : [`<div class="bb-columns" style="column-count:${cols};"${idAttr}>`, '</div>']
+      }
+      case 'gallery': return [`<div class="bb-gallery"${idAttr}>`, '</div>']
+      case 'scroll': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const h = Math.max(40, Math.min(2000, parseInt(raw || '200', 10) || 200))
+        return [`<div class="bb-scroll" style="max-height:${h}px;"${idAttr}>`, '</div>']
+      }
+      case 'separator': {
+        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)).toLowerCase()
+        const vocab = attributeVocabularyFor('separator')
+        const isKnown = vocab ? vocab.values.includes(raw) && raw !== vocab.fallback : false
+        if (raw === 'stars') return [`<div class="bb-separator bb-separator-stars"${idAttr}>✦ ✦ ✦</div>`, '']
+        if (raw === 'dots') return [`<div class="bb-separator bb-separator-dots"${idAttr}>• • •</div>`, '']
+        return isKnown
+          ? [`<hr class="bb-separator bb-separator-${escapeHtml(raw)}"${idAttr} />`, '']
+          : [`<hr class="bb-separator"${idAttr} />`, '']
+      }
+      case 'hr': return [`<hr class="bb-hr"${idAttr} />`, '']
+      default:
+        return ['', '']
+    }
+  }
+
+  const renderChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset, singleSlot?: number) => {
+    const emit = (slot: number) => {
+      const k = kinds[chunk.kindId(slot)]
+      const sz = chunk.subtreeSize(slot)
+      const s = baseOff + chunk.startDelta(slot)
+      const w = chunk.width(slot)
+      const l = chunk.leading(slot)
+      const t = chunk.trailing(slot)
+      const occId = chunk.occurrenceId(slot)
+
+      // Custom plugin tag handler
+      const pluginDef = plugins?.getByKind(k)
+      if (pluginDef) {
+        const childParts: string[] = []
+        let child = slot + 1
+        const end = slot + sz
+        const savedLen = out.length
+        while (child < end) { emit(child); child += chunk.subtreeSize(child) }
+        while (out.length > savedLen) childParts.unshift(out.pop()!)
+        out.push(pluginDef.render({
+          occurrenceId: occId,
+          kindName: k,
+          utf16Start: s,
+          utf16End: s + w,
+          attrText: chunk.attrText(slot) ?? extractSourceAttrText(source, s, l),
+          innerText: source.slice(s + l, s + w - t),
+          childrenHtml: childParts.join(''),
+        }))
+        return
+      }
+
+      // EffectMath tags
+      if (EFFECT_KINDS.has(k)) {
+        const attrRaw = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        const inner = source.slice(s + l, s + w - t)
+        out.push(renderEffect(k, attrRaw, inner, occId))
+        return
+      }
+
+      // osu! Card tags
+      if (k === 'profilecard' || k === 'beatmap' || k === 'progress' || k === 'score') {
+        const openDelim = l > 0 ? source.slice(s, s + l) : ''
+        const spaceIdx = openDelim.search(/\s/)
+        const openKv = spaceIdx > 0 && openDelim.endsWith(']') ? openDelim.slice(spaceIdx, -1) : ''
+        const attrRaw = openKv || stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        const inner = source.slice(s + l, s + w - t)
+        out.push(renderCard(k, attrRaw, inner, nodeAndOccAttr(occId)))
+        return
+      }
+
+      // Entity link resolver (profile / guild / map)
+      if (ENTITY_KINDS.has(k) && options.entityLinkResolver) {
+        const rawVal = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l)) || source.slice(s + l, s + w - t).trim()
+        const resolved = options.entityLinkResolver(k, rawVal)
+        if (resolved) {
+          out.push(`<a${inlineNodeAttr(occId)} class="bbcode-entity bbcode-entity--${k}" href="${escapeHtml(resolved.href)}">${escapeHtml(source.slice(s + l, s + w - t) || rawVal)}</a>`)
+          return
+        }
+      }
+
+      // Video / YouTube embed tag
+      if (k === 'video') {
+        eatNewlinesRemaining = 0
+        const idPart = nodeAndOccAttr(occId)
+        const rawAttr = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        let id = rawAttr || source.slice(s + l, s + w - t).trim()
+        if (!id) {
+          out.push(`<div class="media-error" data-bb-empty="youtube">[youtube] missing video ID</div>`)
+          return
+        }
+        const ytMatch = /(?:youtu\.be\/|v=|\/embed\/|\/shorts\/)([\w-]{11})/.exec(id)
+        if (ytMatch) id = ytMatch[1]
+        if (isOsu) {
+          youtubeEmbeds += 1
+          if (youtubeEmbeds >= 10) {
+            const href = osuPurifiedHref(`https://www.youtube.com/watch?v=${encodeURIComponent(id)}`)
+            out.push(`<a${idPart}${href ? ` href="${href}"` : ''} rel="nofollow">See in YouTube (${escapeHtml(id)})</a>`)
+            return
+          }
+        }
+        const cls = isOsu ? 'u-embed-wide u-embed-wide--bbcode' : 'bb-youtube'
+        const rel = isOsu ? '?rel=0' : ''
+        out.push(`<iframe${idPart} class="${cls}" data-youtube="${escapeHtml(id)}" src="https://www.youtube.com/embed/${escapeHtml(id)}${rel}" frameborder="0" allowfullscreen></iframe>`)
+        return
+      }
+
+      // Audio player widget (global 20% default volume + Lyne theme support)
+      if (k === 'audio') {
+        eatNewlinesRemaining = 0
+        const inner = source.slice(s + l, s + w - t).trim()
+        const proxied = options.mediaProxy ? options.mediaProxy(inner) : inner
+        const href = safeHref(proxied)
+        if (href) {
+          const idPart = inlineNodeAttr(occId)
+          out.push(`<div class="${isLyne ? 'lyne-audio-player' : 'bbcode-audio-player'}" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></div>`)
+        }
+        return
+      }
+
+      // Code block in Folio editable mode (or empty [code][/code]): single editable leaf with trimmed edges
+      if (k === 'code' && (folioMode || sz === 1)) {
+        eatNewlinesRemaining = 0
+        const idPart = nodeAndOccAttr(occId)
+        const cls = isLyne ? 'lyne-code' : 'bbcode-code'
+        if (folioMode && sz === 2 && kinds[chunk.kindId(slot + 1)] === 'text') {
+          const textOccId = chunk.occurrenceId(slot + 1)
+          const raw = chunk.syntheticText(slot + 1) ?? source.slice(s + l, s + w - t)
+          const { lead, trail } = editableCodeEdges(raw)
+          const body = raw.slice(lead, raw.length - trail)
+          const held = body === '' || body.endsWith('\n') ? '\u200B' : ''
+          const html = escapeHtml(body).replace(/\r\n|\r|\n/g, '<br>') + held
+          out.push(`<pre class="${cls}"${idPart}><code><span ${TEXT_LEAF_ATTR}="${CODE_LEAF_PREFIX}${textOccId}">${html}</span></code></pre>`)
+        } else if (sz === 1) {
+          out.push(`<pre class="${cls}"${idPart}><code></code></pre>`)
+        } else {
+          const raw = source.slice(s + l, s + w - t)
+          const { lead, trail } = editableCodeEdges(raw)
+          const body = raw.slice(lead, raw.length - trail)
+          const held = body === '' || body.endsWith('\n') ? '\u200B' : ''
+          const html = escapeHtml(body).replace(/\r\n|\r|\n/g, '<br>') + held
+          out.push(`<pre class="${cls}"${idPart}><code><span ${TEXT_LEAF_ATTR}="${CODE_LEAF_PREFIX}${occId}">${html}</span></code></pre>`)
+        }
+        eatNewlinesRemaining = afterCloseBudget('code')
+        return
+      }
+
+      // Imagemap tag (raw coordinate lines, handle before generic child loop!)
+      if (k === 'imagemap') {
+        eatNewlinesRemaining = 0
+        eatFromGhost = false
+        ghostSwallowedRun = false
+        const idPart = nodeAndOccAttr(occId)
+        const rawBody = source.slice(s + l, s + w - t)
+        const html = renderImagemapHtml(rawBody, idPart, isOsu, options.mediaProxy)
+        out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
+        eatNewlinesRemaining = afterCloseBudget('imagemap')
+        return
+      }
+
+      // Image tag (may have 1 text child, so handle before sz === 1!)
+      if (k === 'image') {
+        eatNewlinesRemaining = 0
+        const idPart = inlineNodeAttr(occId)
+        const rawAttr = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        const inner = source.slice(s + l, s + w - t).trim()
+        if (!inner) {
+          if (isOsu) out.push(`<img${idPart} class="bb-img" src="" alt="">`)
+          return
+        }
+        const proxied = options.mediaProxy ? options.mediaProxy(inner) : inner
+        const isSafeLocalBlob =
+          options.allowBlobImages === true &&
+          /^blob:(?:https?:\/\/[^\s"'<>]+|null\/[^\s"'<>]+|[a-zA-Z0-9._-]+)$/.test(proxied)
+        const href = isSafeLocalBlob ? escapeHtml(proxied) : safeHref(proxied)
+        if (href) {
+          const imgAttr = parseImgAttr(rawAttr || null)
+          const styles: string[] = []
+          if (imgAttr.w) styles.push(`width:${imgAttr.w}px`)
+          if (imgAttr.h) styles.push(`height:${imgAttr.h}px`)
+          if (imgAttr.round) {
+            styles.push('border-radius:50%', 'object-fit:cover')
+            if (!imgAttr.w) styles.push('width:120px')
+            if (!imgAttr.h) styles.push('height:120px')
+          }
+          if (imgAttr.shadow) styles.push('box-shadow:0 0 15px rgba(0,0,0,0.5)')
+          if (imgAttr.float) styles.push('float:left', 'margin:0 8px 8px 0')
+          if (styles.length === 0) {
+            styles.push('max-width:100%', 'height:auto', 'display:inline-block')
+          }
+          const cls = imgAttr.round ? '' : ' class="bb-img"'
+          const attr = rawAttr ? ` data-img-attr="${escapeHtml(rawAttr)}"` : ''
+          out.push(`<img${idPart}${cls}${attr} src="${href}" alt="" style="${styles.join(';')};">`)
+        }
+        return
+      }
+
+      if (sz === 1) {
+        if (k === 'text') {
+          eatNewlinesRemaining = 0
+          eatFromGhost = false
+          ghostSwallowedRun = false
+          // OsuTitleClaims overlay: claimed closer emits its exact original tag spelling (no BUG 5!)
+          const claimedSpelling = activeClaimedTags.get(occId)
+          if (claimedSpelling !== undefined) {
+            out.push(`[/${escapeHtml(claimedSpelling)}]`)
+            return
+          }
+          const rendered = renderTextWithResolvers(chunk.syntheticText(slot) ?? source.slice(s, s + w))
+          if (folioMode) {
+            out.push(`<span class="bb-line" data-node-id="${occId}" data-bb-leaf="${occId}">${rendered}</span>`)
+          } else {
+            out.push(rendered)
+          }
+        } else if (k === 'spacing') {
+          const idPart = inlineNodeAttr(occId)
+          if (eatNewlinesRemaining > 0 && w === 1) {
+            eatNewlinesRemaining--
+            if (eatFromGhost) ghostSwallowedRun = true
+            if (eatNewlinesRemaining === 0) eatFromGhost = false
+            if (!isLyne || folioMode) {
+              out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
+            }
+            return
+          }
+          eatNewlinesRemaining = 0
+          eatFromGhost = false
+          out.push(`<br${idPart}>`)
+        } else if (k === 'empty_line') {
+          const idPart = inlineNodeAttr(occId)
+          if (eatNewlinesRemaining > 0) {
+            eatNewlinesRemaining--
+            if (eatFromGhost) ghostSwallowedRun = true
+            if (eatNewlinesRemaining === 0) eatFromGhost = false
+            if (!isLyne || folioMode) {
+              out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
+              return
+            }
+          }
+          eatNewlinesRemaining = 0
+          eatFromGhost = false
+          if (isOsu && ghostSwallowedRun) {
+            out.push(`<br${idPart}>`)
+            return
+          }
+          out.push(`<div class="bb-empty-line"${idPart}><br></div>`)
+        } else if (k === 'discarded_tag' || k === 'discarded_box_close') {
+          if (isOsu) {
+            const rawTag = source.slice(s, s + w)
+            const m = /^\[\/([a-z0-9_-]+)\]$/i.exec(rawTag)
+            const tagName = m ? m[1].toLowerCase() : ''
+            const norm = tagName === 'centre' ? 'center' : tagName
+            const budget = afterCloseBudget(norm)
+            if (budget > 0) {
+              eatNewlinesRemaining = budget
+              eatFromGhost = true
+            }
+          }
+        } else if (k === 'list_item') {
+          if (!isLyne) convertTrailingBreaksToSwallowed(0, false)
+          eatNewlinesRemaining = 0
+          eatFromGhost = false
+          ghostSwallowedRun = false
+          out.push(emitNodeIds ? `<li data-node-id="${occId}"></li>` : '<li></li>')
+        } else if (k === 'separator' || k === 'hr') {
+          eatNewlinesRemaining = 0
+          eatFromGhost = false
+          ghostSwallowedRun = false
+          const [o] = openAndClose(k, occId, s, l || w, chunk.attrText(slot), undefined)
+          if (o) out.push(o)
+        }
+        return
+      }
+
+      if (k === 'list_item' && !isLyne) {
+        convertTrailingBreaksToSwallowed(0, false)
+      }
+      if (!WIDTHLESS_OPEN.has(k)) {
+        eatNewlinesRemaining = 0
+        eatFromGhost = false
+        ghostSwallowedRun = false
+      }
+      const hasMedia = k === 'url' ? chunkSubtreeHasMedia(chunk, slot, sz, kinds) : false
+      const innerFallback = (k === 'url' || k === 'profile') ? source.slice(s + l, s + w - t) : undefined
+      const [o, cl] = openAndClose(k, occId, s, l, chunk.attrText(slot), chunk.titleSubtree(slot), hasMedia, innerFallback)
+      const renderChildrenAndClose = () => {
+        const trimInner = isOsu && BLOCK_INNER_EDGE_TRIM_KINDS.has(k)
+        const bodyStartIdx = out.length
+        if (!isLyne) {
+          const openBudget = afterOpenBudget(k)
+          if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+        }
+        const suppressesAutolink = AUTOLINK_SUPPRESS_KINDS.has(k)
+        if (suppressesAutolink) suppressAutolinkDepth++
+        let child = slot + 1
+        const end = slot + sz
+        while (child < end) {
+          emit(child)
+          child += chunk.subtreeSize(child)
+        }
+        if (suppressesAutolink) suppressAutolinkDepth--
+        const rule = NEWLINE_RULES[k]
+        if (!isLyne && (rule?.beforeClose === 'all' || rule?.beforeClose === 'whitespace' || k === 'list_item')) {
+          if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+            out.splice(bodyStartIdx, 1)
+          }
+          convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
+        } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+          out.splice(bodyStartIdx, 1)
+        }
+      }
+
+      const cutsOuterInline = inlineMarkup !== null && inlineMarkup.depth > 0 && OSU_CUT_BLOCK_KINDS.has(k)
+      const isReopenInline = inlineMarkup !== null && OSU_REOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+      const isNonReopenInline = inlineMarkup !== null && OSU_NONREOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+
+      if (cutsOuterInline) {
+        out.push(inlineMarkup.block(() => {
+          if (isNonReopenInline) {
+            return inlineMarkup.inline(o, cl, false, () => capture(renderChildrenAndClose))
+          }
+          return o + capture(renderChildrenAndClose) + cl
+        }))
+      } else if (isReopenInline || isNonReopenInline) {
+        out.push(inlineMarkup.inline(o, cl, isReopenInline, () => capture(renderChildrenAndClose)))
+      } else {
+        if (o) out.push(o)
+        renderChildrenAndClose()
+        if (cl) out.push(cl)
+      }
+      if (!WIDTHLESS_CLOSE.has(k)) {
+        eatNewlinesRemaining = afterCloseBudget(k)
+        eatFromGhost = false
+        ghostSwallowedRun = false
+      }
+    }
+    if (singleSlot !== undefined) {
+      emit(singleSlot)
+      return
+    }
+    const win = options.windowRange
+    for (let r = 0; r < chunk.rootCount; r++) {
+      const slot = chunk.rootSlot(r)
+      if (win) {
+        const rs = baseOff + chunk.startDelta(slot)
+        const re = rs + chunk.width(slot)
+        if (re <= win.start || rs >= win.end) continue
+      }
+      emit(slot)
+    }
+  }
+
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+    if (item.kind === 'chunk') {
+      renderChunk(item, baseOff)
+    } else if (item.kind === 'container') {
+      const k = kinds[item.kindId]
+      if (k === 'imagemap') {
+        eatNewlinesRemaining = 0
+        eatFromGhost = false
+        ghostSwallowedRun = false
+        const idPart = nodeAndOccAttr(item.occurrenceId)
+        const rawBody = source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing)
+        const html = renderImagemapHtml(rawBody, idPart, isOsu, options.mediaProxy)
+        out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
+        eatNewlinesRemaining = afterCloseBudget('imagemap')
+        return
+      }
+      if (k === 'list_item' && !isLyne) {
+        convertTrailingBreaksToSwallowed(0, false)
+      }
+      if (!WIDTHLESS_OPEN.has(k)) {
+        eatNewlinesRemaining = 0
+        eatFromGhost = false
+        ghostSwallowedRun = false
+      }
+      const hasMedia = k === 'url' ? branchHasMedia(item.body, kinds) : false
+      const innerFallback = (k === 'url' || k === 'profile') ? source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing) : undefined
+      const [o, cl] = openAndClose(k, item.occurrenceId, baseOff, item.leading, item.attrText, item.titleSubtree, hasMedia, innerFallback)
+      const renderBodyAndClose = () => {
+        const trimInner = isOsu && BLOCK_INNER_EDGE_TRIM_KINDS.has(k)
+        const bodyStartIdx = out.length
+        if (!isLyne) {
+          const openBudget = afterOpenBudget(k)
+          if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+        }
+        const suppressesAutolink = AUTOLINK_SUPPRESS_KINDS.has(k)
+        if (suppressesAutolink) suppressAutolinkDepth++
+        visit(item.body, baseOff + item.leading)
+        if (suppressesAutolink) suppressAutolinkDepth--
+        const rule = NEWLINE_RULES[k]
+        if (!isLyne && (rule?.beforeClose === 'all' || rule?.beforeClose === 'whitespace' || k === 'list_item')) {
+          if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+            out.splice(bodyStartIdx, 1)
+          }
+          convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
+        } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+          out.splice(bodyStartIdx, 1)
+        }
+      }
+
+      const cutsOuterInline = inlineMarkup !== null && inlineMarkup.depth > 0 && OSU_CUT_BLOCK_KINDS.has(k)
+      const isReopenInline = inlineMarkup !== null && OSU_REOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+      const isNonReopenInline = inlineMarkup !== null && OSU_NONREOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+
+      if (cutsOuterInline) {
+        out.push(inlineMarkup.block(() => {
+          if (isNonReopenInline) {
+            return inlineMarkup.inline(o, cl, false, () => capture(renderBodyAndClose))
+          }
+          return o + capture(renderBodyAndClose) + cl
+        }))
+      } else if (isReopenInline || isNonReopenInline) {
+        out.push(inlineMarkup.inline(o, cl, isReopenInline, () => capture(renderBodyAndClose)))
+      } else {
+        if (o) out.push(o)
+        renderBodyAndClose()
+        if (cl) out.push(cl)
+      }
+      if (!WIDTHLESS_CLOSE.has(k)) {
+        eatNewlinesRemaining = afterCloseBudget(k)
+        eatFromGhost = false
+        ghostSwallowedRun = false
+      }
+    } else {
+      const win = options.windowRange
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        const c = item.children[i]
+        const cEnd = off + c.utf16Width
+        if (!win || (cEnd > win.start && off < win.end)) {
+          visit(c, off)
+        }
+        off = cEnd
+      }
+    }
+  }
+
+  if (options.onlyOccurrenceId !== undefined) {
+    const targetOcc = options.onlyOccurrenceId
+    const visitTarget = (
+      item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
+      baseOff: Utf16Offset,
+    ): boolean => {
+      if (targetOcc < item.occMin || targetOcc > item.occMax) return false
+      if (item.kind === 'chunk') {
+        const slot = item.findSlotByOccurrenceId(targetOcc)
+        if (slot < 0) return false
+        renderChunk(item, baseOff, slot)
+        return true
+      }
+      if (item.kind === 'container') {
+        if (item.occurrenceId === targetOcc) {
+          visit(item, baseOff)
+          return true
+        }
+        return visitTarget(item.body, baseOff + item.leading)
+      }
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        const c = item.children[i]
+        if (targetOcc >= c.occMin && targetOcc <= c.occMax) {
+          if (visitTarget(c, off)) return true
+        }
+        off += c.utf16Width
+      }
+      return false
+    }
+    visitTarget(snapshot.root, 0)
+    return out.join('')
+  }
+
+  visit(snapshot.root, 0)
+  return out.join('')
+}

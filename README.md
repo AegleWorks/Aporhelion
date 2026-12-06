@@ -1,17 +1,17 @@
 <div align="center">
-  <img src="./assets/quasar-icon.svg" alt="Quasar" width="128" height="128">
-  <h1>Quasar Document Engine</h1>
-  <p><strong>A Roslyn-style syntax engine for BBCode, in pure TypeScript.</strong></p>
+  <img src="./assets/quasar-icon.svg" alt="Aporhelion" width="128" height="128">
+  <h1>Aporhelion</h1>
+  <p><strong>An incremental BBCode document engine for TypeScript.</strong></p>
 </div>
 
 ---
 
-Quasar is the document engine behind **Miliastry**. It parses BBCode into an immutable red-green syntax tree, re-parses only what an edit touched, and gives you everything an editor needs on top of that tree: diagnostics with fixes, a WYSIWYG canvas that writes minimal edits back to the source, an osu!-accurate preview, exporters, and a text-effects toolkit.
+Aporhelion, formerly Quasar, is the TypeScript document engine behind **Miliastry**. It provides incremental BBCode parsing, diagnostics and quick fixes, visual editing, an osu! preview, and publishing to several formats. The package is available to consumers as `@miliastry/quasar`.
 
-**The text is always the truth.** The tree is derived from it, every gesture comes back as a `TextChange`, and nothing Quasar does rewrites characters the author did not touch.
+BBCode source is authoritative. Syntax, diagnostics and previews are derived from a revision of that source. Editor commands return source edits as `TextChange` values.
 
 - **Zero runtime dependencies.** Runs in the browser, Node.js, Bun, Deno and Tauri.
-- **Never throws on input.** Any text parses to a valid tree. Broken markup becomes diagnostics, not exceptions.
+- **Error recovery.** The parser handles unfinished, crossed and malformed tags in editor input and reports diagnostics where appropriate.
 - **Three BBCode dialects.** `osu` (osu! profile and forum), `miliastry` (the default superset) and `lyne`.
 
 ## Quick start
@@ -24,17 +24,14 @@ const doc = new BBCodeDocumentModel({
   dialect: 'osu',
 })
 
-doc.toHTML()
-// <span class="bb-paragraph"><strong>Hello</strong> <span style="color:#ff0000;">world</span></span>
+const html = doc.toHTML()
+const diagnostics = doc.diagnostics?.items
 
-doc.diagnostics?.items
-// [{ severity: 'warning', code: 'unclosed-tag',
-//    message: 'Missing [/color] — the tag was closed automatically', … }]
-
-// Feed edits straight from your editor (Monaco hands you exactly this shape).
+// Apply the editor's source offsets directly.
 doc.applyChange({ start: 3, end: 8, text: 'Hi' })
 
-new BBCodeExporter({ target: 'osu' }).export(doc.redRoot!)
+const exporter = new BBCodeExporter(doc.tagRegistry, 'osu')
+const bbcode = exporter.export(doc.redRoot!, { source: doc.source })
 // [b]Hi[/b] [color=#ff0000]world[/color]
 ```
 
@@ -46,12 +43,18 @@ const html = BBCodeDocumentModel.renderForum(source, { dialect: 'lyne' })
 
 `renderForum` turns off analysis, undo and node ids, so it is the cheapest way to get one page's HTML. For a feed, `renderBBCodeMany` or `renderBBCodeStream` reuse one parser and renderer across pages; the stream yields one page at a time instead of retaining every result. `BBCodeBatchRenderer.renderDetailed` returns the same HTML with the parse and render times separated, for previews that show where the time went.
 
-## What Quasar gives you
+## Architecture
+
+- **Paged syntax.** The parser can emit a compact index of syntax rows. Incremental edits share untouched pages and preserve occurrence IDs where the parser can establish continuity. Green/Red views serve callers that need a tree API. [Syntax index](./src/Syntax/ResidentSyntax.ts)
+- **Local persistence.** Miliastry stores the compiled index in a local cache keyed by revision and can reuse intact pages when saving. Project files keep the authored source so the index can be rebuilt. [Compiled pages](./src/BBCode/BBCodePages.ts)
+- **Rendering and export.** Compatible previews and exports can read syntax rows directly. The full osu! preview uses the Green/Red renderer by default, and plugins can continue to work with `RedNode`. [HTML renderer](./src/Visitors/HTMLRenderer.ts) · [BBCode exporter](./src/Visitors/BBCodeExporter.ts)
+
+## What Aporhelion gives you
 
 | Area | What you get | Entry points |
 |---|---|---|
-| **Syntax tree** | Immutable, position-free green nodes shared across edits. Red nodes on top of them carry parents, absolute ranges and stable ids. | `GreenNode`, `RedNode`, `TreeBuilder` |
-| **Incremental parsing** | Re-parses a window around each edit and reuses everything outside it, including red subtrees. Below 2.5 KB a full parse is faster, so it does that instead. | `DocumentModel.applyChange`, `IncrementalParser` |
+| **Syntax** | Paged syntax rows, immutable Green nodes, and Red views with parents and absolute ranges. | `ResidentSyntax`, `residentOccurrenceAt`, `GreenNode`, `RedNode` |
+| **Incremental parsing** | Repairs the affected window and reuses regions when the parse converges with the previous revision. | `DocumentModel.applyChange`, `IncrementalParser` |
 | **Diagnostics** | Unclosed, orphan and crossed tags, unknown tags (with replacements suggested per dialect), empty or redundant markup, unsafe URLs, and osu! pitfalls: markup the preview shows as fine but osu! publishes differently. | `SemanticAnalyzer`, `Linter` |
 | **Lightbulb** | Quick fixes and refactorings at the caret, Fix All across one document or many. Each action exposes its edits and a lazy preview. | `queryLightbulb`, `fixAll`, `registerCodeFix`, `registerRefactoring` |
 | **Optimizer** | Rules that shrink BBCode without changing the result: merge adjacent tags, drop empty or redundant ones, shorten hex colors. Conflicting edits are resolved by one shared plan. | `optimizeBBCode`, `optimizeTree`, `resolveEditConflicts` |
@@ -102,9 +105,9 @@ Prefer `applyChange` when your editor gives you the change. `applyTextUpdate` ha
 
 ## Installation
 
-Inside the Miliastry monorepo, Quasar is the `@miliastry/quasar` workspace package and needs no setup.
+Inside the Miliastry monorepo, Aporhelion is the `@miliastry/quasar` workspace package.
 
-Elsewhere, install it from GitHub Packages. Add this to your project's `.npmrc`:
+To install a release from GitHub Packages, configure the package scope in your project's `.npmrc`.
 
 ```
 @miliastry:registry=https://npm.pkg.github.com/
@@ -141,7 +144,7 @@ For a step-by-step integration into an existing site, see [INTEGRATION-LYNE.md](
 
 | Start here if you want to… | Read |
 |---|---|
-| Understand the architecture in depth | [QuasarArch.MD](./QuasarArch.MD) |
+| Understand the original Green/Red architecture | [Architecture reference](./QuasarArch.MD) |
 | Know what the engine promises | [9. Guarantees](./docs/09-Guarantees.md) |
 | Build an editor on the canvas | [13. WYSIWYG canvas](./docs/13-WYSIWYG.md) |
 | Find out where a keystroke's time goes | [12. Incremental performance](./docs/12-Incremental-Performance.md) |
@@ -158,4 +161,4 @@ The [docs index](./docs/_Sidebar.md) lists every page.
 
 [**Miliastry Source License (MSL-1.1)**](LICENSE). Copyright (c) 2026 hxovc / Miliastry Team.
 
-Quasar is source-available. You can use, modify and distribute it in any project, including visual BBCode editors and osu! profile tools, **except** to build a Competing Product: a clone of Miliastry as an integrated IDE, or a competing standalone engine based on this code.
+Aporhelion is source-available. The license describes permitted uses and redistribution terms.

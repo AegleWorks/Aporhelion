@@ -284,6 +284,15 @@ export class GradientAnalyzer implements AnalyzerPass {
     return found
   }
 
+  /**
+   * Pure OKLab perceptual check for whether a sequence of `#rrggbb` hex colors
+   * forms a collapsible gradient (no GreenNode/RedNode dependency).
+   */
+  isCollapsibleColorSequence(colors: string[], hasBreaks = false, minConfidence = 0.6): boolean {
+    if (colors.length < MIN_SEQUENCE_LENGTH) return false
+    return this.collapsibleVariation(colors, hasBreaks, minConfidence) !== undefined
+  }
+
   private collapsibleVariation(colors: string[], hasBreaks: boolean, minimum = 0.6) {
     const { stops, easing } = this.detectStops(colors)
     if (stops.length < 2) return
@@ -690,4 +699,17 @@ export function collapsibleGradientsAt(
   ranks?: number[],
 ): number {
   return sharedAnalyzer.collapsibleGradientsAt(node, nodeStart, sink, minConfidence, ranks)
+}
+
+/**
+ * Pure color-sequence check backed by the shared OKLab GradientAnalyzer.
+ * Allows AST-agnostic engines (e.g., Quasar vNext) to reuse the exact same
+ * perceptual gradient classification without materializing GreenNode trees.
+ */
+export function isCollapsibleColorSequence(
+  colors: string[],
+  hasBreaks = false,
+  minConfidence = 0.6,
+): boolean {
+  return sharedAnalyzer.isCollapsibleColorSequence(colors, hasBreaks, minConfidence)
 }

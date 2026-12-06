@@ -647,6 +647,8 @@ const frameNode = new Int32Array(STACK_MAX)
 const frameTagId = new Uint16Array(STACK_MAX)
 const frameLastChild = new Int32Array(STACK_MAX)
 
+import { recordLegacyAccess } from '../VNext/VNextLegacyGuard'
+
 /**
  * Parse BBCode directly from `source` into a contiguous `FlatSyntaxArena`.
  *
@@ -654,6 +656,7 @@ const frameLastChild = new Int32Array(STACK_MAX)
  * token objects, ZERO AST node objects, and ZERO substring allocations.
  */
 export function parseFlatBBCode(source: string, options: FlatParseOptions = {}): FlatSyntaxArena {
+  recordLegacyAccess('parseFlatBBCode', `len=${source.length}`)
   const dialect = options.dialect ?? 'miliastry'
   const allowExtras = dialect !== 'osu'
   const compact = options.compact !== false
