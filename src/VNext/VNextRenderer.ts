@@ -207,7 +207,7 @@ function isOsuImagemapAreaLine(line: string): boolean {
   return false
 }
 
-function isOsuImagemapBody(rawText: string): boolean {
+export function isOsuImagemapBody(rawText: string): boolean {
   const lines = `[imagemap]${rawText}[/imagemap]`.split('\n')
   if (lines[0] !== '[imagemap]' || !isIndentedLine(lines[lines.length - 1], '[/imagemap]')) return false
   let i = 1
@@ -224,7 +224,7 @@ function isOsuImagemapBody(rawText: string): boolean {
   return areas > 0
 }
 
-function parseImagemapFields(line: string): {
+export function parseImagemapFields(line: string): {
   x: number; y: number; w: number; h: number; url: string; label: string
 } | null {
   const n = line.length

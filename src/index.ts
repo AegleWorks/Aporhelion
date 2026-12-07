@@ -673,8 +673,13 @@ export {
 } from './VNext/VNextLegacyGuard'
 export {
   renderVNextDocumentHtml,
+  isOsuImagemapBody,
+  parseImagemapFields,
   type VNextRenderOptions,
 } from './VNext/VNextRenderer'
+export { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from './Semantic/osu/newlineRules'
+export { OSU_LINK_RE, mayLinkifyOsuText } from './Visitors/OsuLinkProjection'
+export { osuPurifiedHref } from './Osu/osuUrl'
 export { buildVNextRemapPlan } from './VNext/VNextRestyleAnalyzer'
 export {
   walkPreorder,
