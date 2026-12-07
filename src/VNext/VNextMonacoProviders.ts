@@ -7,10 +7,12 @@
  */
 
 import type { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { fixForDiagnostic } from '../Fixes/fixForDiagnostic'
-import { fixToSurgicalEdits } from '../Edits/fixEdits'
 import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
-import type { Diagnostic } from '../Types/diagnostics'
+import type { Diagnostic, DiagnosticFix, FixOperation } from '../Types/diagnostics'
+import type { OccurrenceId } from './contracts'
+import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
+import type { VNextDiagnostic } from './VNextDiagnostics'
+import { createDefaultVNextCodeFixRegistry } from './VNextFixes'
 import { VNextQueryViewsCache } from './VNextQueryViews'
 
 export interface NeutralColorSwatch {
@@ -41,7 +43,30 @@ export interface NeutralHoverInfo {
 }
 
 const sharedMonacoViews = new VNextQueryViewsCache()
+const sharedVNextFixRegistry = createDefaultVNextCodeFixRegistry()
 const HEX_COLOR_TAG_RE = /\[color=(#[0-9a-fA-F]{6})\]/g
+
+function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
+  const edits: SurgicalEdit[] = []
+  for (const op of fix.operations as readonly FixOperation[]) {
+    switch (op.kind) {
+      case 'replace_text':
+        edits.push({ start: op.range.start, end: op.range.end, text: op.newText })
+        break
+      case 'insert_text':
+        edits.push({ start: op.position, end: op.position, text: op.text })
+        break
+      case 'delete_range':
+        edits.push({ start: op.range.start, end: op.range.end, text: '' })
+        break
+      case 'wrap_in_tag':
+        edits.push({ start: op.range.start, end: op.range.start, text: `[${op.tagName}]` })
+        edits.push({ start: op.range.end, end: op.range.end, text: `[/${op.tagName}]` })
+        break
+    }
+  }
+  return edits
+}
 
 export function provideNeutralDocumentColors(model: BBCodeDocumentModel): readonly NeutralColorSwatch[] {
   if (model.vnextBackend) {
@@ -93,16 +118,48 @@ export function provideNeutralCodeActions(
   diagnostics?: readonly Diagnostic[],
 ): readonly NeutralCodeAction[] {
   const items = diagnostics ?? model.analyze().diagnostics.items
+  if (items.length === 0) return []
+  let rev: VNextDocumentRevision | undefined = model.vnextBackend?.store.current
   const actions: NeutralCodeAction[] = []
   for (const d of items) {
-    const fix = fixForDiagnostic(d)
-    if (!fix) continue
-    const edits = fixToSurgicalEdits(fix)
+    const provider = sharedVNextFixRegistry.get(d.code)
+    if (provider) {
+      rev ??= createDocumentRevision(model.source)
+      const vnextDiag: VNextDiagnostic = {
+        code: d.code,
+        tier: 'local',
+        severity: d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info',
+        message: d.message,
+        occurrenceId: 0 as OccurrenceId,
+        start: d.range.start,
+        end: d.range.end,
+        data: d.data,
+      }
+      try {
+        const utf16Edits = provider.computeEdits(vnextDiag, rev)
+        if (utf16Edits.length > 0) {
+          actions.push({
+            title: typeof provider.title === 'function' ? provider.title(vnextDiag, rev) : provider.title,
+            code: d.code,
+            isAutomatic: typeof provider.isAutomatic === 'function'
+              ? provider.isAutomatic(vnextDiag, rev)
+              : provider.isAutomatic,
+            edits: utf16Edits.map((e) => ({ start: e.start, end: e.end, text: e.insertedText })),
+          })
+          continue
+        }
+      } catch {
+        // Fall through to embedded fix if provider cannot interpret diagnostic data.
+      }
+    }
+    const embedded = d.fixes?.[0]
+    if (!embedded) continue
+    const edits = embeddedFixToSurgicalEdits(embedded)
     if (edits.length === 0) continue
     actions.push({
-      title: fix.description,
+      title: embedded.description,
       code: d.code,
-      isAutomatic: fix.isAutomatic,
+      isAutomatic: embedded.isAutomatic,
       edits,
     })
   }

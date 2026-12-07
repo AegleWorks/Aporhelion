@@ -10,8 +10,7 @@
  *    tampered, unknown-version, or invariant-violating archives
  */
 
-import { isCountedBlockKind } from '../Syntax/blockKinds'
-import { isLandmarkKind } from '../Syntax/GreenNode'
+import { isVNextCountedBlockKind, isVNextLandmarkKind } from './VNextParser'
 import {
   BoundedIdAllocator,
   type DialectConfig,
@@ -283,8 +282,8 @@ function readSnapshot(
         leading,
         trailing,
         selfFlags,
-        isBlock: isCountedBlockKind(kindName) > 0,
-        isLandmark: isLandmarkKind(kindName) > 0,
+        isBlock: isVNextCountedBlockKind(kindName) > 0,
+        isLandmark: isVNextLandmarkKind(kindName) > 0,
         attrText,
         syntheticText,
         titleSubtree,
@@ -700,8 +699,8 @@ export class VNextDifferentialChunkStore {
         const kindName = kinds[kindId] ?? ''
         return new VNextContainerNode({
           occurrenceId, kindId, leading, trailing, selfFlags,
-          isBlock: isCountedBlockKind(kindName) > 0,
-          isLandmark: isLandmarkKind(kindName) > 0,
+          isBlock: isVNextCountedBlockKind(kindName) > 0,
+          isLandmark: isVNextLandmarkKind(kindName) > 0,
           titleSubtree,
           body: buildVNextBranchTree(children, layoutConfig.branchFactor),
         })

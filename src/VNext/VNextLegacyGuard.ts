@@ -8,6 +8,7 @@
  * Zero overhead when disabled (`mode === 'off'`).
  */
 
+import { resolveConfiguredEngineBackend } from './backendContract'
 import {
   VNEXT_ENGINE_VERSION,
   classifyLegacyApiCode,
@@ -42,7 +43,26 @@ export class VNextLegacyAccessError extends Error {
 
 const MAX_RECORDS = 500
 
-let guardMode: LegacyGuardMode = 'off'
+function resolveInitialGuardMode(): LegacyGuardMode {
+  if (typeof window !== 'undefined') {
+    try {
+      const param = new URLSearchParams(window.location.search).get('vnextLegacyGuard')
+      if (param === 'off' || param === 'record' || param === 'warn' || param === 'throw') {
+        return param
+      }
+    } catch { /* ignore */ }
+  }
+  if (
+    typeof process !== 'undefined' &&
+    process.env?.NODE_ENV === 'development' &&
+    resolveConfiguredEngineBackend() === 'vnext'
+  ) {
+    return 'throw'
+  }
+  return 'off'
+}
+
+let guardMode: LegacyGuardMode = resolveInitialGuardMode()
 let suppressionDepth = 0
 const records: LegacyAccessRecord[] = []
 

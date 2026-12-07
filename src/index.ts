@@ -23,7 +23,6 @@ export type {
 } from './Types/core'
 
 // ── Lexer ──
-export { Lexer, type LexerOptions } from './Lexer/Lexer'
 export { scanBBCode, createBBCodeScanner, type BBCodeTokenCursor, BBCODE_RAW_TAGS, type BBCodeToken, type BBCodeOpenToken, type BBCodeCloseToken, type BBCodeTextToken, type BBCodeNewlineToken } from './Lexer/BBCodeLexer'
 export type { Token, TokenKind, Trivia, TriviaKind } from './Types/tokens'
 
@@ -162,12 +161,10 @@ export type { ReparseResult } from './Incremental/IncrementalParser'
 export type { FallbackReason } from './Incremental/IncrementalParser'
 
 // ── Diff ──
-export { TreeDiffer, type DiffOperation, type DiffKind } from './Diff/TreeDiffer'
 
 // ── Visitors ──
 export { Visitor, type VisitorContext } from './Visitors/Visitor'
 export { BBCodeExporter, MILIASTRY_ONLY_TAGS, LYNE_ONLY_TAGS, type ExportTarget, type BBCodeExporterOptions, type BBCodeExportOptions } from './Visitors/BBCodeExporter'
-export { BBBlocksExporter, type UIBBBlock } from './Visitors/BBBlocksExporter'
 export { HTMLRenderer, type HTMLRendererOptions } from './Visitors/HTMLRenderer'
 export { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './Visitors/domMarkers'
 export { getBlockSplice, getBlockWindow, getBlockWindowRoot, getMountedBlockReplay, hasOnlyLiteralEditsSince, rebaseBlockWindow, rebaseResidentBlockWindow, registerBlockWindow } from './Incremental/BlockSplice'
@@ -205,10 +202,6 @@ export {
   type ViewportSyncResult,
   type ViewportVirtualizerOptions,
 } from './Visitors/ViewportVirtualizer'
-export { SVGRenderer } from './Visitors/SVGRenderer'
-export { MarkdownExporter } from './Visitors/MarkdownExporter'
-export { JSONExporter } from './Visitors/JSONExporter'
-export { TiptapExporter } from './Visitors/TiptapExporter'
 
 // ── Transactions ──
 export { Transaction } from './Transactions/Transaction'
@@ -216,12 +209,6 @@ export type { Operation } from './Types/operations'
 export { UndoManager, type UndoEntry } from './Transactions/UndoManager'
 
 // ── Commands ──
-export { CommandRegistry, createCommandRegistry } from './Commands'
-export type { Command, CommandContext, CommandResult, CommandInput } from './Commands/Command'
-export { InsertText } from './Commands/InsertText'
-export { DeleteNode } from './Commands/DeleteNode'
-export { WrapInTag } from './Commands/WrapInTag'
-export { SplitNode, MergeNode } from './Commands/SplitMerge'
 export { insertLineBreak, joinBackward, joinForward, deleteSelection, deleteRange } from './Commands/StructuralEdits'
 export { insertContent, insertTypedText, replaceWithLineBreak, isBlockContent, type ParseSource } from './Commands/InsertContent'
 export { toggleInlineFormat, inlineFormatsAt, inlineFormatHostAt, wrapInTag, applyColor, type ToggleFormat, type FormatEdit, type SourceSelection } from './Commands/InlineFormat'
@@ -232,26 +219,6 @@ export { alignmentAt, alignmentOf, toggleAlignment, type Alignment } from './Com
 // Diagnostics, outline, quick info, navigation, rename, completion, semantic
 // tokens and folding, cached per document version. A Workspace adds the
 // multi-document set and project/solution Fix-All.
-export { LanguageService, Workspace } from './Language/index'
-export type {
-  WorkspaceDocument,
-  WorkspaceOptions,
-  WorkspaceFixAllOptions,
-} from './Language/index'
-export type {
-  LanguageSymbol,
-  QuickInfo,
-  QuickInfoKind,
-  LanguageLocation,
-  RenameResult,
-  CompletionItem,
-  CompletionItemKind,
-  SemanticToken,
-  SemanticTokenType,
-  FoldingRange,
-  LanguageDiagnostics,
-  LanguageServiceStats,
-} from './Types/language'
 
 // ── Queries ──
 //
@@ -263,25 +230,18 @@ export { query } from './Types/queries'
 export type { Query, QueryMatch, QueryResult, QuerySelector, QueryStep, QueryCombinator } from './Types/queries'
 
 // ── Formatter ──
-export { Formatter, type FormatOptions } from './Formatter/Formatter'
 
 // ── Linter ──
 export { Linter, registerLinterFixes, type LintRule, type LintResult } from './Linter/Linter'
 
 // ── Symbols ──
-export { SymbolTable } from './Symbols/SymbolTable'
-export type { SymbolInfo, SymbolKind, Reference, SymbolSearchResult } from './Types/symbols'
 
 // ── Render Pipeline ──
-export { RenderPipeline } from './RenderPipeline/RenderPipeline'
 export { RenderTree, type RenderNode, type RenderVariant } from './RenderPipeline/RenderTree'
 
 // ── Plugin API ──
-export { PluginAPI } from './Plugins/PluginAPI'
-export { PluginRegistry, type PluginManifest, type PluginContribution } from './Plugins/PluginRegistry'
 
 // ── Repair ──
-export { repairNesting, type NestingRepair, type OrphanCloser, type UnclosedOpener } from './Repair/NestingRepair'
 
 // ── Reconciler ──
 export { reconcileVisualDOMToBBCode, computeTextDelta, type SurgicalEdit as QuasarSurgicalEdit, type ReconcileResult, type ReconcileRoute, type ReconcileFullReason, type ReconcileCounts, type ReconcileOptions } from './Reconciler/SurgicalReconciler'
@@ -368,8 +328,6 @@ export {
   type BBCodeDialect,
 } from './BBCode/BBCodeToGreenNode'
 export type { BBBlock } from './BBCode/BBCodeToGreenNode'
-export { OsuPreviewTree } from './Osu/OsuPreviewTree'
-export type { OsuPreviewTreeOptions, OsuPreviewUpdateStats } from './Osu/OsuPreviewTree'
 
 // ── Events ──
 export { DocumentEventBus, type DocumentEvent, type DocumentEventHandler } from './Events/EventBus'
@@ -378,24 +336,10 @@ export { DocumentEventBus, type DocumentEvent, type DocumentEventHandler } from 
 export { transformOffset, transformRange, type TransformBias } from './Collab/positions'
 
 // ── Visuals ──
-export { visualThemes } from './Visuals/index'
-export type { VisualThemeId } from './Visuals/index'
 export { bindBoxDrawer, toggleBoxWithDrawer, toggleSpoilerboxWithDrawer, BOX_TOGGLE_EVENT } from './Visuals/BoxDrawer'
 export type { BoxDrawerOptions, BoxToggleDetail } from './Visuals/BoxDrawer'
 
 // ── Raster tags (osu!-native cards exported as images) ──
-export {
-  RASTERIZABLE_TAGS,
-  isRasterizable,
-  isSvgComposition,
-  collectRasterNodes,
-  hashRasterNode,
-  rasterImageBBCode,
-  rasterReplacementFor,
-  spliceRasterImages,
-  describeRasterNode,
-  type RasterizableTag,
-} from './Raster/rasterTags'
 export * from './Composition'
 export { splitMods, starColor, flagUrl, formatLength, groupNumber, cardImageUrl } from './Visitors/osuCards'
 
@@ -409,7 +353,6 @@ export type { FontFaceSource } from './Utils/embedFontFaces'
 export { MilHibriDocumentModel, usesBBCodeStructure, type MilHibriDocumentModelOptions } from './MilHibri/MilHibriDocumentModel'
 
 // ── Markdown Bridge ──
-export { MarkdownDocumentModel } from './Markdown/MarkdownDocumentModel'
 export { scanMarkdown, type MarkdownToken } from './Markdown/MarkdownLexer'
 export { markdownAstToGreenTree, markdownAstToRedTree } from './Markdown/MarkdownToGreenNode'
 
@@ -585,10 +528,6 @@ export {
   type Anchor, type AddAnchorOptions, type Stickiness, type TextEdit,
 } from './Anchors/AnchorSet'
 export { anchorForNode, resolveNode, openerRange } from './Anchors/bind'
-export {
-  toSelector, fromSelector, restoreAnchors, SELECTOR_CONTEXT, MIN_CONTEXT_SCORE, DISTANCE_SCALE, DISTANCE_WEIGHT,
-  type AnchorSelector, type Reanchored,
-} from './Anchors/selector'
 export { convertMarkdownToOsu, type MarkdownToOsuResult } from './Markdown/MarkdownToOsu'
 export { type MarkdownLoss } from './Markdown/MarkdownLoss'
 export { exportPortableMarkdown, type PortableMarkdownResult } from './Visitors/PortableMarkdownExporter'
@@ -687,7 +626,22 @@ export {
   findByOccurrenceId as findVNextByOccurrenceId,
   extractSourceAttrText as extractVNextSourceAttrText,
 } from './VNext/SyntaxCursor'
-export type { VNextDocumentRevision } from './VNext/DocumentRevision'
+export {
+  createDocumentRevision,
+  applyEditToRevision,
+  applyBatchEditsToRevision,
+  moveTopLevelItem,
+  type VNextDocumentRevision,
+} from './VNext/DocumentRevision'
+export {
+  VNextDiagnosticsOverlay,
+  type VNextDiagnostic,
+  type VNextDiagnosticSeverity,
+  type DiagnosticsOverlayOptions,
+  type DiagnosticsRunResult,
+} from './VNext/VNextDiagnostics'
+export { exportVNextBBCode, type VNextExportOptions } from './VNext/VNextExporter'
+export { importMarkdownToVNext, importHtmlToVNext } from './VNext/VNextImporters'
 export type {
   VNextChildBranch,
   VNextContainerNode,
@@ -722,3 +676,188 @@ export {
   type VNextTelemetrySink,
   type VNextTelemetryCounters,
 } from './VNext/VNextTelemetry'
+export {
+  classifyUtf16Overlap,
+  utf16EditsConflict,
+  compareVNextEditPriority,
+  resolveVNextEditPlan,
+  applyUtf16EditsToString,
+  normalizeUtf16Edits,
+  composeUtf16EditPasses,
+  changedUtf16Region,
+  rebaseUtf16Offset,
+  mapOffsetThroughEdits,
+  rebaseUtf16Edits,
+  createEditPlan,
+  applyEditPlanToRevision,
+  applyEditPlanToStore,
+  VNextHistoryController,
+  type VNextSelection,
+  type VNextPlannedEdit,
+  type VNextEditPlan,
+  type VNextEditRejectionReason,
+  type VNextRejectedEdit,
+  type VNextResolvedEditPlan,
+  type Utf16OverlapRelation,
+  type Utf16ChangedRegion,
+  type VNextHistoryOptions,
+} from './VNext/VNextEditPlan'
+export {
+  getVNextRootView,
+  findVNextNodeView,
+  findVNextAncestorChain,
+  insertTextPlan,
+  replaceRangePlan,
+  wrapSelectionPlan,
+  queryInlineFormatsAtRange,
+  toggleInlineFormatPlan,
+  setInlineAttrFormatPlan,
+  alignmentAtRange,
+  toggleAlignmentPlan,
+  insertContentPlan,
+  deleteNodePlan,
+  unwrapNodePlan,
+  duplicateNodePlan,
+  setNodeAttributePlan,
+  splitNodeAtOffsetPlan,
+  mergeAdjacentNodesPlan,
+  moveTopLevelBlockRevision,
+  VNextCommandRegistry,
+  createDefaultVNextCommandRegistry,
+  type VNextNodeView,
+  type VNextAttrFormatTag,
+  type InsertContentOptions,
+  type VNextCommandDefinition,
+} from './VNext/VNextCommands'
+export {
+  mergeAdjacentVNextRule,
+  dropRedundantNestingVNextRule,
+  unwrapInvisibleColorVNextRule,
+  dropEmptyTagsVNextRule,
+  shortenHexVNextRule,
+  reorderWrappersVNextRule,
+  flattenOsuNestingVNextRule,
+  defaultVNextOptimizationRules,
+  allVNextOptimizationRules,
+  optimizeRevision,
+  optimizeRevisionFully,
+  repairRevisionNesting,
+  formatRevision,
+  formatRevisionPlan,
+  type VNextOptimizationRule,
+  type VNextRuleStat,
+  type VNextOptimizationResult,
+  type VNextFixpointOptimizationResult,
+  type VNextOptimizeOptions,
+  type VNextOrphanCloser,
+  type VNextUnclosedOpener,
+  type VNextNestingRepairResult,
+  type VNextFormatOptions,
+} from './VNext/VNextTransforms'
+export {
+  VNextCodeFixRegistry,
+  createDefaultVNextCodeFixRegistry,
+  VNextRefactoringRegistry,
+  createDefaultVNextRefactoringRegistry,
+  applyAllVNextFixes,
+  VNextLightbulbHost,
+  type VNextCodeFixProvider,
+  type VNextRefactoringContext,
+  type VNextRefactoringProvider,
+  type VNextBatchFixOptions,
+  type VNextBatchFixResult,
+  type VNextLightbulbQuery,
+  type VNextLightbulbAction,
+} from './VNext/VNextFixes'
+export {
+  transformUtf16Offset,
+  transformUtf16Span,
+  transformOffsetThroughDelta,
+  transformSpanThroughDelta,
+  VNextPresenceTracker,
+  type VNextTransformBias,
+  type VNextPeerPresence,
+} from './VNext/VNextCollab'
+export {
+  mapVNextOffset,
+  diffUtf16Text,
+  mapVNextAnchor,
+  VNextAnchorSet,
+  vNextOpenerSpan,
+  anchorForVNextNode,
+  resolveVNextNode,
+  VNEXT_SELECTOR_CONTEXT,
+  VNEXT_MIN_CONTEXT_SCORE,
+  VNEXT_DISTANCE_SCALE,
+  VNEXT_DISTANCE_WEIGHT,
+  toVNextSelector,
+  fromVNextSelector,
+  restoreVNextAnchors,
+  type VNextStickiness,
+  type VNextAnchor,
+  type VNextAddAnchorOptions,
+  type VNextAnchorSelector,
+  type VNextReanchored,
+} from './VNext/VNextAnchors'
+export {
+  VNextTreeDiffer,
+  diffVNextRevisions,
+  type VNextDiffKind,
+  type VNextDiffOperation,
+  type VNextDiffStats,
+  type VNextDiffResult,
+} from './VNext/VNextDiff'
+export {
+  VNEXT_REVEALED_LINE_ATTR,
+  readElementOccurrenceId,
+  sourceOffsetOfDomPointVNext,
+  exactSourceOffsetVNext,
+  domPointOfSourceOffsetVNext,
+  revealVNextLine,
+  textOffsetOfVNextSource,
+  sourceOffsetOfVNextText,
+  type VNextDomPoint,
+} from './VNext/VNextCanvasPositions'
+export {
+  computeUtf16Delta,
+  serializeDomToBBCode,
+  reconcileVNextDomToEditPlan,
+  type VNextReconcileRoute,
+  type VNextReconcileFullReason,
+  type VNextReconcileCounts,
+  type VNextReconcileResult,
+  type VNextReconcileOptions,
+} from './VNext/VNextSurgicalReconciler'
+export {
+  OwnedVNextCanvasHost,
+  VNextCanvasDocument,
+  type VNextCanvasHost,
+  type VNextCanvasDocumentOptions,
+  type VNextShowOptions,
+} from './VNext/VNextCanvasDocument'
+export {
+  renderVNextSvg,
+  exportVNextMarkdown,
+  VNEXT_RASTERIZABLE_TAGS,
+  isVNextSvgComposition,
+  isVNextRasterizable,
+  collectVNextRasterNodes,
+  hashVNextRasterNode,
+  vNextRasterImageBBCode,
+  vNextRasterReplacementFor,
+  spliceVNextRasterImagesPlan,
+  spliceVNextRasterImages,
+  describeVNextRasterNode,
+  bindVNextVisuals,
+  type VNextSvgRenderOptions,
+  type VNextRasterizableTag,
+  type VNextVisualsOptions,
+  type VNextVisualsBinding,
+} from './VNext/VNextOutputs'
+export {
+  compileVNextCompositionText,
+  compileVNextCompositionsPlan,
+  compileVNextCompositions,
+  type VNextCompositionIssue,
+  type VNextTextCompilation,
+} from './VNext/VNextComposition'

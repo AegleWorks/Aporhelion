@@ -117,17 +117,88 @@ const HTML_TAG_TO_KIND: Readonly<Record<string, string>> = {
   p: 'paragraph', div: 'paragraph',
 }
 
+const VOID_AND_NON_CONTENT_TAGS = new Set([
+  'meta',
+  'link',
+  'input',
+  'hr',
+  'wbr',
+  'col',
+  'source',
+  'area',
+  'base',
+  'param',
+  'track',
+])
+
+const TRANSPARENT_WRAPPER_TAGS = new Set(['html', 'body', 'head'])
+
+interface HtmlImportFrame {
+  kind: string
+  attrText?: string
+  children: SyntheticNodeInput[]
+  transparent?: boolean
+  captureBoxTitle?: boolean
+  innerKind?: string
+  innerAttrText?: string
+}
+
+function collectPlainText(nodes: readonly SyntheticNodeInput[]): string {
+  let out = ''
+  for (const node of nodes) {
+    if (node.text) out += node.text
+    if (node.children) out += collectPlainText(node.children)
+  }
+  return out
+}
+
+function closeHtmlFrame(stack: HtmlImportFrame[], done: HtmlImportFrame): void {
+  const parent = stack[stack.length - 1]
+  if (done.captureBoxTitle) {
+    const title = collectPlainText(done.children).trim()
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].kind === 'box') {
+        if (title) stack[i].attrText = `=${title}`
+        break
+      }
+    }
+    return
+  }
+  if (done.transparent) {
+    parent.children.push(...done.children)
+    return
+  }
+  if (done.innerKind) {
+    parent.children.push({
+      kind: done.kind,
+      attrText: done.attrText,
+      children: [
+        {
+          kind: done.innerKind,
+          attrText: done.innerAttrText,
+          children: done.children,
+        },
+      ],
+    })
+    return
+  }
+  parent.children.push({
+    kind: done.kind,
+    attrText: done.attrText,
+    children: done.children,
+  })
+}
+
 export function importHtmlToVNext(
   html: string,
   dialectConfig?: DialectConfig,
   layoutConfig: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
 ): VNextDocumentRevision {
+  const cleanedHtml = html.replace(/<!--[\s\S]*?-->/g, '')
   const tokenRe = /<(\/)?([a-zA-Z0-9]+)([^>]*)>|([^<]+)/g
-  const stack: { kind: string; attrText?: string; children: SyntheticNodeInput[] }[] = [
-    { kind: 'document', children: [] },
-  ]
+  const stack: HtmlImportFrame[] = [{ kind: 'document', children: [] }]
   let m: RegExpExecArray | null
-  while ((m = tokenRe.exec(html)) !== null) {
+  while ((m = tokenRe.exec(cleanedHtml)) !== null) {
     if (m[4] !== undefined) {
       const text = m[4].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&')
       if (text.length > 0) stack[stack.length - 1].children.push({ kind: 'text', text })
@@ -136,6 +207,7 @@ export function importHtmlToVNext(
     const isClose = m[1] === '/'
     const tag = m[2].toLowerCase()
     const rawAttrs = m[3] ?? ''
+    if (VOID_AND_NON_CONTENT_TAGS.has(tag)) continue
     if (tag === 'br') {
       stack[stack.length - 1].children.push({ kind: 'spacing', text: '\n' })
       continue
@@ -147,29 +219,66 @@ export function importHtmlToVNext(
     }
     if (isClose) {
       if (stack.length > 1) {
-        const done = stack.pop()!
-        stack[stack.length - 1].children.push({ kind: done.kind, attrText: done.attrText, children: done.children })
+        closeHtmlFrame(stack, stack.pop()!)
       }
       continue
     }
-    let kind = HTML_TAG_TO_KIND[tag] ?? 'paragraph'
-    let attrText: string | undefined
-    if (tag === 'a') {
-      const href = /href=["']([^"']+)["']/i.exec(rawAttrs)?.[1]
-      if (href) attrText = `=${href}`
+
+    const classAttr = /class=["']([^"']*)["']/i.exec(rawAttrs)?.[1] ?? ''
+    const hasBoxParent = stack.some((frame) => frame.kind === 'box')
+    let frame: HtmlImportFrame
+
+    if (TRANSPARENT_WRAPPER_TAGS.has(tag)) {
+      frame = { kind: 'document', children: [], transparent: true }
+    } else if (tag === 'div') {
+      const isSpoilerBox =
+        (/\b(?:js-spoilerbox|bbcode-spoilerbox)\b/i.test(classAttr)) &&
+        !classAttr.includes('__link') &&
+        !classAttr.includes('__body')
+      frame = isSpoilerBox
+        ? { kind: 'box', children: [] }
+        : { kind: 'paragraph', children: [], transparent: true }
+    } else if (tag === 'a' && hasBoxParent && /\b(?:js-spoilerbox__link|bbcode-spoilerbox__link)\b/i.test(classAttr)) {
+      frame = { kind: 'url', children: [], captureBoxTitle: true }
     } else if (tag === 'span') {
-      const color = /color\s*:\s*([^;"']+)/i.exec(rawAttrs)?.[1]
-      if (color) { kind = 'color'; attrText = `=${color.trim()}` }
-    }
-    if (rawAttrs.trimEnd().endsWith('/')) {
-      stack[stack.length - 1].children.push({ kind, attrText, children: [] })
+      const styleAttr = /style=["']([^"']*)["']/i.exec(rawAttrs)?.[1] ?? ''
+      const sizeMatch = /font-size\s*:\s*(\d+(?:\.\d+)?)%/i.exec(styleAttr)
+      const colorMatch = /(?:^|[;\s])color\s*:\s*([^;"']+)/i.exec(styleAttr)
+      const sizeAttr = sizeMatch ? `=${Math.round(Number(sizeMatch[1]))}` : undefined
+      const colorAttr = colorMatch ? `=${colorMatch[1].trim()}` : undefined
+      if (sizeAttr && colorAttr) {
+        frame = {
+          kind: 'size',
+          attrText: sizeAttr,
+          innerKind: 'color',
+          innerAttrText: colorAttr,
+          children: [],
+        }
+      } else if (sizeAttr) {
+        frame = { kind: 'size', attrText: sizeAttr, children: [] }
+      } else if (colorAttr) {
+        frame = { kind: 'color', attrText: colorAttr, children: [] }
+      } else {
+        frame = { kind: 'text', children: [], transparent: true }
+      }
     } else {
-      stack.push({ kind, attrText, children: [] })
+      const kind = HTML_TAG_TO_KIND[tag] ?? 'paragraph'
+      let attrText: string | undefined
+      if (tag === 'a') {
+        const href = /href=["']([^"']+)["']/i.exec(rawAttrs)?.[1]
+        if (href) attrText = `=${href}`
+      }
+      frame = { kind, attrText, children: [] }
+    }
+
+    if (rawAttrs.trimEnd().endsWith('/')) {
+      closeHtmlFrame(stack, frame)
+    } else {
+      stack.push(frame)
     }
   }
   while (stack.length > 1) {
-    const done = stack.pop()!
-    stack[stack.length - 1].children.push({ kind: done.kind, attrText: done.attrText, children: done.children })
+    closeHtmlFrame(stack, stack.pop()!)
   }
   return createSyntheticRevision(stack[0].children, dialectConfig, layoutConfig)
 }

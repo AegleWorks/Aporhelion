@@ -10,11 +10,10 @@
  * Covers all 17 SemanticAnalyzer diagnostic codes with zero WeakMap side-effects.
  */
 
-import { GREEN_FLAG_HAS_CROSSING } from '../Syntax/GreenNode'
 import { sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
 import { maxFontSizeFor } from '../Utils/FontSizeLimits'
-import { isCollapsibleColorSequence } from '../Analysis/Passes/Analysis/GradientAnalyzer'
+import { isVNextCollapsibleColorSequence } from './VNextGradientDetect'
 import type { ChunkId, OccurrenceId, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText } from './SyntaxCursor'
@@ -235,7 +234,7 @@ export class VNextDiagnosticsOverlay {
       // (unclosed-tag & crossed-tags are collected once per chunk/container and paired in Tier 3)
       // 3. empty-tag (store chunk-relative offsets in data so localCache stays valid across baseOff shifts!)
       if (EMPTY_CHECK_KINDS.has(kind) && leading > 0 && width === leading + trailing) {
-        target.push({ code: 'empty-tag', tier: 'local', severity: 'info', message: `Empty [${kind}] tag has no visible content`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind, data: { __relRange: { start: relStart, end: relStart + width } } })
+        target.push({ code: 'empty-tag', tier: 'local', severity: 'hint', message: `Empty [${kind}] tag has no visible content`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind, data: { __relRange: { start: relStart, end: relStart + width } } })
       }
       // 4. deprecated-tag ([strike], [colour]) with chunk-relative Fix-All offsets
       if (leading >= 8 && (kind === 'strikethrough' || kind === 'color')) {
@@ -388,7 +387,7 @@ export class VNextDiagnosticsOverlay {
 
     type ActiveColorRun = { hexes: string[]; firstOccId: OccurrenceId; firstAbsStart: Utf16Offset; lastAbsEnd: Utf16Offset }
     const flushAbsColorRun = (run: ActiveColorRun | null): null => {
-      if (run && run.hexes.length >= 3 && isCollapsibleColorSequence(run.hexes, false, 0.6)) {
+      if (run && run.hexes.length >= 3 && isVNextCollapsibleColorSequence(run.hexes, false, 0.6)) {
         localCount++
         out.push({
           code: 'collapsible-gradient',
@@ -508,7 +507,7 @@ export class VNextDiagnosticsOverlay {
         const flushColorRun = (pSlot: number) => {
           const run = siblingColorRuns.get(pSlot)
           if (!run) return
-          if (run.hexes.length >= 3 && isCollapsibleColorSequence(run.hexes, false, 0.6)) {
+          if (run.hexes.length >= 3 && isVNextCollapsibleColorSequence(run.hexes, false, 0.6)) {
             list.push({
               code: 'collapsible-gradient',
               tier: 'local',

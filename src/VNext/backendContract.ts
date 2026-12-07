@@ -20,14 +20,13 @@ import type {
 export type EngineBackendKind = 'aporhelion' | 'vnext'
 
 /**
- * Single authoritative resolver for engine backend selection (Phase 6D.1B).
+ * Single authoritative resolver for engine backend selection.
  *
  * Precedence:
  *  1. Explicit URL query override (`?engineBackend=vnext|aporhelion`) — instant rollback.
  *  2. Explicit `localStorage.getItem('miliastry.engineBackend')` override.
  *  3. Explicit `process.env.QUASAR_TEST_BACKEND` (`vnext` | `aporhelion`).
- *  4. Development default (`process.env.NODE_ENV === 'development'`) → `'vnext'`.
- *  5. Beta, production, and unspecified test environments → strictly `'aporhelion'`.
+ *  4. Default across development, beta, production, and test → `'vnext'`.
  */
 export function resolveConfiguredEngineBackend(): EngineBackendKind {
   if (typeof window !== 'undefined') {
@@ -45,9 +44,8 @@ export function resolveConfiguredEngineBackend(): EngineBackendKind {
   if (typeof process !== 'undefined') {
     if (process.env?.QUASAR_TEST_BACKEND === 'vnext') return 'vnext'
     if (process.env?.QUASAR_TEST_BACKEND === 'aporhelion') return 'aporhelion'
-    if (process.env?.NODE_ENV === 'development') return 'vnext'
   }
-  return 'aporhelion'
+  return 'vnext'
 }
 
 const pendingEditFlushers = new Set<() => void>()

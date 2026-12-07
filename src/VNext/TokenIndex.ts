@@ -9,7 +9,6 @@
  * Instruments exact semantic read/write amplification on every splice.
  */
 
-import { scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
 import type { SourceReader } from '../Source/EditedText'
 import {
   EXPERIMENTAL_REFERENCE_LAYOUT,
@@ -18,6 +17,19 @@ import {
   type Utf16Offset,
   type VNextLayoutConfig,
 } from './contracts'
+import {
+  scanVNextTokens,
+  VNEXT_FIRST_DYNAMIC_TAG_ID,
+  VNEXT_TAG_CODE,
+  VNEXT_TAG_IMAGEMAP,
+  VNEXT_TAG_LIST,
+  VNEXT_TAG_OSU_BIT,
+  VNEXT_TAG_QUOTE,
+  VNEXT_TOK_CLOSE,
+  VNEXT_TOK_NEWLINE,
+  VNEXT_TOK_OPEN,
+  type VNextTokenBuffer,
+} from './VNextLexer'
 
 let nextTokenPageId = 1
 
@@ -139,7 +151,15 @@ export function tokenMonoidsEqual(a: TokenMonoid, b: TokenMonoid): boolean {
   )
 }
 
-export function summarizeTokenSlice(tokens: readonly BBCodeToken[], explicitUtf16Width?: number): TokenMonoid {
+/** Minimal token shape accepted by `summarizeTokenSlice` for backward-compatible callers/tests. */
+export interface TokenSliceEntry {
+  readonly kind: 'open' | 'close' | 'text' | 'newline'
+  readonly tag?: string
+  readonly start: number
+  readonly end: number
+}
+
+export function summarizeTokenSlice(tokens: readonly TokenSliceEntry[], explicitUtf16Width?: number): TokenMonoid {
   let utf16Width = 0
   let bracketNet = 0
   let bracketMinPrefix = 0
@@ -162,7 +182,7 @@ export function summarizeTokenSlice(tokens: readonly BBCodeToken[], explicitUtf1
     utf16Width += t.end - t.start
     if (t.kind === 'open') {
       bracketNet++
-      const tag = t.tag.toLowerCase()
+      const tag = (t.tag ?? '').toLowerCase()
       const bit = OSU_TAG_BIT[tag] ?? 0
       if (bit) { outIf0 |= bit; outIf1 |= bit }
       if (tag === 'quote') quoteOpens++
@@ -172,7 +192,7 @@ export function summarizeTokenSlice(tokens: readonly BBCodeToken[], explicitUtf1
     } else if (t.kind === 'close') {
       bracketNet--
       if (bracketNet < bracketMinPrefix) bracketMinPrefix = bracketNet
-      const tag = t.tag.toLowerCase()
+      const tag = (t.tag ?? '').toLowerCase()
       const bit = OSU_TAG_BIT[tag] ?? 0
       if (bit) {
         outIf0 &= ~bit
@@ -213,22 +233,120 @@ export function summarizeTokenSlice(tokens: readonly BBCodeToken[], explicitUtf1
   }
 }
 
+/**
+ * Zero-allocation monoid summarization directly over `VNextTokenBuffer` typed arrays.
+ * Uses integer `tagIds` + `VNEXT_TAG_OSU_BIT` (no `.toLowerCase()`, no object reads).
+ */
+export function summarizeTokenBuffer(
+  buf: VNextTokenBuffer,
+  fromIdx: number,
+  toIdx: number,
+  explicitUtf16Width?: number,
+): TokenMonoid {
+  const kinds = buf.kinds
+  const tagIds = buf.tagIds
+  const starts = buf.starts
+  const ends = buf.ends
+
+  let utf16Width = 0
+  let bracketNet = 0
+  let bracketMinPrefix = 0
+  let quoteOpens = 0
+  let quoteCloses = 0
+  let listOpens = 0
+  let listCloses = 0
+  let codeOpens = 0
+  let codeCloses = 0
+  let imagemapOpens = 0
+  let imagemapCloses = 0
+  let outIf0 = 0
+  let outIf1 = ALL_FAMILIES_MASK
+  let closesIf1 = 0
+  let survives1 = ALL_FAMILIES_MASK
+  let hasNewline = false
+
+  for (let i = fromIdx; i < toIdx; i++) {
+    utf16Width += ends[i] - starts[i]
+    const k = kinds[i]
+    if (k === VNEXT_TOK_OPEN) {
+      bracketNet++
+      const tid = tagIds[i]
+      if (tid < VNEXT_FIRST_DYNAMIC_TAG_ID) {
+        const bit = VNEXT_TAG_OSU_BIT[tid]
+        if (bit !== 0) { outIf0 |= bit; outIf1 |= bit }
+        if (tid === VNEXT_TAG_QUOTE) quoteOpens++
+        else if (tid === VNEXT_TAG_LIST) listOpens++
+        else if (tid === VNEXT_TAG_CODE) codeOpens++
+        else if (tid === VNEXT_TAG_IMAGEMAP) imagemapOpens++
+      }
+    } else if (k === VNEXT_TOK_CLOSE) {
+      bracketNet--
+      if (bracketNet < bracketMinPrefix) bracketMinPrefix = bracketNet
+      const tid = tagIds[i]
+      if (tid < VNEXT_FIRST_DYNAMIC_TAG_ID) {
+        const bit = VNEXT_TAG_OSU_BIT[tid]
+        if (bit !== 0) {
+          outIf0 &= ~bit
+          outIf1 &= ~bit
+          closesIf1 |= survives1 & bit
+          survives1 &= ~bit
+        }
+        if (tid === VNEXT_TAG_QUOTE) quoteCloses++
+        else if (tid === VNEXT_TAG_LIST) listCloses++
+        else if (tid === VNEXT_TAG_CODE) codeCloses++
+        else if (tid === VNEXT_TAG_IMAGEMAP) imagemapCloses++
+      }
+    } else if (k === VNEXT_TOK_NEWLINE) {
+      hasNewline = true
+      outIf0 &= ~NON_DOTALL_MASK
+      outIf1 &= ~NON_DOTALL_MASK
+      survives1 &= ~NON_DOTALL_MASK
+    }
+  }
+
+  return {
+    utf16Width: explicitUtf16Width ?? utf16Width,
+    tokenCount: toIdx - fromIdx,
+    bracketNet,
+    bracketMinPrefix,
+    quoteOpens,
+    quoteCloses,
+    listOpens,
+    listCloses,
+    codeOpens,
+    codeCloses,
+    imagemapOpens,
+    imagemapCloses,
+    outIf0: outIf0 & ALL_FAMILIES_MASK,
+    outIf1: outIf1 & ALL_FAMILIES_MASK,
+    closesIf1: closesIf1 & ALL_FAMILIES_MASK,
+    survives1: survives1 & ALL_FAMILIES_MASK,
+    hasNewline,
+  }
+}
+
 export class VNextTokenPage {
   readonly kind = 'tpage' as const
   readonly pageId: number
-  readonly tokens: readonly BBCodeToken[]
   readonly summary: TokenMonoid
 
-  constructor(tokens: readonly BBCodeToken[], explicitUtf16Width?: number, precomputedSummary?: TokenMonoid) {
+  constructor(summary: TokenMonoid) {
     this.pageId = nextTokenPageId++
-    this.tokens = tokens
-    this.summary = precomputedSummary ?? summarizeTokenSlice(tokens, explicitUtf16Width)
+    this.summary = summary
+  }
+
+  static fromTokens(tokens: readonly TokenSliceEntry[], explicitUtf16Width?: number): VNextTokenPage {
+    return new VNextTokenPage(summarizeTokenSlice(tokens, explicitUtf16Width))
+  }
+
+  static fromBuffer(buf: VNextTokenBuffer, fromIdx: number, toIdx: number, explicitUtf16Width?: number): VNextTokenPage {
+    return new VNextTokenPage(summarizeTokenBuffer(buf, fromIdx, toIdx, explicitUtf16Width))
   }
 
   /** Phase 7A: O(1) differential width adjustment — 0 physical tokens re-summarized! */
   withAdjustedWidth(delta: number): VNextTokenPage {
     const s = this.summary
-    return new VNextTokenPage(this.tokens, undefined, {
+    return new VNextTokenPage({
       ...s,
       utf16Width: s.utf16Width + delta,
     })
@@ -258,7 +376,7 @@ export class VNextTokenBranch {
 }
 
 function buildTokenBranch(pages: readonly VNextTokenPage[], branchFactor: number): VNextTokenBranch {
-  if (pages.length === 0) return new VNextTokenBranch(0, [new VNextTokenPage([])])
+  if (pages.length === 0) return new VNextTokenBranch(0, [new VNextTokenPage(EMPTY_TOKEN_MONOID)])
   let level: (VNextTokenPage | VNextTokenBranch)[] = [...pages]
   let height = 0
   while (level.length > branchFactor || height === 0) {
@@ -367,22 +485,44 @@ export class VNextTokenIndex {
     pairing: 'quasar' | 'osu',
     config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
   ): VNextTokenIndex {
-    const tokens = scanBBCode(source, { pairing })
-    return VNextTokenIndex.fromTokens(tokens, pairing, config, source.length)
+    const buf = scanVNextTokens(source, { pairing })
+    return VNextTokenIndex.fromBuffer(buf, pairing, config, source.length)
   }
 
-  /** Phase 7A: Construct TokenIndex from an already-scanned token array (zero double-lexing!). */
+  /** Native SoA: Construct TokenIndex directly from VNextTokenBuffer (zero JS token objects retained!). */
+  static fromBuffer(
+    buf: VNextTokenBuffer,
+    pairing: 'quasar' | 'osu',
+    config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
+    fallbackEmptyWidth = 0,
+  ): VNextTokenIndex {
+    const pages: VNextTokenPage[] = []
+    const step = config.tokensPerPage
+    const total = buf.count
+    for (let i = 0; i < total; i += step) {
+      const end = i + step < total ? i + step : total
+      pages.push(VNextTokenPage.fromBuffer(buf, i, end))
+    }
+    if (pages.length === 0) {
+      pages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: fallbackEmptyWidth }))
+    }
+    return new VNextTokenIndex(pages, pairing, config)
+  }
+
+  /** Backward-compatible constructor from a token slice. */
   static fromTokens(
-    tokens: readonly BBCodeToken[],
+    tokens: readonly TokenSliceEntry[],
     pairing: 'quasar' | 'osu',
     config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
     fallbackEmptyWidth = 0,
   ): VNextTokenIndex {
     const pages: VNextTokenPage[] = []
     for (let i = 0; i < tokens.length; i += config.tokensPerPage) {
-      pages.push(new VNextTokenPage(tokens.slice(i, i + config.tokensPerPage)))
+      pages.push(VNextTokenPage.fromTokens(tokens.slice(i, i + config.tokensPerPage)))
     }
-    if (pages.length === 0) pages.push(new VNextTokenPage([], fallbackEmptyWidth))
+    if (pages.length === 0) {
+      pages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: fallbackEmptyWidth }))
+    }
     return new VNextTokenIndex(pages, pairing, config)
   }
 
@@ -494,18 +634,21 @@ export class VNextTokenIndex {
       }
     }
 
-    // Local re-lex of overlapping pages ONLY
+    // Local re-lex of overlapping pages ONLY (using native SoA VNextLexer)
     const sliceText = newSource.slice(spanStart, spanEnd + delta)
-    const newTokens = scanBBCode(sliceText, { pairing: this.pairing })
+    const buf = scanVNextTokens(sliceText, { pairing: this.pairing })
     const replacementPages: VNextTokenPage[] = []
     let newMonoid = EMPTY_TOKEN_MONOID
-    for (let i = 0; i < newTokens.length; i += this.config.tokensPerPage) {
-      const page = new VNextTokenPage(newTokens.slice(i, i + this.config.tokensPerPage))
+    const step = this.config.tokensPerPage
+    const total = buf.count
+    for (let i = 0; i < total; i += step) {
+      const end = i + step < total ? i + step : total
+      const page = VNextTokenPage.fromBuffer(buf, i, end)
       replacementPages.push(page)
       newMonoid = combineTokenMonoids(newMonoid, page.summary)
     }
     if (replacementPages.length === 0) {
-      replacementPages.push(new VNextTokenPage([], sliceText.length))
+      replacementPages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: sliceText.length }))
     }
 
     const nextPages = [
@@ -517,8 +660,8 @@ export class VNextTokenIndex {
     return {
       index: new VNextTokenIndex(nextPages, this.pairing, this.config),
       telemetry: {
-        semanticTokensScanned: newTokens.length,
-        physicalTokensResummarized: newTokens.length,
+        semanticTokensScanned: total,
+        physicalTokensResummarized: total,
         pagesRebuilt: replacementPages.length,
         pagesReused: this.pages.length - (lastPage - firstPage + 1),
         contextsRecomputed: boundaryMonoidUnchanged ? 1 : nextPages.length,

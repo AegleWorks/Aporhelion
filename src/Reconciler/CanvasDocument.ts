@@ -173,8 +173,8 @@ function applyChanges(source: string, changes: readonly TextChange[]): string {
 export interface CanvasDocumentOptions {
   /** The document the canvas shows and edits. */
   host: CanvasHost
-  /** The renderer that paints the canvas — and that the reconciler compares with. */
-  renderer: HTMLRenderer
+  /** The renderer that paints the canvas — only needed for legacy `RedNode` hosts. */
+  renderer?: HTMLRenderer
   /** The exporter for the canvas' dialect. */
   exporter: BBCodeExporter
 }
@@ -423,8 +423,9 @@ export class CanvasDocument {
     const vnext = this.vnextBackend
     let stats: PatchBlocksStats
     if (!this.root && vnext) {
+      const theme = vnext.store.current.dialectConfig.dialect === 'lyne' ? 'lyne' : 'osu'
       const html = this.source.length > 0
-        ? vnext.renderHtml({ theme: 'osu', emitOccurrenceIds: true, emitNodeIds: true, allowBlobImages: true })
+        ? vnext.renderHtml({ theme, emitOccurrenceIds: true, emitNodeIds: true, allowBlobImages: true })
         : ''
       morphHTML(this.container, html)
       stats = { mode: 'full', total: 1, patched: 1, windowed: false }

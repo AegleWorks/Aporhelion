@@ -5,7 +5,7 @@
  * VNextDocumentRevision without side-effect WeakMaps (eliminates BUG 5 `claimedTag`).
  */
 
-import { createBBCodeScanner } from '../Lexer/BBCodeLexer'
+import { scanVNextTokens, VNEXT_TOK_CLOSE, VNEXT_TOK_OPEN } from './VNextLexer'
 import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
@@ -78,16 +78,15 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
 
     // 1) Collect unclosed non-block inline tags left open in the box title
     const openStack: string[] = []
-    const scanner = createBBCodeScanner(titleText, { pairing: 'osu', reuseToken: false })
-    for (;;) {
-      const tok = scanner.next()
-      if (!tok) break
+    const buf = scanVNextTokens(titleText, { pairing: 'osu' })
+    for (let i = 0; i < buf.count; i++) {
       this.telemetry.semanticTokensScanned++
-      if (tok.kind === 'open') {
-        const tag = tok.tag.toLowerCase()
+      const k = buf.kinds[i]
+      if (k === VNEXT_TOK_OPEN) {
+        const tag = buf.tagNameOf(buf.tagIds[i])
         if (!TITLE_CLAIM_BLOCK_TAGS.has(tag)) openStack.push(tag)
-      } else if (tok.kind === 'close') {
-        const tag = tok.tag.toLowerCase()
+      } else if (k === VNEXT_TOK_CLOSE) {
+        const tag = buf.tagNameOf(buf.tagIds[i])
         const idx = openStack.lastIndexOf(tag)
         if (idx >= 0) openStack.splice(idx, 1)
       }

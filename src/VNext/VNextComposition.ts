@@ -1,0 +1,466 @@
+/**
+ * Quasar vNext — Cursor-Native `[composition]` -> Plain osu! BBCode Compiler
+ *
+ * Replaces legacy `Composition/compileText.ts` directly over
+ * `VNextDocumentRevision`, `VNextNodeView`, and `VNextEditPlan` with zero
+ * `RedNode` / `GreenNode` dependency.
+ *
+ * Reuses AST-agnostic `OsuTextMeasurer` and `compositionSpec` directly.
+ */
+
+import {
+  OSU_USERPAGE_WIDTH,
+  parseCompositionSpec,
+  parsePaneSpec,
+  placePanes,
+  type PaneAlign,
+} from '../Composition/compositionSpec'
+import {
+  collapseSpaces,
+  measure,
+  OSU_BASE_PX,
+  spaceWidth,
+} from '../Composition/OsuTextMeasurer'
+import type { Utf16Edit, Utf16Span } from './contracts'
+import type { VNextDocumentRevision } from './DocumentRevision'
+import { getVNextRootView, type VNextNodeView } from './VNextCommands'
+import {
+  applyEditPlanToRevision,
+  createEditPlan,
+  type VNextEditPlan,
+} from './VNextEditPlan'
+
+export interface VNextCompositionIssue {
+  readonly code:
+    | 'unsupported-content'
+    | 'unmeasured-character'
+    | 'pane-overflow'
+    | 'wider-than-osu'
+    | 'stray-content'
+  readonly range: Utf16Span
+  readonly detail?: string
+}
+
+export interface VNextTextCompilation {
+  readonly bbcode: string
+  readonly issues: readonly VNextCompositionIssue[]
+}
+
+const ZWSP = '\u200B'
+const EDGE_MARGIN = 1
+
+interface Style {
+  readonly bold: boolean
+  readonly italic: boolean
+  readonly underline: boolean
+  readonly strike: boolean
+  readonly color: string | null
+  readonly px: number
+  readonly size: number | null
+  readonly href: string | null
+  readonly profile: string | null
+}
+
+const BASE_STYLE: Style = {
+  bold: false,
+  italic: false,
+  underline: false,
+  strike: false,
+  color: null,
+  px: OSU_BASE_PX,
+  size: null,
+  href: null,
+  profile: null,
+}
+
+interface Piece {
+  text: string
+  readonly style: Style
+}
+
+interface PaneLine {
+  readonly pieces: Piece[]
+  readonly width: number
+}
+
+const INLINE_STYLE_KINDS = new Set([
+  'bold',
+  'italic',
+  'underline',
+  'strikethrough',
+  'color',
+  'font_size',
+  'url',
+  'profile',
+])
+const TRANSPARENT_KINDS = new Set(['paragraph'])
+const BREAK_KINDS = new Set(['spacing', 'empty_line'])
+
+/**
+ * Extracts raw tag spec text from an opening delimiter (`[composition width=300]`
+ * -> `width=300`, `[pane=50% right]` -> `50% right`, `[pane centre]` -> `centre`).
+ */
+function extractTagSpec(rev: VNextDocumentRevision, node: VNextNodeView): string | undefined {
+  if (node.leading < 3) return undefined
+  const open = rev.source.slice(node.utf16Start, node.innerStart)
+  if (!open.startsWith('[') || !open.endsWith(']')) return undefined
+  const body = open.slice(1, -1)
+  const sep = body.search(/[\s=]/)
+  if (sep < 0) return undefined
+  const rest = body.slice(sep).replace(/^=/, '').trim()
+  return rest.length > 0 ? rest : undefined
+}
+
+function extractAttrValue(rev: VNextDocumentRevision, node: VNextNodeView): string {
+  const raw = node.attrText(rev.source) ?? ''
+  return raw.replace(/^=/, '').trim().replace(/^['"]|['"]$/g, '')
+}
+
+function withNodeStyle(rev: VNextDocumentRevision, style: Style, node: VNextNodeView): Style {
+  switch (node.kindName) {
+    case 'bold': return { ...style, bold: true }
+    case 'italic': return { ...style, italic: true }
+    case 'underline': return { ...style, underline: true }
+    case 'strikethrough': return { ...style, strike: true }
+    case 'color': return { ...style, color: extractAttrValue(rev, node) || null }
+    case 'font_size': {
+      const n = Number.parseInt(extractAttrValue(rev, node), 10)
+      if (!Number.isFinite(n)) return style
+      const size = Math.max(30, Math.min(200, n))
+      return { ...style, size, px: (style.px * size) / 100 }
+    }
+    case 'url': return { ...style, href: extractAttrValue(rev, node) || null }
+    case 'profile': return { ...style, profile: extractAttrValue(rev, node) || '' }
+    default: return style
+  }
+}
+
+function plainTextOf(rev: VNextDocumentRevision, node: VNextNodeView): string {
+  if (node.kindName === 'text') return rev.source.slice(node.utf16Start, node.utf16End)
+  if (BREAK_KINDS.has(node.kindName)) return ' '
+  return node.children().map((c) => plainTextOf(rev, c)).join('')
+}
+
+function paragraphsOf(
+  rev: VNextDocumentRevision,
+  nodes: readonly VNextNodeView[],
+  issues: VNextCompositionIssue[],
+): Piece[][] {
+  const paragraphs: Piece[][] = [[]]
+  const walkList = (list: readonly VNextNodeView[], style: Style): void => {
+    for (const child of list) {
+      if (child.kindName === 'text') {
+        paragraphs[paragraphs.length - 1].push({
+          text: rev.source.slice(child.utf16Start, child.utf16End),
+          style,
+        })
+      } else if (BREAK_KINDS.has(child.kindName)) {
+        paragraphs.push([])
+      } else if (INLINE_STYLE_KINDS.has(child.kindName)) {
+        walkList(child.children(), withNodeStyle(rev, style, child))
+      } else if (TRANSPARENT_KINDS.has(child.kindName)) {
+        walkList(child.children(), style)
+      } else {
+        issues.push({
+          code: 'unsupported-content',
+          range: { start: child.utf16Start, end: child.utf16End },
+          detail: child.kindName,
+        })
+        const text = plainTextOf(rev, child)
+        if (text) paragraphs[paragraphs.length - 1].push({ text, style })
+      }
+    }
+  }
+  walkList(nodes, BASE_STYLE)
+  while (paragraphs.length > 1 && paragraphs[0].every((p) => p.text.trim() === '')) paragraphs.shift()
+  while (paragraphs.length > 1 && paragraphs[paragraphs.length - 1].every((p) => p.text.trim() === '')) paragraphs.pop()
+  return paragraphs
+}
+
+function sameStyle(a: Style, b: Style): boolean {
+  return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.strike === b.strike &&
+    a.color === b.color &&
+    a.size === b.size &&
+    a.px === b.px &&
+    a.href === b.href &&
+    a.profile === b.profile
+  )
+}
+
+function widthOf(pieces: readonly Piece[], unmeasured: Set<string>): number {
+  let w = 0
+  for (const p of pieces) {
+    const m = measure(p.text, { px: p.style.px, bold: p.style.bold, italic: p.style.italic })
+    for (const ch of m.unmapped) unmeasured.add(ch)
+    w += m.width
+  }
+  return w
+}
+
+function wordsOf(paragraph: readonly Piece[]): { word: Piece[]; space: Piece | null }[] {
+  const out: { word: Piece[]; space: Piece | null }[] = []
+  let word: Piece[] = []
+  for (const piece of paragraph) {
+    const parts = collapseSpaces(piece.text).split(/( )/)
+    for (const part of parts) {
+      if (part === '') continue
+      if (part === ' ') {
+        if (word.length > 0) out.push({ word, space: { text: ' ', style: piece.style } })
+        word = []
+      } else {
+        word.push({ text: part, style: piece.style })
+      }
+    }
+  }
+  if (word.length > 0) out.push({ word, space: null })
+  return out
+}
+
+function breakWord(word: Piece[], max: number, unmeasured: Set<string>): Piece[][] {
+  const lines: Piece[][] = []
+  let line: Piece[] = []
+  let width = 0
+  for (const piece of word) {
+    for (const ch of piece.text) {
+      const w = widthOf([{ text: ch, style: piece.style }], unmeasured)
+      if (width + w > max && line.length > 0) {
+        lines.push(line)
+        line = []
+        width = 0
+      }
+      const last = line[line.length - 1]
+      if (last && sameStyle(last.style, piece.style)) last.text += ch
+      else line.push({ text: ch, style: piece.style })
+      width += w
+    }
+  }
+  if (line.length > 0) lines.push(line)
+  return lines
+}
+
+function wrapParagraphs(paragraphs: Piece[][], max: number, unmeasured: Set<string>): PaneLine[] {
+  const lines: PaneLine[] = []
+  for (const paragraph of paragraphs) {
+    let line: Piece[] = []
+    let pendingSpace: Piece | null = null
+    const flush = () => {
+      lines.push({ pieces: line, width: widthOf(line, unmeasured) })
+      line = []
+      pendingSpace = null
+    }
+    for (const { word, space } of wordsOf(paragraph)) {
+      const candidate = line.length > 0 && pendingSpace ? [...line, pendingSpace, ...word] : [...line, ...word]
+      if (widthOf(candidate, unmeasured) <= max || line.length === 0) {
+        if (line.length === 0 && widthOf(word, unmeasured) > max) {
+          const broken = breakWord(word, max, unmeasured)
+          for (let i = 0; i < broken.length - 1; i++) {
+            lines.push({ pieces: broken[i], width: widthOf(broken[i], unmeasured) })
+          }
+          line = broken[broken.length - 1]
+        } else {
+          line = candidate
+        }
+      } else {
+        flush()
+        if (widthOf(word, unmeasured) > max) {
+          const broken = breakWord(word, max, unmeasured)
+          for (let i = 0; i < broken.length - 1; i++) {
+            lines.push({ pieces: broken[i], width: widthOf(broken[i], unmeasured) })
+          }
+          line = broken[broken.length - 1]
+        } else {
+          line = [...word]
+        }
+      }
+      pendingSpace = space
+    }
+    flush()
+  }
+  return lines
+}
+
+function mergePieces(pieces: readonly Piece[]): Piece[] {
+  const out: Piece[] = []
+  for (const p of pieces) {
+    const last = out[out.length - 1]
+    if (last && sameStyle(last.style, p.style)) last.text += p.text
+    else out.push({ text: p.text, style: p.style })
+  }
+  return out
+}
+
+function runBBCode(piece: Piece): string {
+  const s = piece.style
+  let out = piece.text
+  if (s.strike) out = `[s]${out}[/s]`
+  if (s.underline) out = `[u]${out}[/u]`
+  if (s.italic) out = `[i]${out}[/i]`
+  if (s.bold) out = `[b]${out}[/b]`
+  if (s.color) out = `[color=${s.color}]${out}[/color]`
+  if (s.size !== null) out = `[size=${s.size}]${out}[/size]`
+  if (s.profile !== null) out = s.profile ? `[profile=${s.profile}]${out}[/profile]` : `[profile]${out}[/profile]`
+  if (s.href) out = `[url=${s.href}]${out}[/url]`
+  return out
+}
+
+function pad(n: number, atLineStart: boolean): string {
+  if (n <= 0) return ''
+  return (atLineStart ? ZWSP : '') + ` ${ZWSP}`.repeat(n)
+}
+
+function xFor(align: PaneAlign, x: number, width: number, lineWidth: number): number {
+  if (align === 'right') return x + Math.max(0, width - lineWidth)
+  if (align === 'centre') return x + Math.max(0, (width - lineWidth) / 2)
+  return x
+}
+
+/** Compiles one `[composition]` `VNextNodeView` directly into padded osu! BBCode. */
+export function compileVNextCompositionText(
+  rev: VNextDocumentRevision,
+  node: VNextNodeView,
+): VNextTextCompilation {
+  const issues: VNextCompositionIssue[] = []
+  const spec = parseCompositionSpec(extractTagSpec(rev, node))
+  const allKids = node.children()
+
+  const paneNodes: VNextNodeView[] = []
+  const stray: VNextNodeView[] = []
+  for (const child of allKids) {
+    if (child.kindName === 'pane') paneNodes.push(child)
+    else stray.push(child)
+  }
+
+  const bodies: (readonly VNextNodeView[])[] =
+    paneNodes.length > 0 ? paneNodes.map((p) => p.children()) : [allKids]
+  const loose = paneNodes.length > 0 ? stray : []
+
+  for (const child of loose) {
+    if (!BREAK_KINDS.has(child.kindName) && plainTextOf(rev, child).trim() !== '') {
+      issues.push({
+        code: 'stray-content',
+        range: { start: child.utf16Start, end: child.utf16End },
+      })
+    }
+  }
+
+  const nodeRange: Utf16Span = { start: node.utf16Start, end: node.utf16End }
+  if (spec.width > OSU_USERPAGE_WIDTH) {
+    issues.push({ code: 'wider-than-osu', range: nodeRange, detail: String(spec.width) })
+  }
+
+  const paneSpecs =
+    paneNodes.length > 0
+      ? paneNodes.map((p) => parsePaneSpec(extractTagSpec(rev, p)))
+      : [parsePaneSpec(undefined)]
+  const paneRanges: Utf16Span[] =
+    paneNodes.length > 0
+      ? paneNodes.map((p) => ({ start: p.utf16Start, end: p.utf16End }))
+      : [nodeRange]
+
+  const slots = placePanes(spec, paneSpecs)
+  const unmeasured = new Set<string>()
+  const columns = bodies.map((body, i) =>
+    wrapParagraphs(paragraphsOf(rev, body, issues), slots[i].width, unmeasured),
+  )
+  const step = spaceWidth()
+
+  const height = Math.max(0, ...columns.map((c) => c.length))
+  const lines: string[] = []
+  for (let row = 0; row < height; row++) {
+    let x = 0
+    let out = ''
+    for (let p = 0; p < columns.length; p++) {
+      const line = columns[p][row]
+      if (!line || line.pieces.length === 0) continue
+      const target = xFor(paneSpecs[p].align, slots[p].x, slots[p].width, line.width)
+      let n = Math.round((target - x) / step)
+      const limit = spec.width - EDGE_MARGIN
+      if (x + n * step + line.width > limit) n = Math.floor((limit - line.width - x) / step)
+      if (x > 0 && n < 1) {
+        issues.push({ code: 'pane-overflow', range: paneRanges[p] })
+        out += ` ${ZWSP}`
+        x += step
+      } else {
+        out += pad(n, out === '')
+        x += Math.max(0, n) * step
+      }
+      out += mergePieces(line.pieces).map(runBBCode).join('')
+      x += line.width
+    }
+    lines.push(out)
+  }
+
+  const tail = paragraphsOf(rev, loose, issues).filter((para) =>
+    para.some((piece) => piece.text.trim() !== ''),
+  )
+  for (const line of tail.length > 0 ? wrapParagraphs(tail, spec.width, unmeasured) : []) {
+    lines.push(mergePieces(line.pieces).map(runBBCode).join(''))
+  }
+
+  if (unmeasured.size > 0) {
+    issues.push({
+      code: 'unmeasured-character',
+      range: nodeRange,
+      detail: [...unmeasured].join(''),
+    })
+  }
+
+  return { bbcode: lines.join('\n'), issues }
+}
+
+/**
+ * Builds an atomic `VNextEditPlan` compiling every non-SVG `[composition]` block
+ * in `rev` into plain osu! BBCode.
+ */
+export function compileVNextCompositionsPlan(rev: VNextDocumentRevision): {
+  readonly plan: VNextEditPlan
+  readonly issues: readonly VNextCompositionIssue[]
+} {
+  const edits: Utf16Edit[] = []
+  const allIssues: VNextCompositionIssue[] = []
+
+  const walk = (node: VNextNodeView): void => {
+    if (node.kindName === 'composition') {
+      const spec = parseCompositionSpec(extractTagSpec(rev, node))
+      if (spec.mode !== 'svg') {
+        const compiled = compileVNextCompositionText(rev, node)
+        allIssues.push(...compiled.issues)
+        edits.push({
+          start: node.utf16Start,
+          end: node.utf16End,
+          insertedText: compiled.bbcode,
+        })
+      }
+      return
+    }
+    for (const child of node.children()) walk(child)
+  }
+
+  walk(getVNextRootView(rev.syntax))
+  const plan = createEditPlan(rev, edits, {
+    label: 'Compile [composition] blocks to osu! BBCode',
+    origin: 'composition',
+  })
+  return { plan, issues: allIssues }
+}
+
+/** Compiles all text `[composition]` blocks in `rev` atomically. */
+export function compileVNextCompositions(rev: VNextDocumentRevision): {
+  readonly plan: VNextEditPlan
+  readonly revision: VNextDocumentRevision
+  readonly output: string
+  readonly issues: readonly VNextCompositionIssue[]
+} {
+  const { plan, issues } = compileVNextCompositionsPlan(rev)
+  const nextRev = applyEditPlanToRevision(rev, plan)
+  return {
+    plan,
+    revision: nextRev,
+    output: nextRev.source.slice(0, nextRev.source.utf16Length),
+    issues,
+  }
+}

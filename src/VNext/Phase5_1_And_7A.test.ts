@@ -61,7 +61,7 @@ describe('Phase 5.1 & 7A — Strict Parity Closure + Measured Isolated Optimizat
     const lyneStore = VNextDocumentStore.open(lyneSrc)
     const lyneHtml = lyneStore.renderHtml({ theme: 'lyne' })
     expect(lyneHtml).toContain('class="lyne-box"')
-    expect(lyneHtml).toContain('class="lyne-audio-player"')
+    expect(lyneHtml).toContain('lyne-audio-player')
     expect(lyneHtml).toContain('data-volume="0.2"')
   })
 

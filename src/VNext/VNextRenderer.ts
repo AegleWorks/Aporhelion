@@ -980,7 +980,7 @@ export function renderVNextDocumentHtml(
         const href = safeHref(proxied)
         if (href) {
           const idPart = inlineNodeAttr(occId)
-          out.push(`<div class="${isLyne ? 'lyne-audio-player' : 'bbcode-audio-player'}" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></div>`)
+          out.push(`<div class="${isLyne ? 'lx-audio lyne-audio-player' : 'bbcode-audio-player'}" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></div>`)
         }
         return
       }

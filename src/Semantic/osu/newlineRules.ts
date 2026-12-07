@@ -7,7 +7,54 @@
  */
 
 import type { RedNode } from '../../Syntax/RedNode'
-import { tagToNodeKind, type BBCodeDialect } from '../../BBCode/BBCodeToGreenNode'
+import type { BBCodeDialect } from '../../BBCode/BBCodeToGreenNode'
+
+/**
+ * Self-contained tag-name → block-kind lookup for `discardedTagRule`,
+ * avoiding a runtime dependency on `BBCodeToGreenNode.ts` (and its legacy
+ * parser/GreenNode graph).
+ */
+const OSU_BLOCK_TAG_TO_KIND: Readonly<Record<string, string>> = {
+  box: 'box',
+  spoilerbox: 'spoilerbox',
+  notice: 'notice',
+  code: 'code',
+  quote: 'quote',
+  list: 'list',
+  '*': 'list_item',
+  centre: 'center',
+  left: 'left',
+  right: 'right',
+  heading: 'heading',
+  imagemap: 'imagemap',
+  img: 'image',
+}
+
+const EXTENDED_BLOCK_TAG_TO_KIND: Readonly<Record<string, string>> = {
+  ...OSU_BLOCK_TAG_TO_KIND,
+  center: 'center',
+  boxw: 'boxw',
+  wnotice: 'wnotice',
+  align: 'align',
+  svg: 'svg',
+  tables: 'tables',
+  row: 'table_row',
+  gallery: 'gallery',
+  columns: 'columns',
+  separator: 'separator',
+  scroll: 'scroll',
+  container: 'container',
+  stack: 'container',
+  flex: 'container',
+  grid: 'container',
+  middle: 'container',
+  square: 'container',
+  circle: 'container',
+  card: 'container',
+  glass: 'container',
+  'neon-box': 'container',
+  neonbox: 'container',
+}
 
 /** How many newlines a construct swallows around its own tags. */
 export interface NewlineRule {
@@ -185,5 +232,8 @@ export const DISCARDED_CLOSING_TAG = /^\[\/([a-zA-Z0-9_*-]+)\]$/
 export function discardedTagRule(text: string, dialect: BBCodeDialect): NewlineRule | null {
   const match = DISCARDED_CLOSING_TAG.exec(text)
   if (!match) return null
-  return newlineRule(tagToNodeKind(match[1].toLowerCase(), dialect))
+  const tag = match[1].toLowerCase()
+  const table = dialect === 'osu' ? OSU_BLOCK_TAG_TO_KIND : EXTENDED_BLOCK_TAG_TO_KIND
+  const kind = table[tag]
+  return kind ? newlineRule(kind) : null
 }

@@ -6,16 +6,6 @@
  * incremental CoW edits, structural moves, chunk compaction, and history branching.
  */
 
-import { createBBCodeScanner, scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
-import { parseTokensWithOutput, type ParserOutput, type ParseOptions } from '../BBCode/Parser'
-import { isCountedBlockKind } from '../Syntax/blockKinds'
-import {
-  computeStructuralSelfFlags,
-  defaultSelfExportFlags,
-  GREEN_EXPORT_FLAGS_MASK,
-  GREEN_FLAG_HAS_CROSSING,
-  isLandmarkKind,
-} from '../Syntax/GreenNode'
 import {
   BoundedIdAllocator,
   EXPERIMENTAL_REFERENCE_LAYOUT,
@@ -42,6 +32,23 @@ import {
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
 import { VNextTokenIndex, type TokenSpliceTelemetry } from './TokenIndex'
+import {
+  scanVNextTokens,
+  VNEXT_TAG_HR,
+  VNEXT_TAG_SEPARATOR,
+  VNEXT_TAG_STAR,
+  VNEXT_TOK_CLOSE,
+  VNEXT_TOK_NEWLINE,
+  VNEXT_TOK_OPEN,
+  type VNextTokenBuffer,
+} from './VNextLexer'
+import {
+  isVNextCountedBlockKind,
+  isVNextLandmarkKind,
+  parseVNextTokens,
+  VNextNativeCollector,
+  type VNextParseOptions,
+} from './VNextParser'
 
 const COLS = 7
 const U32_BYTES = Uint32Array.BYTES_PER_ELEMENT
@@ -50,130 +57,7 @@ const RICH_TITLE_KINDS: ReadonlySet<string> = new Set(['box', 'boxw', 'spoilerbo
 const revisionIdAllocator = new BoundedIdAllocator<RevisionId>('RevisionId')
 const branchIdAllocator = new BoundedIdAllocator<HistoryBranchId>('HistoryBranchId')
 
-// ─── Direct ParserOutput -> VNextSyntaxSnapshot Builder ──────────────────────
-
-class VNextPostorderCollector implements ParserOutput<number> {
-  readonly kinds: string[]
-  private readonly kindIndex: Map<string, number>
-  kindIds: Uint16Array
-  widths: Uint32Array
-  leading: Uint32Array
-  trailing: Uint32Array
-  firstChild: Uint32Array
-  childCounts: Uint32Array
-  sizes: Uint32Array
-  blocks: Uint32Array
-  landmarks: Uint32Array
-  flags: Uint32Array
-  readonly texts: string[] = []
-  readonly children: number[] = []
-  count = 0
-
-  constructor(sourceWidth: number, existingKinds?: readonly string[]) {
-    this.kinds = existingKinds ? [...existingKinds] : []
-    this.kindIndex = new Map()
-    for (let i = 0; i < this.kinds.length; i++) this.kindIndex.set(this.kinds[i], i)
-    const cap = Math.max(64, Math.min(65536, sourceWidth >>> 3))
-    this.kindIds = new Uint16Array(cap)
-    this.widths = new Uint32Array(cap)
-    this.leading = new Uint32Array(cap)
-    this.trailing = new Uint32Array(cap)
-    this.firstChild = new Uint32Array(cap)
-    this.childCounts = new Uint32Array(cap)
-    this.sizes = new Uint32Array(cap)
-    this.blocks = new Uint32Array(cap)
-    this.landmarks = new Uint32Array(cap)
-    this.flags = new Uint32Array(cap)
-  }
-
-  private grow(newCap: number): void {
-    const growU32 = (a: Uint32Array) => { const n = new Uint32Array(newCap); n.set(a); return n }
-    const nKind = new Uint16Array(newCap); nKind.set(this.kindIds); this.kindIds = nKind
-    this.widths = growU32(this.widths)
-    this.leading = growU32(this.leading)
-    this.trailing = growU32(this.trailing)
-    this.firstChild = growU32(this.firstChild)
-    this.childCounts = growU32(this.childCounts)
-    this.sizes = growU32(this.sizes)
-    this.blocks = growU32(this.blocks)
-    this.landmarks = growU32(this.landmarks)
-    this.flags = growU32(this.flags)
-  }
-
-  private internKind(kind: string): number {
-    let id = this.kindIndex.get(kind)
-    if (id === undefined) {
-      id = this.kinds.length
-      this.kindIndex.set(kind, id)
-      this.kinds.push(kind)
-    }
-    return id
-  }
-
-  kind(node: number): string { return this.kinds[this.kindIds[node]] }
-  text(node: number): string { return this.texts[node] }
-  width(node: number): number { return this.widths[node] }
-  innerWidth(node: number): number { return this.widths[node] - this.leading[node] - this.trailing[node] }
-
-  node(kind: string, text: string, children: number[], leading: number, trailing: number, flags: number): number {
-    const first = this.children.length
-    let width = leading + trailing
-    let size = 1
-    let blocks = isCountedBlockKind(kind)
-    let landmarks = isLandmarkKind(kind)
-    let childFlags = 0
-    let colors = 0
-    for (let i = 0; i < children.length; i++) {
-      const c = children[i]
-      this.children.push(c)
-      width += this.widths[c]
-      size += this.sizes[c]
-      blocks += this.blocks[c]
-      landmarks += this.landmarks[c]
-      childFlags |= this.flags[c]
-      if (colors < 3 && this.kinds[this.kindIds[c]] === 'color') colors++
-    }
-    const selfExport = flags < 0 ? defaultSelfExportFlags(kind, text, width - leading - trailing) : flags & GREEN_EXPORT_FLAGS_MASK
-    let summary = childFlags | selfExport | computeStructuralSelfFlags(kind, text, children.length, childFlags, colors, null)
-    const last = children[children.length - 1]
-    if (trailing > 0 && last !== undefined && this.leading[last] > 0 && this.trailing[last] === 0) {
-      summary |= GREEN_FLAG_HAS_CROSSING
-    }
-    return this.append(kind, text, width, leading, trailing, first, children.length, size, blocks, landmarks, summary)
-  }
-
-  leaf(kind: string, text: string, width: number): number {
-    const f = defaultSelfExportFlags(kind, text, width) | computeStructuralSelfFlags(kind, text, 0, 0, 0, null)
-    return this.append(kind, text, width, 0, 0, 0, 0, 1, isCountedBlockKind(kind), isLandmarkKind(kind), f)
-  }
-
-  neutral(text: string): number {
-    return this.leaf('text', text, text.length)
-  }
-
-  frame(node: number): number { return node }
-  paragraphFrame(node: number): number { return node }
-
-  private append(
-    kind: string, text: string, width: number, leading: number, trailing: number,
-    first: number, count: number, size: number, blocks: number, landmarks: number, flags: number,
-  ): number {
-    const idx = this.count++
-    if (idx === this.widths.length) this.grow(idx * 2)
-    this.kindIds[idx] = this.internKind(kind)
-    this.texts.push(text)
-    this.widths[idx] = width
-    this.leading[idx] = leading
-    this.trailing[idx] = trailing
-    this.firstChild[idx] = first
-    this.childCounts[idx] = count
-    this.sizes[idx] = size
-    this.blocks[idx] = blocks
-    this.landmarks[idx] = landmarks
-    this.flags[idx] = flags
-    return idx
-  }
-}
+// ─── Direct VNextNativeCollector -> VNextSyntaxSnapshot Builder ──────────────
 
 /** Extract clean attribute payload from parser text (e.g. `=#ff0000`, `=[b]Title[/b]`). */
 function extractAttrIfNonLeaf(kind: string, text: string): string | undefined {
@@ -192,9 +76,9 @@ function parseRichTitleSubtree(
   if (!attrText.includes('[')) return undefined
   const titleSource = attrText.startsWith('=') ? attrText.slice(1) : attrText
   if (!titleSource) return undefined
-  const col = new VNextPostorderCollector(titleSource.length)
-  const scanner = createBBCodeScanner(titleSource, { pairing: dialectConfig.pairing, reuseToken: dialectConfig.pairing !== 'osu' })
-  const rootRow = parseTokensWithOutput(scanner, titleSource, {
+  const col = new VNextNativeCollector(titleSource)
+  const buf = scanVNextTokens(titleSource, { pairing: dialectConfig.pairing })
+  const rootRow = parseVNextTokens(buf, {
     dialect: dialectConfig.dialect,
     strictMode: dialectConfig.strictMode,
     pairing: dialectConfig.pairing,
@@ -212,7 +96,7 @@ function parseRichTitleSubtree(
 }
 
 function packSubtreesToVNextChunk(
-  col: VNextPostorderCollector,
+  col: VNextNativeCollector,
   roots: readonly number[],
   dialectConfig: DialectConfig,
   layoutConfig: VNextLayoutConfig,
@@ -265,7 +149,7 @@ function packSubtreesToVNextChunk(
 
     const kindName = col.kinds[col.kindIds[postRow]]
     if (parseRichTitles && RICH_TITLE_KINDS.has(kindName)) {
-      const attr = extractAttrIfNonLeaf(kindName, col.texts[postRow])
+      const attr = extractAttrIfNonLeaf(kindName, col.attrTextOf(postRow))
       if (attr !== undefined) {
         const titleSnap = parseRichTitleSubtree(attr, dialectConfig, layoutConfig, occAlloc)
         if (titleSnap) (titleSubtrees ??= new Map()).set(slot, titleSnap)
@@ -311,7 +195,7 @@ function packSubtreesToVNextChunk(
 }
 
 function buildItemsFromCollector(
-  col: VNextPostorderCollector,
+  col: VNextNativeCollector,
   childRows: readonly number[],
   dialectConfig: DialectConfig,
   layoutConfig: VNextLayoutConfig,
@@ -347,7 +231,7 @@ function buildItemsFromCollector(
 }
 
 function buildContainerFromCollector(
-  col: VNextPostorderCollector,
+  col: VNextNativeCollector,
   postRow: number,
   dialectConfig: DialectConfig,
   layoutConfig: VNextLayoutConfig,
@@ -363,7 +247,7 @@ function buildContainerFromCollector(
   const children = buildItemsFromCollector(col, childRows, dialectConfig, layoutConfig, occAlloc, metrics, parseRichTitles)
   const body = buildVNextBranchTree(children, layoutConfig.branchFactor, metrics)
   const kindName = col.kinds[col.kindIds[postRow]]
-  const attrText = extractAttrIfNonLeaf(kindName, col.texts[postRow])
+  const attrText = extractAttrIfNonLeaf(kindName, col.attrTextOf(postRow))
   const titleSubtree = parseRichTitles && attrText && RICH_TITLE_KINDS.has(kindName)
     ? parseRichTitleSubtree(attrText, dialectConfig, layoutConfig, occAlloc)
     : undefined
@@ -374,8 +258,8 @@ function buildContainerFromCollector(
     leading: col.leading[postRow],
     trailing: col.trailing[postRow],
     selfFlags: col.flags[postRow],
-    isBlock: isCountedBlockKind(kindName) > 0,
-    isLandmark: isLandmarkKind(kindName) > 0,
+    isBlock: isVNextCountedBlockKind(kindName) > 0,
+    isLandmark: isVNextLandmarkKind(kindName) > 0,
     // Source-backed ContainerNodes decode attrText on-demand from source.slice(start, start + leading)
     attrText: undefined,
     titleSubtree,
@@ -383,19 +267,16 @@ function buildContainerFromCollector(
   })
 }
 
-/** Parse tokens into VNextPostorderCollector using either quasar or osu! pairing (unified parser entry). */
+/** Parse text into VNextNativeCollector using VNext native SoA lexer + parser. */
 function parseTextIntoCollector(
   text: string,
   dialectConfig: DialectConfig,
   normalizeParagraphs: boolean,
-  col: VNextPostorderCollector,
-  parseStateOut?: ParseOptions['parseStateOut'],
+  col: VNextNativeCollector,
+  parseStateOut?: VNextParseOptions['parseStateOut'],
 ): number {
-  const scanner = createBBCodeScanner(text, {
-    pairing: dialectConfig.pairing,
-    reuseToken: dialectConfig.pairing !== 'osu',
-  })
-  return parseTokensWithOutput(scanner, text, {
+  const buf = scanVNextTokens(text, { pairing: dialectConfig.pairing })
+  return parseVNextTokens(buf, {
     dialect: dialectConfig.dialect,
     strictMode: dialectConfig.strictMode,
     pairing: dialectConfig.pairing,
@@ -412,18 +293,15 @@ export interface VNextDocumentRevision extends DocumentRevision {
   readonly occAllocator: BoundedIdAllocator<OccurrenceId>
 }
 
-/** Phase 7A: Shared single-pass tokenization feeding BOTH VNextTokenIndex and Parser! */
-function parsePreScannedTokensIntoCollector(
-  tokens: readonly BBCodeToken[],
-  text: string,
+/** Single-pass SoA tokenization feeding BOTH VNextTokenIndex and VNextParser! */
+function parseTokenBufferIntoCollector(
+  buf: VNextTokenBuffer,
   dialectConfig: DialectConfig,
   normalizeParagraphs: boolean,
-  col: VNextPostorderCollector,
-  parseStateOut?: ParseOptions['parseStateOut'],
+  col: VNextNativeCollector,
+  parseStateOut?: VNextParseOptions['parseStateOut'],
 ): number {
-  let idx = 0
-  const cursor = { next: (): BBCodeToken | null => (idx < tokens.length ? tokens[idx++] : null) }
-  return parseTokensWithOutput(cursor, text, {
+  return parseVNextTokens(buf, {
     dialect: dialectConfig.dialect,
     strictMode: dialectConfig.strictMode,
     pairing: dialectConfig.pairing,
@@ -438,12 +316,12 @@ export function createDocumentRevision(
   layoutConfig: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
 ): VNextDocumentRevision {
   const source = VNextSourceSnapshot.fromString(sourceText)
-  // Phase 7A: Scan ONCE, share exact token array between VNextTokenIndex and Parser!
-  const rawTokens = scanBBCode(sourceText, { pairing: dialectConfig.pairing })
-  const tokenIndex = VNextTokenIndex.fromTokens(rawTokens, dialectConfig.pairing, layoutConfig, sourceText.length)
+  // Native SoA: Scan ONCE into flat typed arrays, feed BOTH VNextTokenIndex and VNextParser!
+  const tokenBuf = scanVNextTokens(sourceText, { pairing: dialectConfig.pairing })
+  const tokenIndex = VNextTokenIndex.fromBuffer(tokenBuf, dialectConfig.pairing, layoutConfig, sourceText.length)
   const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId')
-  const col = new VNextPostorderCollector(sourceText.length)
-  const rootPostRow = parsePreScannedTokensIntoCollector(rawTokens, sourceText, dialectConfig, true, col)
+  const col = new VNextNativeCollector(sourceText)
+  const rootPostRow = parseTokenBufferIntoCollector(tokenBuf, dialectConfig, true, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   const root = buildContainerFromCollector(col, rootPostRow, dialectConfig, layoutConfig, occAlloc, metrics, true)
   const revId = revisionIdAllocator.allocate()
@@ -624,18 +502,17 @@ function isSliceProvablyIsolated(
   if (bracketDepth !== 0) return false
 
   // Verify strictly balanced open/close BBCode tag stack (zero orphan opens, zero orphan closes!)
-  const scanner = createBBCodeScanner(sliceText, { pairing, reuseToken: false })
-  const stack: string[] = []
-  for (;;) {
-    const tok = scanner.next()
-    if (!tok) break
-    if (tok.kind === 'open') {
-      const tag = tok.tag.toLowerCase()
-      if (tag === '*' || tag === 'hr' || tag === 'separator') continue
-      stack.push(tag)
-    } else if (tok.kind === 'close') {
-      const tag = tok.tag.toLowerCase()
-      if (stack.length === 0 || stack[stack.length - 1] !== tag) return false
+  const buf = scanVNextTokens(sliceText, { pairing })
+  const stack: number[] = []
+  for (let i = 0; i < buf.count; i++) {
+    const k = buf.kinds[i]
+    if (k === VNEXT_TOK_OPEN) {
+      const tid = buf.tagIds[i]
+      if (tid === VNEXT_TAG_STAR || tid === VNEXT_TAG_HR || tid === VNEXT_TAG_SEPARATOR) continue
+      stack.push(tid)
+    } else if (k === VNEXT_TOK_CLOSE) {
+      const tid = buf.tagIds[i]
+      if (stack.length === 0 || stack[stack.length - 1] !== tid) return false
       stack.pop()
     }
   }
@@ -682,17 +559,17 @@ function classifyOsuAttrSemantics(tag: string, rawAttr: string | undefined): str
 function hasIdenticalOsuTagSkeleton(oldSlice: string, newSlice: string): boolean {
   const extract = (text: string): string[] | null => {
     if (RAW_OR_GLOBAL_TAG_RE.test(text)) return null
-    const scanner = createBBCodeScanner(text, { pairing: 'osu', reuseToken: false })
+    const buf = scanVNextTokens(text, { pairing: 'osu' })
     const sig: string[] = []
-    for (;;) {
-      const tok = scanner.next()
-      if (!tok) break
-      if (tok.kind === 'open') {
-        const tag = tok.tag.toLowerCase()
-        sig.push(`+${tag}:${classifyOsuAttrSemantics(tag, tok.attrs || undefined)}`)
-      } else if (tok.kind === 'close') {
-        sig.push('-' + tok.tag.toLowerCase())
-      } else if (tok.kind === 'newline') {
+    for (let i = 0; i < buf.count; i++) {
+      const k = buf.kinds[i]
+      if (k === VNEXT_TOK_OPEN) {
+        const tag = buf.tagNameOf(buf.tagIds[i])
+        const attrs = buf.attrSlice(i)
+        sig.push(`+${tag}:${classifyOsuAttrSemantics(tag, attrs || undefined)}`)
+      } else if (k === VNEXT_TOK_CLOSE) {
+        sig.push('-' + buf.tagNameOf(buf.tagIds[i]))
+      } else if (k === VNEXT_TOK_NEWLINE) {
         sig.push('\\n')
       }
     }
@@ -717,7 +594,7 @@ function fullReparseRevision(
 ): VNextDocumentRevision {
   const fullText = nextSource.slice(0, nextSource.utf16Length)
   const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
-  const col = new VNextPostorderCollector(fullText.length)
+  const col = new VNextNativeCollector(fullText)
   const rootPostRow = parseTextIntoCollector(fullText, prev.dialectConfig, true, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   const root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
@@ -808,8 +685,8 @@ export function applyEditToRevision(
           leading: container.leading,
           trailing: container.trailing,
           selfFlags: container.selfFlags,
-          isBlock: isCountedBlockKind(kindName) > 0,
-          isLandmark: isLandmarkKind(kindName) > 0,
+          isBlock: isVNextCountedBlockKind(kindName) > 0,
+          isLandmark: isVNextLandmarkKind(kindName) > 0,
           attrText: container.attrText,
           syntheticText: container.syntheticText,
           titleSubtree: container.titleSubtree,
@@ -827,7 +704,7 @@ export function applyEditToRevision(
         isSliceProvablyIsolated(oldContainerSlice, prev.dialectConfig.pairing, targetStart === 0, targetStart + target.utf16Width === prev.source.utf16Length, osuMonoidOk) &&
         isSliceProvablyIsolated(newContainerSlice, prev.dialectConfig.pairing, targetStart === 0, targetStart + target.utf16Width + delta === nextSource.utf16Length, osuMonoidOk)
       ) {
-        const col = new VNextPostorderCollector(newContainerSlice.length, kinds)
+        const col = new VNextNativeCollector(newContainerSlice, kinds)
         const parseStateOut = { stackDepthAtEnd: 0, endAutoClosed: null as readonly string[] | null }
         const fragRoot = parseTextIntoCollector(newContainerSlice, prev.dialectConfig, kindName === 'document', col, parseStateOut)
         if (parseStateOut.stackDepthAtEnd === 0 && parseStateOut.endAutoClosed === null) {
@@ -847,8 +724,8 @@ export function applyEditToRevision(
             leading: container.leading,
             trailing: container.trailing,
             selfFlags: container.selfFlags,
-            isBlock: isCountedBlockKind(kindName) > 0,
-            isLandmark: isLandmarkKind(kindName) > 0,
+            isBlock: isVNextCountedBlockKind(kindName) > 0,
+            isLandmark: isVNextLandmarkKind(kindName) > 0,
             attrText: container.attrText,
             syntheticText: container.syntheticText,
             titleSubtree: container.titleSubtree,
@@ -884,8 +761,8 @@ export function applyEditToRevision(
           leading: container.leading,
           trailing: container.trailing,
           selfFlags: container.selfFlags,
-          isBlock: isCountedBlockKind(kindName) > 0,
-          isLandmark: isLandmarkKind(kindName) > 0,
+          isBlock: isVNextCountedBlockKind(kindName) > 0,
+          isLandmark: isVNextLandmarkKind(kindName) > 0,
           attrText: container.attrText,
           syntheticText: container.syntheticText,
           titleSubtree: container.titleSubtree,
@@ -913,7 +790,7 @@ export function applyEditToRevision(
       return null
     }
 
-    const col = new VNextPostorderCollector(newSliceText.length, kinds)
+    const col = new VNextNativeCollector(newSliceText, kinds)
     const parseStateOut = { stackDepthAtEnd: 0, endAutoClosed: null as readonly string[] | null }
     const fragRoot = parseTextIntoCollector(newSliceText, prev.dialectConfig, kindName === 'document', col, parseStateOut)
     if (parseStateOut.stackDepthAtEnd !== 0 || parseStateOut.endAutoClosed !== null) {
@@ -935,8 +812,8 @@ export function applyEditToRevision(
       leading: container.leading,
       trailing: container.trailing,
       selfFlags: container.selfFlags,
-      isBlock: isCountedBlockKind(kindName) > 0,
-      isLandmark: isLandmarkKind(kindName) > 0,
+      isBlock: isVNextCountedBlockKind(kindName) > 0,
+      isLandmark: isVNextLandmarkKind(kindName) > 0,
       attrText: container.attrText,
       syntheticText: container.syntheticText,
       titleSubtree: container.titleSubtree,
@@ -1022,7 +899,7 @@ export function applyBatchEditsToRevision(
   // Single consolidated parse + single TokenIndex build (1 pass instead of N!)
   const fullText = nextSource.slice(0, nextSource.utf16Length)
   const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
-  const col = new VNextPostorderCollector(fullText.length)
+  const col = new VNextNativeCollector(fullText)
   const rootPostRow = parseTextIntoCollector(fullText, prev.dialectConfig, true, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   const first = col.firstChild[rootPostRow]
@@ -1164,8 +1041,8 @@ export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevis
   const flat = flattenTopLevel(prev.syntax.root.body)
   const cap = prev.syntax.config.chunkCapacity
   const kinds = prev.syntax.kinds
-  const isBlock = (id: number) => isCountedBlockKind(kinds[id]) > 0
-  const isLandmark = (id: number) => isLandmarkKind(kinds[id]) > 0
+  const isBlock = (id: number) => isVNextCountedBlockKind(kinds[id]) > 0
+  const isLandmark = (id: number) => isVNextLandmarkKind(kinds[id]) > 0
 
   const compacted: (VNextSyntaxChunk | VNextContainerNode)[] = []
   let chunksCreated = 0
@@ -1241,8 +1118,8 @@ export function promoteTopLevelChunk(prev: VNextDocumentRevision, itemIndex: num
   const promoted = promoteChunkToContainer(
     target,
     prev.syntax.config.branchFactor,
-    (id) => isCountedBlockKind(kinds[id]) > 0,
-    (id) => isLandmarkKind(kinds[id]) > 0,
+    (id) => isVNextCountedBlockKind(kinds[id]) > 0,
+    (id) => isVNextLandmarkKind(kinds[id]) > 0,
   )
   if (!promoted) return null
   flat[itemIndex] = promoted
@@ -1437,7 +1314,7 @@ export function profileParseBreakdown(
   const tokenIndexBuildMs = performance.now() - t0
 
   const t1 = performance.now()
-  const col = new VNextPostorderCollector(sourceText.length)
+  const col = new VNextNativeCollector(sourceText)
   const rootPostRow = parseTextIntoCollector(sourceText, dialectConfig, true, col)
   const parseCollectorMs = performance.now() - t1
 

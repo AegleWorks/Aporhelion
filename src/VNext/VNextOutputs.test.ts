@@ -1,0 +1,178 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
+import {
+  bindVNextVisuals,
+  collectVNextRasterNodes,
+  describeVNextRasterNode,
+  exportVNextMarkdown,
+  hashVNextRasterNode,
+  renderVNextSvg,
+  spliceVNextRasterImages,
+} from './VNextOutputs'
+import {
+  compileVNextCompositions,
+  compileVNextCompositionText,
+} from './VNextComposition'
+import { getVNextRootView } from './VNextCommands'
+import { spaceWidth } from '../Composition/OsuTextMeasurer'
+
+function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne'): VNextDocumentRevision {
+  return createDocumentRevision(source, {
+    dialect,
+    pairing: dialect === 'osu' ? 'osu' : 'quasar',
+    strictMode: false,
+    tagRegistryVersion: 1,
+  })
+}
+
+describe('VNextOutputs (SVG, Markdown, Raster & Visuals)', () => {
+  it('renders SVG foreignObject directly from VNextRenderer', () => {
+    const rev = makeRev('[b]Hello[/b] [color=#ff66ab]osu![/color]')
+    const svg = renderVNextSvg(rev, { width: 800, height: 400 })
+    expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400">')).toBe(true)
+    expect(svg).toContain('<foreignObject width="100%" height="100%">')
+    expect(svg).toContain('Hello')
+    expect(svg).toContain('osu!')
+  })
+
+  it('exports hybrid Markdown preserving lists, headings, quotes, details boxes, and fenced [code]', () => {
+    const src = [
+      '[heading]Welcome[/heading]',
+      '[b]bold[/b] [i]italic[/i] [u]under[/u] [s]strike[/s] [c]code[/c] [spoiler]shh[/spoiler]',
+      '[color=#ff66ab]pink[/color] [url=https://osu.ppy.sh]osu![/url]',
+      '[quote=peppy]Click the circles[/quote]',
+      '[list][*]one[*]two[/list]',
+      '[box=Details]inside box[/box]',
+      '[code]line1\n\n\nline2[/code]',
+    ].join('\n')
+
+    const md = exportVNextMarkdown(makeRev(src))
+    expect(md).toContain('# Welcome')
+    expect(md).toContain('**bold** *italic* ++under++ ~~strike~~ `code` ||shh||')
+    expect(md).toContain('[pink]{#ff66ab} [osu!](https://osu.ppy.sh)')
+    expect(md).toContain('> **peppy**\n> Click the circles')
+    expect(md).toContain('- one\n- two')
+    expect(md).toContain('::: details Details\ninside box\n:::')
+    // Fenced code preserves internal blank lines verbatim!
+    expect(md).toContain('```\nline1\n\n\nline2\n```')
+  })
+
+  it('collects, hashes, describes, and splices raster tags with osu! newline budget compensation', () => {
+    const src = '[profilecard user=peppy][/profilecard]\nNext line\n[progress value=75][/progress]'
+    const rev = makeRev(src, 'miliastry')
+    const nodes = collectVNextRasterNodes(rev)
+
+    expect(nodes.length).toBe(2)
+    expect(nodes.map((n) => n.kindName)).toEqual(['profilecard', 'progress'])
+    expect(describeVNextRasterNode(rev, nodes[0])).toBe('Profile card “peppy”')
+    expect(describeVNextRasterNode(rev, nodes[1])).toBe('Progress 75%')
+
+    const h0 = hashVNextRasterNode(rev, nodes[0])
+    const h1 = hashVNextRasterNode(rev, nodes[1])
+    expect(h0).toMatch(/^raster-/)
+    expect(h0).not.toBe(h1)
+
+    const spliced = spliceVNextRasterImages(rev, (hash) =>
+      hash === h0 ? 'https://cdn.example/card.svg' : undefined,
+    )
+    expect(spliced.replacedCount).toBe(1)
+    // Compensates the 1 newline that [/centre] eats in osu! so "Next line" keeps its spacing
+    expect(spliced.output).toBe(
+      '[centre][img]https://cdn.example/card.svg[/img][/centre]\n\nNext line\n[progress value=75][/progress]',
+    )
+  })
+
+  it('tracks open box OccurrenceIds via bindVNextVisuals and restores them after rebuild', () => {
+    const container = document.createElement('div')
+    container.innerHTML = '<details data-occ-id="42"><summary>Toggle</summary><div>Body</div></details>'
+    document.body.appendChild(container)
+
+    try {
+      const seen: Array<{ occId: number | null; open: boolean }> = []
+      const binding = bindVNextVisuals(container, {
+        enableAudio: false,
+        onBoxToggle: (occId, open) => seen.push({ occId, open }),
+      })
+
+      const summary = container.querySelector('summary')!
+      summary.click()
+      expect(seen).toEqual([{ occId: 42, open: true }])
+      expect(binding.openBoxes.has(42 as any)).toBe(true)
+
+      // Simulate a forced DOM rebuild that resets `<details>` to closed
+      container.innerHTML = '<details data-occ-id="42"><summary>Toggle</summary><div>Body</div></details>'
+      expect((container.querySelector('details') as HTMLDetailsElement).open).toBe(false)
+      binding.restoreOpenBoxes()
+      expect((container.querySelector('details') as HTMLDetailsElement).open).toBe(true)
+
+      binding.dispose()
+    } finally {
+      container.remove()
+    }
+  })
+
+  it('compiles [composition] blocks natively to padded osu! BBCode with full issue reporting', () => {
+    const three = `[composition]
+[pane]pings
+ping when you reply
+dont excessively ping me.[/pane]
+[pane centre]frqs
+Unless you dont have a pfp[/pane]
+[pane right]dms
+i love recieving dms[/pane]
+[/composition]`
+
+    const rev = makeRev(`before\n${three}\nafter`, 'miliastry')
+    const compNode = getVNextRootView(rev.syntax).children().find((c) => c.kindName === 'composition')!
+    expect(compNode).toBeDefined()
+
+    const compiled = compileVNextCompositionText(rev, compNode)
+    expect(compiled.issues).toEqual([])
+    expect(compiled.bbcode.split('\n')).toHaveLength(3)
+    expect(compiled.bbcode).toContain(' \u200B')
+    expect(spaceWidth()).toBeGreaterThan(0)
+
+    // Preserves inline formatting one run per style
+    const styledRev = makeRev(
+      '[composition]\n[pane][b]pings[/b] and [url=https://osu.ppy.sh]my [color=#ff66ab]site[/color][/url][/pane]\n[/composition]',
+      'miliastry',
+    )
+    const styledNode = getVNextRootView(styledRev.syntax).children().find((c) => c.kindName === 'composition')!
+    expect(compileVNextCompositionText(styledRev, styledNode).bbcode).toBe(
+      '[b]pings[/b] and [url=https://osu.ppy.sh]my [/url][url=https://osu.ppy.sh][color=#ff66ab]site[/color][/url]',
+    )
+
+    // Reports wider-than-osu, unsupported-content, unmeasured-character
+    const issueRev = makeRev(
+      '[composition width=1200]\n[pane][box=x]inside[/box] \u2800[/pane]\n[/composition]',
+      'miliastry',
+    )
+    const issueNode = getVNextRootView(issueRev.syntax).children().find((c) => c.kindName === 'composition')!
+    expect(compileVNextCompositionText(issueRev, issueNode).issues.map((i) => i.code).sort()).toEqual([
+      'unmeasured-character',
+      'unsupported-content',
+      'wider-than-osu',
+    ])
+
+    // Atomic document-wide compile leaves SVG compositions untouched and replaces text compositions
+    const batch = compileVNextCompositions(rev)
+    expect(batch.output.startsWith('before\n')).toBe(true)
+    expect(batch.output.endsWith('\nafter')).toBe(true)
+    expect(batch.output).not.toMatch(/\[\/?(composition|pane)\b/)
+  })
+
+  it('imports zero legacy RedNode/GreenNode/HTMLRenderer/Visitor modules', () => {
+    for (const file of ['VNextOutputs.ts', 'VNextComposition.ts']) {
+      const src = readFileSync(resolve(__dirname, file), 'utf8')
+      const importLines = src
+        .split('\n')
+        .filter((line) => /^\s*(import|export)\b.*from\s+['"]/.test(line))
+        .join('\n')
+      for (const bad of ['Syntax/RedNode', 'Syntax/GreenNode', 'Visitors/HTMLRenderer', 'Visitors/Visitor', 'Visitors/MarkdownExporter', 'Raster/', 'Composition/compileText']) {
+        expect(importLines, `${file} must not import ${bad}`).not.toContain(bad)
+      }
+    }
+  })
+})

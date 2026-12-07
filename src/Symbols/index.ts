@@ -1,1 +1,0 @@
-export { SymbolTable } from './SymbolTable'

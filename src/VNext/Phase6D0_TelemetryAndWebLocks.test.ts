@@ -44,21 +44,21 @@ describe('Phase 6D.0 — Web Locks Fallback, Cross-Tab GC Safety & Privacy Telem
     }
   })
 
-  it('defaults to vnext ONLY in development and keeps aporhelion in production/beta/test, honoring explicit overrides', () => {
+  it('defaults to vnext across development, production, and test, and honors explicit overrides', () => {
     const prevNodeEnv = process.env.NODE_ENV
     const prevTestBackend = process.env.QUASAR_TEST_BACKEND
     try {
       delete process.env.QUASAR_TEST_BACKEND
       process.env.NODE_ENV = 'production'
-      expect(resolveConfiguredEngineBackend()).toBe('aporhelion')
+      expect(resolveConfiguredEngineBackend()).toBe('vnext')
 
       process.env.NODE_ENV = 'test'
-      expect(resolveConfiguredEngineBackend()).toBe('aporhelion')
+      expect(resolveConfiguredEngineBackend()).toBe('vnext')
 
       process.env.NODE_ENV = 'development'
       expect(resolveConfiguredEngineBackend()).toBe('vnext')
 
-      // Explicit rollback override beats development default
+      // Explicit rollback override beats development/production/test default
       process.env.QUASAR_TEST_BACKEND = 'aporhelion'
       expect(resolveConfiguredEngineBackend()).toBe('aporhelion')
     } finally {
