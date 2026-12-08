@@ -122,6 +122,7 @@ export function provideNeutralCodeActions(
   let rev: VNextDocumentRevision | undefined = model.vnextBackend?.store.current
   const actions: NeutralCodeAction[] = []
   for (const d of items) {
+    if (!d.range) continue
     const provider = sharedVNextFixRegistry.get(d.code)
     if (provider) {
       rev ??= createDocumentRevision(model.source)

@@ -114,9 +114,10 @@ describe('Quasar vNext — native bidirectional BBCode ↔ HTML node mapping', (
     const insertAt = source.indexOf('hello') + 3
     const tx = backend.applyEdit({ start: insertAt, end: insertAt, insertedText: '!' })
     expect(tx.ok).toBe(true)
-    expect(tx.delta?.repairScope).toBe('fast-prose')
+    const delta = tx.ok ? tx.delta : null
+    expect(delta?.repairScope).toBe('fast-prose')
 
-    const patched = tryPatchVNextFastProse(container, backend.store.current, tx.delta, { theme: 'osu' })
+    const patched = tryPatchVNextFastProse(container, backend.store.current, delta, { theme: 'osu' })
     expect(patched).toBe(true)
     // Same DOM elements preserved (zero full-doc morph), text updated, box stays open
     expect(container.querySelector('strong')).toBe(strongEl)

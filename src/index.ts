@@ -247,7 +247,6 @@ export { RenderTree, type RenderNode, type RenderVariant } from './RenderPipelin
 export { reconcileVisualDOMToBBCode, computeTextDelta, type SurgicalEdit as QuasarSurgicalEdit, type ReconcileResult, type ReconcileRoute, type ReconcileFullReason, type ReconcileCounts, type ReconcileOptions } from './Reconciler/SurgicalReconciler'
 export { sourceOffsetOfDomPoint, exactSourceOffset, domPointOfSourceOffset, revealLine, textOffsetOfSource, sourceOffsetOfText, REVEALED_LINE_ATTR } from './Reconciler/CanvasPositions'
 export { CanvasHistory, type HistoryStep } from './Reconciler/CanvasHistory'
-export { CanvasDocument, OwnedCanvasHost, spanOf, changeBetween, type CanvasHost, type CanvasSnapshot, type CanvasModel, type CanvasDocumentOptions, type ShowOptions } from './Reconciler/CanvasDocument'
 
 // ── Lightbulb Engine (fixes, refactorings, fix-all, host) ──
 //
@@ -555,7 +554,8 @@ export type {
   BackendEventListener,
   BackendTransactionOutcome,
 } from './VNext/backendContract'
-export type { OccurrenceId, RevisionId } from './VNext/contracts'
+export type { OccurrenceId, RevisionId, DialectConfig, Utf16Edit, Utf16Span, Utf16Offset } from './VNext/contracts'
+export { OsuPreviewTree, type OsuPreviewTreeOptions, type OsuPreviewUpdateStats } from './Osu/OsuPreviewTree'
 export { VNextSyntaxBackend } from './VNext/VNextSyntaxBackend'
 export { VNextDocumentStore } from './VNext/VNextDocumentStore'
 export {
@@ -724,6 +724,19 @@ export {
   moveTopLevelBlockRevision,
   VNextCommandRegistry,
   createDefaultVNextCommandRegistry,
+  VNEXT_NBSP,
+  inRawVNext,
+  collapsesVNext,
+  collapsesBeforeVNext,
+  isBlockContentVNext,
+  insertLineBreakVNext,
+  joinBackwardVNext,
+  joinForwardVNext,
+  deleteSelectionVNext,
+  deleteRangeVNext,
+  insertContentVNext,
+  replaceWithLineBreakVNext,
+  insertTypedTextVNext,
   type VNextNodeView,
   type VNextAttrFormatTag,
   type InsertContentOptions,
