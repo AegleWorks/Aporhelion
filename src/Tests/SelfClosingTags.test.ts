@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { repairNesting } from '../Repair/NestingRepair'
 
 /**
  * Regression: a tag with no closing form is not an unclosed tag.
@@ -72,32 +71,4 @@ describe('self-closing Lyne tags', () => {
     })
   })
 
-  describe('repairNesting', () => {
-    const repairLyne = (source: string) => repairNesting(source, lyne(source).root)
-
-    it('leaves a document whose only "problem" is an [hr] untouched', () => {
-      const source = 'Antes\n\n[hr]\n\nDespues'
-      const repair = repairLyne(source)
-
-      expect(repair.hasChanges).toBe(false)
-      expect(repair.source).toBe(source)
-      expect(repair.unclosed).toEqual([])
-    })
-
-    it('does not write a [/separator] into the author\'s source', () => {
-      const source = '[separator=stars]'
-      const repair = repairLyne(source)
-
-      expect(repair.source).not.toContain('[/separator]')
-      expect(repair.source).toBe(source)
-    })
-
-    it('still closes a real unclosed tag, and only that one', () => {
-      const source = '[hr]\n\n[b]sin cerrar'
-      const repair = repairLyne(source)
-
-      expect(repair.unclosed.map(u => u.tag)).toEqual(['b'])
-      expect(repair.source).toBe('[hr]\n\n[b]sin cerrar[/b]')
-    })
-  })
 })

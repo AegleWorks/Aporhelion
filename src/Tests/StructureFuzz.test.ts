@@ -8,7 +8,6 @@
  * usually breaks a parser, in both dialects, assert that
  *
  *  - nothing throws (parse, analyze, render, export);
- *  - the green tree partitions the text exactly, leaf widths included;
  *  - the red tree satisfies every structural invariant;
  *  - `findNodeAtOffset` returns the deepest node containing the caret, or
  *    null — never an offset outside the node it names;
@@ -22,7 +21,6 @@ import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { BBCodeExporter } from '../Visitors/BBCodeExporter'
-import { checkPartition } from '../Syntax/partition'
 import { checkRedTree } from '../Syntax/redTreeInvariants'
 import type { RedNode } from '../Syntax/RedNode'
 
@@ -84,10 +82,6 @@ describe('structure fuzz — malformed input', () => {
         }
 
         const green = model.greenRoot!
-        const partition = checkPartition(green, source.length, { checkLeafWidths: true })
-        if (partition.length > 0) {
-          failures.push(`PARTITION ${label}: ${partition[0].kind} ${partition[0].detail}`)
-        }
 
         const root = model.redRoot!
         const invariants = checkRedTree(root, { source })

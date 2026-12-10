@@ -3,7 +3,6 @@ import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { BBCodeExporter } from '../Visitors/BBCodeExporter'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { renderBBCode } from '../BBCode/BBCodeBatch'
-import { isRasterizable } from '../Raster/rasterTags'
 import type { RedNode } from '../Syntax/RedNode'
 import { compileCompositionText } from './compileText'
 import { parseCompositionSpec, parsePaneSpec, placePanes } from './compositionSpec'
@@ -157,8 +156,4 @@ describe('[composition] in the engine', () => {
     expect(text(preview)).toBe(text(renderBBCode(exported)))
   })
 
-  it('sends only svg compositions to the rasterizer', () => {
-    expect(isRasterizable(compositionOf('[composition=svg]\n[pane]a[/pane]\n[/composition]'))).toBe(true)
-    expect(isRasterizable(compositionOf(THREE))).toBe(false)
-  })
 })

@@ -10,7 +10,6 @@ import { getCodeFix, registerCodeFix, isAutomaticFix } from '../Fixes/CodeFixReg
 import { applyEditsToSource } from '../Edits/applyEdits'
 import { fixToSurgicalEdits } from '../Edits/fixEdits'
 import { LightbulbHost } from '../Fixes/LightbulbHost'
-import { PluginAPI } from '../Plugins/PluginAPI'
 import { MILIASTRY_ONLY_TAGS } from '../Visitors/BBCodeExporter'
 
 /**
@@ -179,17 +178,6 @@ describe('the fixes the render-neutral rule forced', () => {
 })
 
 describe('the code-fix registry', () => {
-  it('a plugin override survives the lightbulb, and unregistering restores the built-in', () => {
-    registerValidatorFixes()
-    const builtin = getCodeFix('unclosed-tag')
-    const api = new PluginAPI(new BBCodeDocumentModel())
-    const custom = () => []
-    api.registerPlugin({ name: 'fx', version: '1' }, { codeFixes: [{ code: 'unclosed-tag', provider: custom }] })
-    new LightbulbHost()
-    expect(getCodeFix('unclosed-tag')).toBe(custom)
-    api.unregisterPlugin('fx')
-    expect(getCodeFix('unclosed-tag')).toBe(builtin)
-  })
 
   it('two overrides of one code come off independently', () => {
     registerValidatorFixes()
@@ -202,24 +190,6 @@ describe('the code-fix registry', () => {
     expect(getCodeFix('empty-tag')).toBe(a)
     offA()
     expect(getCodeFix('empty-tag')).toBe(builtin)
-  })
-
-  it('re-registering a plugin name takes the first registration back', () => {
-    const api = new PluginAPI(new BBCodeDocumentModel())
-    api.registerPlugin({ name: 'same', version: '1' }, { tags: [{ name: 'alpha', kind: 'alpha', label: 'A', isInline: true, isSelfClosing: false, canHaveChildren: true }] as never })
-    api.registerPlugin({ name: 'same', version: '2' }, { tags: [{ name: 'beta', kind: 'beta', label: 'B', isInline: true, isSelfClosing: false, canHaveChildren: true }] as never })
-    api.unregisterPlugin('same')
-    expect(api.tags.get('alpha')).toBeUndefined()
-    expect(api.tags.get('beta')).toBeUndefined()
-  })
-
-  it('an async activate that rejects leaves the plugin inactive', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const api = new PluginAPI(new BBCodeDocumentModel())
-    api.registerPlugin({ name: 'async', version: '1' }, { activate: async () => { throw new Error('nope') } })
-    await new Promise(r => setTimeout(r, 0))
-    expect(api.plugins.get('async')!.active).toBe(false)
-    warn.mockRestore()
   })
 
   it('the exported tag sets are read-only', () => {

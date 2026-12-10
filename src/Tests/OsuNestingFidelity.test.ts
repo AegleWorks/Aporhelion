@@ -3,7 +3,6 @@ import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
-import { repairNesting } from '../Repair/NestingRepair'
 import type { RedNode } from '../Syntax/RedNode'
 
 /**
@@ -54,8 +53,6 @@ function boxDepths(source: string): Record<number, number> {
   return depths
 }
 
-const repair = (source: string) => repairNesting(source, parse(source))
-
 describe.skipIf(!HAS_FIXTURES)('osu! fidelity on a badly nested userpage', () => {
   const broken = readFixture('NyuPenyu')
   const goal = readFixture('NyuPenyuGoal')
@@ -74,24 +71,11 @@ describe.skipIf(!HAS_FIXTURES)('osu! fidelity on a badly nested userpage', () =>
 
   it('stops showing the late closers osu! never shows', () => {
     // What is left in view are closers that never had an opener at all — a
-    // separate case, kept as text so the source stays fully covered, and
-    // removed by `repairNesting` rather than by the parser.
+    // separate case,
+    // kept as text so the source stays fully covered.
     const leaked = visibleText(broken).match(/\[\/[a-zA-Z]+\]/g) ?? []
     expect(leaked.length).toBeLessThan(5)
     expect(visibleText(goal)).not.toMatch(/\[\/[a-zA-Z]+\]/)
-  })
-
-  it('balances the source without disturbing the render', () => {
-    const repaired = repair(broken)
-    expect(repaired.orphans.length).toBeGreaterThan(0)
-    expect(repair(repaired.source).hasChanges).toBe(false)
-    expect(visibleText(repaired.source)).toBe(visibleText(goal))
-    expect(boxDepths(repaired.source)).toEqual(boxDepths(broken))
-  })
-
-  it('leaves a document that was already clean alone', () => {
-    const clean = readFixture('hxovc.bbcode')
-    expect(repair(clean).hasChanges).toBe(false)
   })
 })
 

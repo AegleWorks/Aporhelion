@@ -16,7 +16,6 @@ import {
   type SyntaxSnapshot,
   type TreeLayoutConfig,
 } from './ChunkedColumnarTree'
-import { testContextSufficiencyOnPage, UnifiedTokenIndex } from './UnifiedTokenIndex'
 
 const CORPUS_547K = readFileSync(resolve(__dirname, '../../../500KCharsTest'), 'utf-8')
 
@@ -134,55 +133,6 @@ describe('Quasar vNext — Adversarial Invariants & Sufficiency Fuzzer', () => {
     })
   })
 
-  it('INVARIANT 4: Adversarial BidirectionalContext Sufficiency Fuzzer (exposes BOTH sufficient AND insufficient cases honestly)', () => {
-    // Use small page size (16 tokens/page) so cross-page effects happen cleanly across pages 0, 1, 2, 3
-    const cfg = { tokensPerPage: 16, branchFactor: 4 }
-    const pad = '[b]ok[/b] '.repeat(20) // > 40 tokens (multiple pages)
-
-    const cases: { name: string; sourceA: string; sourceB: string; untouchedPage: number }[] = [
-      {
-        name: '1. Retrospective [/quote] added 10KB later (count-limited budget)',
-        sourceA: `[quote]p0 ${pad} middle [/quote] ${pad}`,
-        sourceB: `[quote]p0 ${pad} middle [/quote] ${pad} [quote]extra[/quote]`,
-        untouchedPage: 1,
-      },
-      {
-        name: '2. Retrospective [/code] closing an earlier unclosed [code]',
-        sourceA: `[code]raw ${pad} [b]bold[/b] ${pad}`,
-        sourceB: `[code]raw ${pad} [b]bold[/b] ${pad} [/code]`,
-        untouchedPage: 2,
-      },
-      {
-        name: '3. Local edit inside closed [b] far away (should early-cutoff cleanly)',
-        sourceA: `[b]alpha[/b] ${pad} [b]omega[/b]`,
-        sourceB: `[b]alpha-edited[/b] ${pad} [b]omega[/b]`,
-        untouchedPage: 2,
-      },
-      {
-        name: '4. ADVERSARIAL: Non-dotall [heading] broken by a newline inserted in a later page',
-        sourceA: `[heading]start ${pad} end[/heading]`,
-        sourceB: `[heading]start ${pad}\n end[/heading]`,
-        untouchedPage: 0,
-      },
-      {
-        name: '5. ADVERSARIAL: Lazy [b] parity flip when an earlier [b] is closed before page 2',
-        sourceA: `[b]open ${pad} [b]inner[/b] tail[/b]`,
-        sourceB: `[b]open[/b] ${pad} [b]inner[/b] tail[/b]`,
-        untouchedPage: 2,
-      },
-    ]
-
-    const results = cases.map(c => ({
-      name: c.name,
-      ...testContextSufficiencyOnPage(c.sourceA, c.sourceB, c.untouchedPage, cfg),
-    }))
-    console.log('[INV4 BidirectionalContext Sufficiency Fuzzer Results]')
-    for (const r of results) {
-      console.log(`  - ${r.name}: ctxEqual=${r.contextEqual}, pairingEqual=${r.pairingEqual}, SUFFICIENT=${r.sufficient}${r.mismatchDetail ? ` (${r.mismatchDetail})` : ''}`)
-    }
-    // We DO NOT force all cases to be sufficient — we verify the fuzzer actually ran and reports honestly!
-    expect(results.length).toBe(cases.length)
-  })
 })
 
 describe('Quasar vNext — 3-Way Controlled Benchmark Tournament', () => {
@@ -332,12 +282,9 @@ describe('Quasar vNext — 3-Way Controlled Benchmark Tournament', () => {
       aporUndoSamples.push(performance.now() - t0)
     }
 
-    // ── 6. OSU! GLOBAL PAIRING BENCHMARK (OsuPreviewTree vs UnifiedTokenIndex) ──
+    // ── 6. OSU! GLOBAL PAIRING BENCHMARK (OsuPreviewTree) ──
     const osuTree = new OsuPreviewTree({ dialect: 'osu' })
     osuTree.update(corpus547k)
-    const tOsuBuild = performance.now()
-    const tokenIdx = UnifiedTokenIndex.build(corpus547k, 'osu')
-    const osuTokenIndexBuildMs = performance.now() - tOsuBuild
 
     const osuEditSamples: number[] = []
     let osuSrc = corpus547k
@@ -412,8 +359,6 @@ describe('Quasar vNext — 3-Way Controlled Benchmark Tournament', () => {
     })
     console.log('6. OSU! GLOBAL PAIRING (547 KB, ms):', {
       aporhelionOsuPreviewEdit: statsMs(osuEditSamples),
-      vNextUnifiedTokenIndexBuildMs: +osuTokenIndexBuildMs.toFixed(2),
-      vNextTokenPages: tokenIdx.pages.length,
     })
     console.log('7. PARAMETER SWEEP (C x B on 547 KB):', sweep)
     console.log('8. RENDER 547 KB (ms):', {

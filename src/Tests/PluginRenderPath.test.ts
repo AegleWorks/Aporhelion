@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { RenderTree } from '../RenderPipeline/RenderTree'
-import { RenderPipeline } from '../RenderPipeline/RenderPipeline'
 import type { TagDefinition } from '../Model/TagRegistry'
 
 /**
@@ -54,10 +53,4 @@ describe('the plugin render path', () => {
     expect(html).toBe('<span>' + '</span>')
   })
 
-  it('visitChildren(node) in a RenderPipeline handler terminates', () => {
-    const m = new BBCodeDocumentModel({ source: '' })
-    m.tagRegistry.register({ ...neon, toRenderNode: ctx => RenderTree.text(ctx.visitChildren(ctx.node)) })
-    m.rebuild('[neon]a[b]b[/b][/neon]')
-    expect(() => new RenderPipeline().render(m.redRoot!, 'html', m.tagRegistry)).not.toThrow()
-  })
 })

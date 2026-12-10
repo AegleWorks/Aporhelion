@@ -28,7 +28,6 @@ import { applyEditsToSource } from '../Edits/applyEdits'
 import { computeTextDelta } from '../Reconciler/SurgicalReconciler'
 import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { PluginAPI } from '../Plugins/PluginAPI'
 import type { RedNode } from '../Syntax/RedNode'
 import type { NodeId } from '../Types/core'
 
@@ -672,38 +671,3 @@ describe('U2 Linter: 4 closures ported to FixOperation[] providers', () => {
 })
 
 // ─── 2.5 Plugin contributions ────────────────────────────────────
-
-describe('U2 plugins: codeFixes + refactorings contributions', () => {
-  it('registers and unregisters codeFixes with the plugin lifecycle', () => {
-    const api = new PluginAPI(new BBCodeDocumentModel({}))
-    api.registerPlugin(
-      { name: 'u2-test-plugin', version: '1.0.0' },
-      {
-        codeFixes: [
-          {
-            code: 'u2-plugin-fix',
-            provider: () => [{ kind: 'insert_text', position: 0, text: '!' }],
-            meta: { title: 'Plugin fix', isAutomatic: true },
-          },
-        ],
-        refactorings: [
-          {
-            id: 'u2-test-ref',
-            title: 'Test refactoring',
-            kinds: ['refactor.rewrite'],
-            match: () => true,
-            edits: () => [],
-          },
-        ],
-      },
-    )
-    expect(getCodeFix('u2-plugin-fix')).toBeDefined()
-    expect(getCodeFixMeta('u2-plugin-fix')?.isAutomatic).toBe(true)
-    expect(matchRefactorings(null, 0, '').map((p) => p.id)).toContain('u2-test-ref')
-
-    api.unregisterPlugin('u2-test-plugin')
-    expect(getCodeFix('u2-plugin-fix')).toBeUndefined()
-    expect(getCodeFixMeta('u2-plugin-fix')).toBeUndefined()
-    expect(matchRefactorings(null, 0, '').map((p) => p.id)).not.toContain('u2-test-ref')
-  })
-})

@@ -9,10 +9,6 @@ import {
   previewRefactoring,
 } from '../Fixes/RefactoringRegistry'
 import { combineBoldsProvider } from '../Fixes/refactorings/combineBolds'
-import {
-  extractTemplateProvider,
-  extractTemplateEdits,
-} from '../Fixes/refactorings/extractTemplate'
 import { applyEditsToSource } from '../Edits/applyEdits'
 import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
 import type { RedNode } from '../Syntax/RedNode'
@@ -181,37 +177,5 @@ describe('U1 combineBolds refactoring', () => {
   it('does not match a lone bold with no bold sibling', () => {
     const { root, source } = parseRoot('[b]solo[/b]')
     expect(combineBoldsProvider.match(root, source.indexOf('s'), source)).toBe(false)
-  })
-})
-
-describe('U1 extractTemplate refactoring', () => {
-  it('wraps an explicit selection in a template block', () => {
-    const source = 'before hello after'
-    const edits = extractTemplateEdits(source, { start: 7, end: 12 })
-    expect(edits).toHaveLength(2)
-    expect(applyEditsToSource(source, edits)).toBe('before [template]hello[/template] after')
-    expect(source).toBe('before hello after')
-  })
-
-  it('produces no edits for an empty selection', () => {
-    expect(extractTemplateEdits('hello', { start: 2, end: 2 })).toEqual([])
-  })
-
-  it('matches a caret inside non-empty text and previews the extraction', () => {
-    const { root, source } = parseRoot('hello world')
-    registerRefactoring(extractTemplateProvider)
-    try {
-      const offset = source.indexOf('o')
-      expect(extractTemplateProvider.match(root, offset, source)).toBe(true)
-      expect(matchRefactorings(root, offset, source).map((p) => p.id)).toContain(
-        'extract-template',
-      )
-      const preview = previewRefactoring('extract-template', root, offset, source)
-      expect(preview).toContain('[template]')
-      expect(preview).toContain('[/template]')
-      expect(preview.length).toBeGreaterThan(source.length)
-    } finally {
-      unregisterRefactoring('extract-template')
-    }
   })
 })

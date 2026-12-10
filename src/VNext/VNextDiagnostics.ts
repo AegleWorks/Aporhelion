@@ -20,7 +20,7 @@ import { extractSourceAttrText } from './SyntaxCursor'
 import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
 import type { VNextPluginRegistry } from './VNextPlugins'
 
-export type VNextDiagnosticSeverity = 'error' | 'warning' | 'info'
+export type VNextDiagnosticSeverity = 'error' | 'warning' | 'info' | 'hint'
 export type DiagnosticRuleTier = 'local' | 'contextual' | 'global'
 
 export interface VNextDiagnostic {
@@ -234,7 +234,7 @@ export class VNextDiagnosticsOverlay {
       // (unclosed-tag & crossed-tags are collected once per chunk/container and paired in Tier 3)
       // 3. empty-tag (store chunk-relative offsets in data so localCache stays valid across baseOff shifts!)
       if (EMPTY_CHECK_KINDS.has(kind) && leading > 0 && width === leading + trailing) {
-        target.push({ code: 'empty-tag', tier: 'local', severity: 'info', message: `Empty [${kind}] tag has no visible content`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind, data: { __relRange: { start: relStart, end: relStart + width } } })
+        target.push({ code: 'empty-tag', tier: 'local', severity: 'hint', message: `Empty [${kind}] tag has no visible content`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind, data: { __relRange: { start: relStart, end: relStart + width } } })
       }
       // 4. deprecated-tag ([strike], [colour]) with chunk-relative Fix-All offsets
       if (leading >= 8 && (kind === 'strikethrough' || kind === 'color')) {

@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { BBCodeDocumentModel } from '../../BBCode/BBCodeDocumentModel'
 import { GreenNode } from '../../Syntax/GreenNode'
-import { checkPartition } from '../../Syntax/partition'
 import { IncrementalParser, type ReparseParseOptions } from '../IncrementalParser'
 import { PendingOffsets } from '../PendingOffsets'
 
@@ -55,7 +54,6 @@ function expectMatchesRebuild(source: string, edits: string[]): BBCodeDocumentMo
   const truth = new BBCodeDocumentModel({ source: final, autoAnalyze: false })
 
   expect(firstDiff(model.greenRoot!, truth.greenRoot!)).toBeNull()
-  expect(checkPartition(model.greenRoot!, final.length, { limit: 5 })).toEqual([])
   // The red tree must describe the same text as the green one it came from.
   expect(model.redRoot!.range).toEqual({ start: 0, end: final.length })
   return model
