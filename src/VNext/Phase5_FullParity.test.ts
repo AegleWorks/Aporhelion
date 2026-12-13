@@ -2,10 +2,6 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { parseFlatBBCode } from '../Syntax/FlatArena'
-import { BBCodeExporter } from '../Visitors/BBCodeExporter'
-import { HTMLRenderer } from '../Visitors/HTMLRenderer'
 import { EXPERIMENTAL_REFERENCE_LAYOUT, type DialectConfig } from './contracts'
 import { createDocumentRevision } from './DocumentRevision'
 import { assertRevisionInvariants, captureRevisionGuard, checkRevisionIsolation } from './invariants'
@@ -141,7 +137,7 @@ describe('Phase 5 — Full Parity Overlays, Importers, Plugins & Tier-2 Equivale
     assertRevisionInvariants(importMilHibriToVNext(hibriBB))
   })
 
-  it('4. Migrated FlatSyntaxArena query views on 547 KB (0 raw-string re-parsing vs FlatSyntaxArena)', () => {
+  it('4. queries outline, sections, colors and stats on one 547 KB revision', () => {
     const store = VNextDocumentStore.open(CORPUS_547K, undefined, EXPERIMENTAL_REFERENCE_LAYOUT)
 
     const tVQueries = performance.now()
@@ -151,23 +147,16 @@ describe('Phase 5 — Full Parity Overlays, Importers, Plugins & Tier-2 Equivale
     const stats = extractDocumentStatsView(store.current)
     const vQueriesMs = performance.now() - tVQueries
 
-    // Compare against FlatSyntaxArena re-parsing raw string from scratch
-    const tFlat = performance.now()
-    const flat = parseFlatBBCode(CORPUS_547K)
-    const flatMs = performance.now() - tFlat
-
     expect(outline.length).toBeGreaterThan(0)
     expect(sections.length).toBeGreaterThan(0)
     expect(colors.length).toBeGreaterThan(1000)
     expect(stats.nodeCount).toBe(store.current.syntax.nodeCount)
-    expect(flat.count).toBeGreaterThan(1000)
 
-    console.log('\n[Phase 5 Migrated FlatSyntaxArena Consumers on 547 KB]', {
+    console.log('\n[Phase 5 revision queries on 547 KB]', {
       vNext_all4QueriesOnCanonicalRevisionMs: +vQueriesMs.toFixed(2),
       outlineCount: outline.length,
       sectionCount: sections.length,
       colorSpanCount: colors.length,
-      flatSyntaxArena_reparseOnlyMs: +flatMs.toFixed(2),
     })
   })
 
@@ -212,64 +201,4 @@ describe('Phase 5 — Full Parity Overlays, Importers, Plugins & Tier-2 Equivale
     })
   })
 
-  it('6. True Tier-2 Equivalent Benchmark on 547 KB (Parse + Diagnostics + Full Rich Render + Export): vNext vs Aporhelion', () => {
-    // vNext Tier-2 full engine
-    const tV0 = performance.now()
-    const vStore = VNextDocumentStore.open(CORPUS_547K, { dialect: 'miliastry', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1 }, EXPERIMENTAL_REFERENCE_LAYOUT)
-    const vOpenMs = performance.now() - tV0
-
-    const primaryTokens = (name: string) => (name === 'primary' ? '#ff66aa' : undefined)
-    const tVDiag = performance.now()
-    const vDiag = vStore.diagnostics({ tokens: primaryTokens, tokenVersion: 1 })
-    const vDiagMs = performance.now() - tVDiag
-
-    const tVRender = performance.now()
-    const vHtml = vStore.renderHtml({ tokens: primaryTokens })
-    const vRenderMs = performance.now() - tVRender
-
-    const tVExp = performance.now()
-    const vExp = vStore.exportBBCode()
-    const vExpMs = performance.now() - tVExp
-
-    // Aporhelion Tier-2 reference (parse + SemanticAnalyzer + HTMLRenderer + BBCodeExporter)
-    const tA0 = performance.now()
-    const aModel = new BBCodeDocumentModel({ source: CORPUS_547K, dialect: 'miliastry', nativeSyntax: true, autoAnalyze: false })
-    const aOpenMs = performance.now() - tA0
-
-    const tADiag = performance.now()
-    const aDiag = aModel.analyze()
-    const aDiagMs = performance.now() - tADiag
-
-    const tARender = performance.now()
-    const aHtml = new HTMLRenderer({ dialect: 'miliastry', idMode: 'none', tokens: primaryTokens }).render(aModel.root!, aModel.sourceReader)
-    const aRenderMs = performance.now() - tARender
-
-    const tAExp = performance.now()
-    const aExp = new BBCodeExporter(undefined, 'miliastry').export(aModel.root!, { target: 'miliastry' })
-    const aExpMs = performance.now() - tAExp
-
-    expect(vExp).toBe(CORPUS_547K)
-    expect(aExp.length).toBeGreaterThan(100_000)
-
-    console.log('\n================ PHASE 5 TIER-2 EQUIVALENT BENCHMARK (547 KB) ================')
-    console.log('Quasar vNext (Tier 2 — Parse + DiagnosticsOverlay + Full VNextRenderer + Export):', {
-      openMs: +vOpenMs.toFixed(2),
-      diagnosticsMs: +vDiagMs.toFixed(2),
-      diagnosticsCount: vDiag.diagnostics.length,
-      renderMs: +vRenderMs.toFixed(2),
-      htmlLen: vHtml.length,
-      exportMs: +vExpMs.toFixed(2),
-      totalTier2Ms: +(vOpenMs + vDiagMs + vRenderMs + vExpMs).toFixed(2),
-    })
-    console.log('Aporhelion Current (Tier 2 — Parse + SemanticAnalyzer + HTMLRenderer + Export):', {
-      openMs: +aOpenMs.toFixed(2),
-      diagnosticsMs: +aDiagMs.toFixed(2),
-      diagnosticsCount: aDiag.diagnostics.items.length,
-      renderMs: +aRenderMs.toFixed(2),
-      htmlLen: aHtml.length,
-      exportMs: +aExpMs.toFixed(2),
-      totalTier2Ms: +(aOpenMs + aDiagMs + aRenderMs + aExpMs).toFixed(2),
-    })
-    console.log('==============================================================================\n')
-  }, 60_000)
 })

@@ -1,25 +1,24 @@
+import { MAX_NESTING_DEPTH } from '../BBCode/tagKinds'
 import { describe, it, expect } from 'vitest'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { HTMLRenderer } from '../Visitors/HTMLRenderer'
-import { MarkdownExporter } from '../Visitors/MarkdownExporter'
-import { MarkdownDocumentModel } from '../Markdown/MarkdownDocumentModel'
+import { VNextDiagnosticsOverlay } from '../VNext/VNextDiagnostics'
+import { renderVNextSourceHtml } from '../VNext/VNextRenderer'
+import { getVNextRootView } from '../VNext/VNextCommands'
+import { exportVNextMarkdown } from '../VNext/VNextOutputs'
 import { convertMarkdownToOsu } from '../Markdown/MarkdownToOsu'
-import { exportPortableMarkdown } from '../Visitors/PortableMarkdownExporter'
+import { exportVNextPortableMarkdown } from '../Visitors/PortableMarkdownExporter'
+import { createDocumentRevision } from '../VNext/DocumentRevision'
 
-const osuModel = (source: string) =>
-  new BBCodeDocumentModel({ source, dialect: 'osu', incremental: false, autoAnalyze: false })
+const osuRevision = (source: string) =>
+  createDocumentRevision(source, { dialect: 'osu', pairing: 'osu', strictMode: false, tagRegistryVersion: 1 })
 const bb = (md: string) => convertMarkdownToOsu(md).bbcode
 const lossKinds = (md: string) => convertMarkdownToOsu(md).losses.map((l) => l.kind)
-const render = (source: string) =>
-  new HTMLRenderer({ dialect: 'osu', theme: 'osu' }).render(
-    new BBCodeDocumentModel({ source, dialect: 'osu', pairing: 'osu', incremental: false, autoAnalyze: false }).redRoot!,
-  )
-const portable = (source: string) => exportPortableMarkdown(osuModel(source).redRoot!)
-const errors = (source: string) => {
-  const model = osuModel(source)
-  if (!model.redRoot) return []
-  return model.analyze().diagnostics.items.filter((d) => d.severity === 'error')
-}
+const render = (source: string) => renderVNextSourceHtml(source, { dialect: 'osu', pairing: 'osu' })
+const portable = (source: string) =>
+  exportVNextPortableMarkdown(createDocumentRevision(source, {
+    dialect: 'osu', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1,
+  }))
+const diagnostics = (source: string) => new VNextDiagnosticsOverlay().analyze(osuRevision(source)).diagnostics
+const errors = (source: string) => diagnostics(source).filter(d => d.severity === 'error')
 
 /** Visible blank lines between two pieces of text, as osu! renders them. */
 function blankBetween(html: string, a: string, b: string): number {
@@ -135,7 +134,7 @@ describe('Markdown -> osu!: inline and blocks', () => {
     const r = convertMarkdownToOsu('write \\[b\\]x\\[/b\\] literally')
     expect(r.bbcode).toBe(`write [${'​'}b]x[${'​'}/b] literally`)
     expect(r.losses.map((l) => l.kind)).toEqual(['bbcode-literal'])
-    expect(osuModel(r.bbcode).redRoot!.children.some((c) => c.kind === 'bold')).toBe(false)
+    expect(getVNextRootView(osuRevision(r.bbcode).syntax).children().some((c) => c.kindName === 'bold')).toBe(false)
   })
 
   it('reports footnotes, comments, front matter and list starts', () => {
@@ -167,7 +166,8 @@ describe('Markdown -> osu!: inline and blocks', () => {
       expect(errors(r.bbcode)).toEqual([])
     }
     const deep = convertMarkdownToOsu('> '.repeat(300) + 'x').bbcode
-    expect(osuModel(deep).analyze().diagnostics.items.some((d) => d.code === 'nesting-too-deep')).toBe(false)
+    expect(deep.match(/\[quote\]/g)?.length).toBeLessThan(MAX_NESTING_DEPTH)
+    expect(errors(deep)).toEqual([])
   })
 })
 
@@ -387,10 +387,9 @@ describe('round trip', () => {
   })
 })
 
-describe('MarkdownExporter youtube', () => {
+describe('exportVNextMarkdown youtube', () => {
   it('keeps the video id', () => {
-    const model = osuModel('[youtube]dQw4w9WgXcQ[/youtube]')
-    expect(new MarkdownExporter().export(model.redRoot!)).toBe('[🎥 YouTube Video](https://youtube.com/watch?v=dQw4w9WgXcQ)')
-    expect(MarkdownDocumentModel).toBeDefined()
+    const revision = createDocumentRevision('[youtube]dQw4w9WgXcQ[/youtube]')
+    expect(exportVNextMarkdown(revision)).toBe('[🎥 YouTube Video](https://youtube.com/watch?v=dQw4w9WgXcQ)')
   })
 })

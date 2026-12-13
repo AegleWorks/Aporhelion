@@ -17,139 +17,6 @@ import type {
   Utf16Offset,
 } from './contracts'
 
-export type EngineBackendKind = 'aporhelion' | 'vnext'
-
-/**
- * Single authoritative resolver for engine backend selection.
- *
- * Precedence:
- *  1. Explicit URL query override (`?engineBackend=vnext|aporhelion`) — instant rollback.
- *  2. Explicit `localStorage.getItem('miliastry.engineBackend')` override.
- *  3. Explicit `process.env.QUASAR_TEST_BACKEND` (`vnext` | `aporhelion`).
- *  4. Default across development, beta, production, and test → `'vnext'`.
- */
-export function resolveConfiguredEngineBackend(): EngineBackendKind {
-  if (typeof window !== 'undefined') {
-    try {
-      const param = new URLSearchParams(window.location.search).get('engineBackend')
-      if (param === 'vnext') return 'vnext'
-      if (param === 'aporhelion') return 'aporhelion'
-    } catch { /* ignore */ }
-    try {
-      const stored = window.localStorage?.getItem('miliastry.engineBackend')
-      if (stored === 'vnext') return 'vnext'
-      if (stored === 'aporhelion') return 'aporhelion'
-    } catch { /* ignore */ }
-  }
-  if (typeof process !== 'undefined') {
-    if (process.env?.QUASAR_TEST_BACKEND === 'vnext') return 'vnext'
-    if (process.env?.QUASAR_TEST_BACKEND === 'aporhelion') return 'aporhelion'
-  }
-  return 'vnext'
-}
-
-const pendingEditFlushers = new Set<() => void>()
-
-/**
- * Register a synchronous flush callback for buffered UI edits (e.g. Folio's rAF
- * batch queue) so pending edits are consolidated to durable storage BEFORE any
- * backend rollback, reload, or pagehide transition.
- */
-export function registerPendingEditFlusher(flusher: () => void): () => void {
-  pendingEditFlushers.add(flusher)
-  return () => {
-    pendingEditFlushers.delete(flusher)
-  }
-}
-
-/**
- * Synchronously consolidate all registered pending edit buffers before a
- * backend rollback or page unload/reload.
- */
-export function flushPendingEditsBeforeTransition(): number {
-  let flushed = 0
-  for (const fn of [...pendingEditFlushers]) {
-    try {
-      fn()
-      flushed++
-    } catch {
-      // Never abort remaining flushers on a single surface error.
-    }
-  }
-  return flushed
-}
-
-let backendTransitionInProgress = false
-const transitionListeners = new Set<(inProgress: boolean) => void>()
-
-/** True while an explicit backend transition (flush -> durable save -> switch) is active. */
-export function isBackendTransitionInProgress(): boolean {
-  return backendTransitionInProgress
-}
-
-/** Subscribe to critical-section transition state so UI surfaces can block edits during save. */
-export function subscribeBackendTransition(listener: (inProgress: boolean) => void): () => void {
-  transitionListeners.add(listener)
-  return () => {
-    transitionListeners.delete(listener)
-  }
-}
-
-function setTransitionState(next: boolean): void {
-  backendTransitionInProgress = next
-  for (const l of [...transitionListeners]) {
-    try {
-      l(next)
-    } catch { /* ignore */ }
-  }
-}
-
-export interface SafeBackendTransitionOptions {
-  readonly targetBackend: EngineBackendKind
-  /** Persist active document durably (e.g. IndexedDB/file save). Returning `false` or throwing aborts transition. */
-  readonly saveDurable: () => Promise<boolean>
-  /** Perform target backend activation/reload ONLY after durable save is confirmed. */
-  readonly applyAndReload: (target: EngineBackendKind) => void | Promise<void>
-}
-
-export type SafeBackendTransitionResult =
-  | { readonly ok: true; readonly targetBackend: EngineBackendKind; readonly flushedBuffers: number }
-  | { readonly ok: false; readonly reason: 'already_in_progress' | 'save_failed'; readonly error?: unknown }
-
-/**
- * P0 Safe Explicit Backend Transition Protocol (Phase 6D.1B):
- *  1. Rejects re-entrant transitions and locks mutations (`isBackendTransitionInProgress() === true`).
- *  2. Consolidates all registered pending edit buffers synchronously (`flushPendingEditsBeforeTransition`).
- *  3. Awaits confirmed durable persistence (`saveDurable()`).
- *  4. If durable save fails or returns `false`, CANCELS the transition, unlocks mutations,
- *     and preserves the active document intact (never reloads or switches backend).
- *  5. Only on confirmed durable save, invokes `applyAndReload(targetBackend)`.
- */
-export async function executeSafeBackendTransition(
-  options: SafeBackendTransitionOptions,
-): Promise<SafeBackendTransitionResult> {
-  if (backendTransitionInProgress) {
-    return { ok: false, reason: 'already_in_progress' }
-  }
-  setTransitionState(true)
-  try {
-    const flushedBuffers = flushPendingEditsBeforeTransition()
-    let saved = false
-    try {
-      saved = await options.saveDurable()
-    } catch (error) {
-      return { ok: false, reason: 'save_failed', error }
-    }
-    if (!saved) {
-      return { ok: false, reason: 'save_failed' }
-    }
-    await options.applyAndReload(options.targetBackend)
-    return { ok: true, targetBackend: options.targetBackend, flushedBuffers }
-  } finally {
-    setTransitionState(false)
-  }
-}
-
 /** Opaque, immutable revision handle exposed by any backend. */
 export interface BackendSnapshotHandle {
   readonly revisionId: RevisionId
@@ -211,11 +78,10 @@ export type BackendTransactionOutcome =
   | { readonly ok: false; readonly snapshot: BackendSnapshotHandle; readonly error: Error }
 
 /**
- * Neutral authoritative syntax backend contract for BBCodeDocumentModel.
- * Exactly ONE implementation owns a document at runtime (`'aporhelion'` OR `'vnext'`).
+ * Read-only queries and edit transactions for the native syntax backend.
  */
 export interface DocumentSyntaxBackend {
-  readonly kind: EngineBackendKind
+  readonly kind: 'vnext'
   readonly current: BackendSnapshotHandle
   readonly isDisposed: boolean
 

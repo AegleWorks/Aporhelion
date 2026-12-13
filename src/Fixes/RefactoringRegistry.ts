@@ -7,8 +7,8 @@
  */
 
 import type { CodeActionKind } from '../Types/diagnostics'
-import type { RedNode } from '../Syntax/RedNode'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
+import type { SurgicalEdit } from '../Utils/textDiff'
 import { applyEditsToSource } from '../Edits/applyEdits'
 
 export interface RefactoringProvider {
@@ -19,9 +19,9 @@ export interface RefactoringProvider {
   /** LSP kinds this refactoring offers as */
   kinds: CodeActionKind[]
   /** Whether this refactoring applies at the offset */
-  match(node: RedNode | null, offset: number, source: string): boolean
+  match(node: VNextVisualNode | null, offset: number, source: string): boolean
   /** Source edits for the refactoring; MUST NOT mutate the document */
-  edits(node: RedNode | null, offset: number, source: string): SurgicalEdit[]
+  edits(node: VNextVisualNode | null, offset: number, source: string): SurgicalEdit[]
 }
 
 const providers = new Map<string, RefactoringProvider>()
@@ -40,7 +40,7 @@ export function getRefactoring(id: string): RefactoringProvider | undefined {
 
 /** Every registered provider whose `match` accepts this context. */
 export function matchRefactorings(
-  node: RedNode | null,
+  node: VNextVisualNode | null,
   offset: number,
   source: string,
 ): RefactoringProvider[] {
@@ -57,7 +57,7 @@ export function matchRefactorings(
  */
 export function previewRefactoring(
   providerOrId: RefactoringProvider | string,
-  node: RedNode | null,
+  node: VNextVisualNode | null,
   offset: number,
   source: string,
 ): string {

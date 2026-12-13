@@ -7,7 +7,7 @@
  * two cannot drift.
  */
 
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { SurgicalEdit } from '../Utils/textDiff'
 
 /**
  * Apply edits carrying ORIGINAL offsets, in one pass.

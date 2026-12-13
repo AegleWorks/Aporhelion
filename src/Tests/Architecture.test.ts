@@ -2,17 +2,6 @@ import { describe, it, expect } from 'vitest'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 
-/**
- * Layering, enforced: what gets PUBLISHED never depends on how things LOOK.
- *
- * The exporter used to build whole `HTMLRenderer`s to ask them which newlines
- * osu! swallows, so a change to the preview could change an export (it did).
- * Those answers now come from `Semantic/osu/OsuSemanticModel`, and this test
- * keeps the edge from coming back — directly or through any chain of value
- * imports (`import type` is erased at build time and does not count).
- * See docs/10-Semantic-Model-Plan.md.
- */
-
 const SRC = resolve(__dirname, '..')
 
 function importGraph(): Map<string, string[]> {
@@ -67,20 +56,31 @@ describe('architecture — publishing never depends on presentation', () => {
   const graph = importGraph()
 
   it.each([
-    'Visitors/BBCodeExporter.ts',
-    'Edits/Rules/flattenOsuNesting.ts',
-    'Semantic/osu/OsuSemanticModel.ts',
-    'Semantic/osu/OsuNewlines.ts',
-    'Semantic/osu/ResidentOsuNewlines.ts',
+    'VNext/VNextExporter.ts',
+    'VNext/VNextTransforms.ts',
     'Semantic/osu/newlineRules.ts',
     'Semantic/lines.ts',
-  ])('%s does not reach HTMLRenderer', (file) => {
-    expect(chain(graph, file, 'Visitors/HTMLRenderer.ts')).toBeNull()
+  ])('%s does not reach the preview renderer', (file) => {
+    expect(graph.has(join(SRC, file))).toBe(true)
+    expect(chain(graph, file, 'VNext/VNextRenderer.ts')).toBeNull()
   })
 
-  it('sees real edges (the check can fail)', () => {
-    for (const file of ['Visitors/HTMLRenderer.ts', 'Visitors/BBCodeExporter.ts']) {
-      expect(chain(graph, file, 'Semantic/osu/newlineRules.ts')).toContain('Semantic/osu/OsuNewlines.ts')
+  it('sees the renderer use the shared newline rules', () => {
+    expect(chain(graph, 'VNext/VNextRenderer.ts', 'Semantic/osu/newlineRules.ts'))
+      .toContain('Semantic/osu/newlineRules.ts')
+  })
+})
+
+describe('native SDK', () => {
+  it('keeps the old engine out of the public API', async () => {
+    const sdk = await import('../index')
+    expect(sdk.VNextSyntaxBackend).toBeDefined()
+    for (const name of [
+      'BBCodeDocumentModel', 'HTMLDocumentModel', 'HTMLRenderer', 'BBCodeExporter',
+      'GreenNode', 'RedNode', 'IncrementalParser', 'SurgicalReconciler',
+      'CanvasHistory', 'scanBBCode', 'createBBCodeScanner',
+    ]) {
+      expect(sdk).not.toHaveProperty(name)
     }
   })
 })

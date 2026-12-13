@@ -5,12 +5,12 @@
  * span the parser already rendered as bold, so the visible output is unchanged.
  */
 
-import type { RedNode } from '../../Syntax/RedNode'
-import type { SurgicalEdit } from '../../Reconciler/SurgicalReconciler'
+import type { VNextVisualNode } from '../../VNext/VNextVisualNode'
+import type { SurgicalEdit } from '../../Utils/textDiff'
 import type { RefactoringProvider } from '../RefactoringRegistry'
 
 /** Nearest ancestor (or self) of the given kind. */
-function closest(node: RedNode | null, kind: string): RedNode | null {
+function closest(node: VNextVisualNode | null, kind: string): VNextVisualNode | null {
   let current = node
   while (current) {
     if (current.kind === kind) return current
@@ -25,17 +25,18 @@ function closest(node: RedNode | null, kind: string): RedNode | null {
  * belongs to the render and merging would drop it.
  */
 function adjacentBoldPair(
-  node: RedNode | null,
+  node: VNextVisualNode | null,
   offset: number,
   source: string,
-): [first: RedNode, second: RedNode] | null {
-  const root = node?.root ?? node
+): [first: VNextVisualNode, second: VNextVisualNode] | null {
+  let root = node
+  while (root?.parent) root = root.parent
   const at = root?.findNodeAtOffset(offset) ?? node
   const bold = closest(at, 'bold')
   if (!bold) return null
 
   const candidates = [bold.previousSibling, bold.nextSibling].filter(
-    (s): s is RedNode => s !== null && s.kind === 'bold',
+    (s): s is VNextVisualNode => s !== null && s.kind === 'bold',
   )
   for (const other of candidates) {
     const [first, second] = other.range.end === bold.range.start ? [other, bold] : [bold, other]

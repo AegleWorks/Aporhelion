@@ -74,6 +74,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
   readonly byteLength: number
 
   readonly #buffer: ArrayBuffer
+  #checkedProseSlot = -1
   readonly #startDelta: Uint32Array
   readonly #width: Uint32Array
   readonly #leading: Uint32Array
@@ -206,6 +207,39 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     return cur
   }
 
+  /** A title edit can reparse a chunk without changing any of its nodes. */
+  reuseOpenerEditIds(previous: VNextSyntaxChunk, start: number, end: number): VNextSyntaxChunk {
+    if (this.rowCount !== previous.rowCount) return this
+    const delta = this.utf16Width - previous.utf16Width
+    let inOpener = false
+    for (let i = 0; i < this.rowCount; i++) {
+      const from = previous.startDelta(i)
+      const to = from + previous.width(i)
+      const edited = from < start && end < from + previous.leading(i)
+      if (edited) inOpener = true
+      if (this.kindId(i) !== previous.kindId(i) ||
+          this.parentDelta(i) !== previous.parentDelta(i) ||
+          this.startDelta(i) !== from + (from >= end ? delta : 0) ||
+          this.width(i) !== previous.width(i) + (from < start && to > end ? delta : 0) ||
+          this.leading(i) !== previous.leading(i) + (edited ? delta : 0) ||
+          this.trailing(i) !== previous.trailing(i)) return this
+    }
+    if (!inOpener) return this
+    return new VNextSyntaxChunk({
+      ...this,
+      occMin: previous.occMin,
+      occMax: previous.occMax,
+      occContiguous: previous.occContiguous,
+      occIds: previous.#occIds,
+      buffer: this.#buffer,
+      kindIds: this.#kindIds,
+      rootSlots: this.#rootSlots,
+      attrTexts: this.#attrTexts,
+      syntheticTexts: this.#syntheticTexts,
+      titleSubtrees: this.#titleSubtrees,
+    })
+  }
+
   /** Immutable CoW in-chunk text leaf patch preserving 100% of OccurrenceIds. */
   tryPatchTextLeaf(
     localStart: Utf16Offset,
@@ -215,11 +249,12 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     newSource: SourceReader,
     chunkBaseOffset: Utf16Offset,
     kinds: readonly string[],
+    probeStart = localStart,
   ): VNextSyntaxChunk | null {
     if (this.rowCount === 0) return null
     if (SYNTAX_CHAR_RE.test(insertText)) return null
 
-    const probeOff = localStart > 0 && localStart === this.utf16Width ? localStart - 1 : localStart
+    const probeOff = probeStart > 0 && probeStart === this.utf16Width ? probeStart - 1 : probeStart
     const slot = this.findSlotAtLocalOffset(probeOff)
     if (slot < 0 || this.#subtreeSize[slot] !== 1) return null
     if (kinds[this.#kindIds[slot]] !== 'text') return null
@@ -237,8 +272,15 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     }
 
     const absLeafStart = chunkBaseOffset + leafStart
-    const newLeafText = newSource.slice(absLeafStart, absLeafStart + leafWidth + delta)
-    if (RISKY_LEAF_RE.test(newLeafText)) return null
+    const absLeafEnd = absLeafStart + leafWidth + delta
+    // After a successful patch the entire leaf is known clean. A new match
+    // must touch the edit or cross a deletion seam. The longest marker in
+    // RISKY_LEAF_RE is "www.", so three characters on each side suffice.
+    const checked = this.#checkedProseSlot === slot
+    const at = chunkBaseOffset + localStart
+    const from = checked ? Math.max(absLeafStart, at - 3) : absLeafStart
+    const to = checked ? Math.min(absLeafEnd, at + insertText.length + 3) : absLeafEnd
+    if (RISKY_LEAF_RE.test(newSource.slice(from, to))) return null
 
     const nextBuf = this.#buffer.slice(0)
     const n = this.rowCount
@@ -253,7 +295,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     }
     for (let j = slot + 1; j < n; j++) nextStart[j] += delta
 
-    return new VNextSyntaxChunk({
+    const patched = new VNextSyntaxChunk({
       rowCount: this.rowCount,
       rootCount: this.rootCount,
       utf16Width: this.utf16Width + delta,
@@ -271,6 +313,8 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       syntheticTexts: this.#syntheticTexts,
       titleSubtrees: this.#titleSubtrees,
     })
+    patched.#checkedProseSlot = slot
+    return patched
   }
 
   /**

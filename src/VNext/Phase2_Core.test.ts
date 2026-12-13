@@ -2,8 +2,6 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import type { RedNode } from '../Syntax/RedNode'
 import { EXPERIMENTAL_REFERENCE_LAYOUT, type OccurrenceId } from './contracts'
 import {
   applyEditToRevision,
@@ -31,16 +29,6 @@ import {
 
 const CORPUS_547K = readFileSync(resolve(__dirname, '../../500KCharsTest'), 'utf-8')
 
-function collectRedPreorder(root: RedNode): { kind: string; start: number; end: number }[] {
-  const out: { kind: string; start: number; end: number }[] = []
-  const walk = (n: RedNode) => {
-    out.push({ kind: n.kind, start: n.range.start, end: n.range.end })
-    for (let i = 0; i < n.childCount; i++) walk(n.childAt(i)!)
-  }
-  walk(root)
-  return out
-}
-
 function collectVNextPreorder(rev: ReturnType<typeof createDocumentRevision>): { kind: string; start: number; end: number }[] {
   const out: { kind: string; start: number; end: number }[] = []
   walkPreorder(rev.syntax, (n) => out.push({ kind: n.kindName, start: n.utf16Start, end: n.utf16End }))
@@ -48,48 +36,6 @@ function collectVNextPreorder(rev: ReturnType<typeof createDocumentRevision>): {
 }
 
 describe('Phase 2 — Core SyntaxSnapshot & DocumentRevision Verification', () => {
-  it('1. Differential parity vs current Aporhelion RedNode tree (structure, spans, attrs, rich box titles)', () => {
-    const samples = [
-      '[b]Hello[/b] [color=#ff00aa]world[/color]\n[size=150]Big[/size]',
-      '[box=[b]Rich [color=#00ff00]Title[/color][/b]]\nBody [i]inside[/i]\n[/box]',
-      '[spoilerbox=[size=85]Spoiler[/size]][quote]Nested [url=https://osu.ppy.sh]link[/url][/quote][/spoilerbox]',
-      '[b][i]malformed [/b] [box=Unclosed[b]title]orphan[/size] [[[broken\nnext line',
-      '🌌 [b]Surrogate 🚀 pairs[/b] ✨\n[box=🌟Emoji🌟]content[/box]',
-    ]
-
-    for (const src of samples) {
-      const refModel = new BBCodeDocumentModel({ source: src, dialect: 'miliastry', nativeSyntax: true, autoAnalyze: false })
-      const vNextRev = createDocumentRevision(src)
-
-      // 1) All Phase 1 executable invariants hold
-      assertRevisionInvariants(vNextRev)
-
-      // 2) 100% lossless source fidelity (even on malformed BBCode & surrogate pairs!)
-      expect(reconstructSourceFromSnapshot(vNextRev.syntax, vNextRev.source)).toBe(src)
-
-      // 3) Structural preorder & UTF-16 span parity with current RedNode tree
-      const refNodes = collectRedPreorder(refModel.root!)
-      const vNextNodes = collectVNextPreorder(vNextRev)
-      expect(vNextNodes).toEqual(refNodes)
-    }
-
-    // Verify rich box title subtree & attribute extraction explicitly
-    const richSrc = '[box=[b]Rich [color=#00ff00]Title[/color][/b]]body[/box]'
-    const richRev = createDocumentRevision(richSrc)
-    let foundAttr: string | undefined
-    let foundTitleKinds: string[] = []
-    walkPreorder(richRev.syntax, (n) => {
-      if (n.kindName === 'box') {
-        foundAttr = n.attrText
-        if (n.titleSubtree) {
-          walkPreorder(n.titleSubtree, (tn) => foundTitleKinds.push(tn.kindName))
-        }
-      }
-    }, richRev.source)
-    expect(foundAttr).toBe('=[b]Rich [color=#00ff00]Title[/color][/b]')
-    expect(foundTitleKinds).toContain('bold')
-    expect(foundTitleKinds).toContain('color')
-  })
 
   it('2. Chunk <-> Container transitions (promote, demote, split, merge, compaction) preserve 100% of OccurrenceIds', () => {
     const src = '[box=BoxA][b]one[/b][i]two[/i][/box]\n[box=BoxB][b]three[/b][/box]\n[box=BoxC][u]four[/u][/box]'

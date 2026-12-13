@@ -17,8 +17,8 @@
  */
 
 import type { CodeActionKind, Diagnostic } from '../Types/diagnostics'
-import type { RedNode } from '../Syntax/RedNode'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
+import type { SurgicalEdit } from '../Utils/textDiff'
 import { getCodeFix, getCodeFixMeta, isAutomaticFix } from './CodeFixRegistry'
 import { matchRefactorings } from './RefactoringRegistry'
 import { fixToSurgicalEdits } from '../Edits/fixEdits'
@@ -26,11 +26,11 @@ import { applyEditsToSource } from '../Edits/applyEdits'
 import { AcceptedEdits, mergeInsertionRuns, type FixCandidate } from './fixSet'
 import { changedRegion, rebaseEditsThrough, rebaseOffset } from '../Edits/rebaseEdits'
 import { ensureValidatorFixes } from './validatorFixes'
-import { ensureLinterFixes } from '../Linter/Linter'
+import { ensureLinterFixes } from './linterFixes'
 
 export interface LightbulbQuery {
   source: string
-  root: RedNode | null
+  root: VNextVisualNode | null
   /** Caret offset; the anchor when no range is given */
   offset: number
   /** Queried span; defaults to the caret point */
@@ -139,7 +139,7 @@ export class LightbulbHost {
     }
 
     /** The fix for `d`, in the query's text; null when there is none or the typing touched it. */
-    const fixFor = (d: Diagnostic, node: RedNode | null): ResolvedFix | null => {
+    const fixFor = (d: Diagnostic, node: VNextVisualNode | null): ResolvedFix | null => {
       const provider = getCodeFix(d.code)
       if (!provider) return null
       let ops: ReturnType<typeof provider>

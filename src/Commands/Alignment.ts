@@ -31,8 +31,8 @@
  * rest are kinds of their own.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
-import type { TextChange } from '../Incremental/ChangeTracker'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
+import type { TextChange } from '../Edits/TextChange'
 
 export type Alignment = 'left' | 'centre' | 'right'
 
@@ -47,7 +47,7 @@ const KIND_ALIGNMENT: Readonly<Record<string, Alignment>> = {
 const LAYOUT_KINDS = new Set(['spacing', 'empty_line', 'box_tail'])
 
 /** What alignment this node IS, or null when it is not an alignment node. */
-export function alignmentOf(node: RedNode): Alignment | null {
+export function alignmentOf(node: VNextVisualNode): Alignment | null {
   if (node.kind === 'align') {
     const value = String(node.metadata?.align ?? '').toLowerCase()
     return value === 'left' || value === 'right' ? value : 'centre'
@@ -64,34 +64,12 @@ export function alignmentOf(node: RedNode): Alignment | null {
  * `[centre]` wrapping a multi-MB document costs O(1) child reads instead of
  * flattening and filtering tens of thousands of nodes.
  */
-function owns(host: RedNode, start: number, end: number): boolean {
-  const count = host.green ? host.childCount : host.children.length
+function owns(host: VNextVisualNode, start: number, end: number): boolean {
+  const count = host.children.length
   if (count === 0) return false
 
   let firstIdx = -1
   let lastIdx = -1
-  if (host.green) {
-    for (let i = 0; i < count; i++) {
-      if (!LAYOUT_KINDS.has(host.green.childAt(i)!.kind)) {
-        firstIdx = i
-        break
-      }
-    }
-    if (firstIdx === -1) return false
-    for (let i = count - 1; i >= firstIdx; i--) {
-      if (!LAYOUT_KINDS.has(host.green.childAt(i)!.kind)) {
-        lastIdx = i
-        break
-      }
-    }
-    const firstNode = host.childAt(firstIdx)!
-    const lastNode = firstIdx === lastIdx ? firstNode : host.childAt(lastIdx)!
-    const first = firstNode.range.start
-    const last = lastNode.range.end
-    if (start <= first && last <= end) return true
-    return firstIdx === lastIdx && first <= start && end <= last
-  }
-
   const children = host.children
   for (let i = 0; i < count; i++) {
     if (!LAYOUT_KINDS.has(children[i].kind)) {
@@ -113,9 +91,9 @@ function owns(host: RedNode, start: number, end: number): boolean {
 }
 
 /** The alignment ANY ancestor imposes at `offset`, own or inherited. */
-function inheritedAlignmentAt(root: RedNode | null, offset: number): Alignment | null {
+function inheritedAlignmentAt(root: VNextVisualNode | null, offset: number): Alignment | null {
   if (!root) return null
-  for (let node: RedNode | null = root.findNodeAtOffset(offset); node && node.parent; node = node.parent) {
+  for (let node: VNextVisualNode | null = root.findNodeAtOffset(offset); node && node.parent; node = node.parent) {
     const alignment = alignmentOf(node)
     if (alignment) return alignment
   }
@@ -126,11 +104,11 @@ function inheritedAlignmentAt(root: RedNode | null, offset: number): Alignment |
  * The alignment that belongs to `[start, end]` — not one inherited from a
  * container that wraps other nodes too. This is what the toolbar marks.
  */
-export function alignmentAt(root: RedNode | null, start: number, end = start): Alignment | null {
+export function alignmentAt(root: VNextVisualNode | null, start: number, end = start): Alignment | null {
   if (!root) return null
   const from = Math.min(start, end)
   const to = Math.max(start, end)
-  for (let node: RedNode | null = root.findNodeAtOffset(from); node && node.parent; node = node.parent) {
+  for (let node: VNextVisualNode | null = root.findNodeAtOffset(from); node && node.parent; node = node.parent) {
     const alignment = alignmentOf(node)
     if (alignment && owns(node, from, to)) return alignment
   }
@@ -138,7 +116,7 @@ export function alignmentAt(root: RedNode | null, start: number, end = start): A
 }
 
 /** Removes the tags of `node`, keeping its content. */
-function strip(node: RedNode): TextChange[] {
+function strip(node: VNextVisualNode): TextChange[] {
   return [
     { start: node.range.start, end: node.innerStart, text: '' },
     { start: node.innerEnd, end: node.range.end, text: '' },
@@ -146,7 +124,7 @@ function strip(node: RedNode): TextChange[] {
 }
 
 /** Writes `tag` over the tags of `node`, keeping everything inside them. */
-function rename(node: RedNode, tag: Alignment): TextChange[] {
+function rename(node: VNextVisualNode, tag: Alignment): TextChange[] {
   if (node.kind === 'align') {
     return [{ start: node.range.start, end: node.innerStart, text: `[align=${tag === 'centre' ? 'center' : tag}]` }]
   }
@@ -157,7 +135,7 @@ function rename(node: RedNode, tag: Alignment): TextChange[] {
 }
 
 /** The hosts that are not inside another host (a `[centre]` in a `[centre]`). */
-function outermost(hosts: readonly RedNode[]): RedNode[] {
+function outermost(hosts: readonly VNextVisualNode[]): VNextVisualNode[] {
   return hosts.filter((host) => !hosts.some((other) =>
     other !== host && other.range.start <= host.range.start && other.range.end >= host.range.end))
 }
@@ -175,7 +153,7 @@ function outermost(hosts: readonly RedNode[]): RedNode[] {
  * (Aporhelion runs the document) it degrades to a plain wrap.
  */
 export function toggleAlignment(
-  root: RedNode | null,
+  root: VNextVisualNode | null,
   selection: { start: number; end: number },
   tag: Alignment,
 ): { changes: TextChange[] } | null {
@@ -183,10 +161,10 @@ export function toggleAlignment(
   const end = Math.max(selection.start, selection.end)
   if (end <= start) return null
 
-  const hosts: RedNode[] = []
+  const hosts: VNextVisualNode[] = []
   if (root) {
     for (const offset of [start, end]) {
-      for (let node: RedNode | null = root.findNodeAtOffset(offset); node && node.parent; node = node.parent) {
+      for (let node: VNextVisualNode | null = root.findNodeAtOffset(offset); node && node.parent; node = node.parent) {
         const alignment = alignmentOf(node)
         if (!alignment) continue
         if (owns(node, start, end) && !hosts.includes(node)) hosts.push(node)

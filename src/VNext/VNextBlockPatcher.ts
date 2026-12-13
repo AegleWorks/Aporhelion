@@ -14,10 +14,10 @@
 
 import type { BackendRevisionDelta } from './backendContract'
 import type { OccurrenceId, Utf16Offset } from './contracts'
-import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
-import { findEnclosingRenderedOccurrenceId } from './SyntaxCursor'
-import { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
-import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import type { VNextDocumentRevision } from './DocumentRevision'
+import { findEnclosingRenderedOccurrenceId, walkTopLevel } from './SyntaxCursor'
+import type { VNextChildBranch } from './SyntaxSnapshot'
+import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
 
 export interface VNextPatchStats {
   readonly mode: 'full' | 'delta-blocks'
@@ -155,6 +155,7 @@ interface ContainerPatchState {
   byKey: Map<string, MountedBlockEntry>
 }
 
+const lastProseTarget = new WeakMap<HTMLElement, Element>()
 const containerStates = new WeakMap<HTMLElement, ContainerPatchState>()
 
 /**
@@ -163,30 +164,9 @@ const containerStates = new WeakMap<HTMLElement, ContainerPatchState>()
  */
 function collectTopLevelBlocks(rev: VNextDocumentRevision): TopLevelBlockDescriptor[] {
   const out: TopLevelBlockDescriptor[] = []
-  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
-    if (item.kind === 'branch') {
-      let off = baseOff
-      for (let i = 0; i < item.children.length; i++) {
-        visit(item.children[i], off)
-        off += item.children[i].utf16Width
-      }
-      return
-    }
-    if (item.kind === 'container') {
-      const occId = item.occurrenceId
-      out.push({ occId, start: baseOff, end: baseOff + item.utf16Width, key: `occ-${occId}` })
-      return
-    }
-    // Chunk: top-level rows are the ones with parentDelta === 0
-    for (let slot = 0; slot < item.rowCount; slot++) {
-      if (item.parentDelta(slot) !== 0) continue
-      const s = baseOff + item.startDelta(slot)
-      const w = item.width(slot)
-      const occId = item.occurrenceId(slot)
-      out.push({ occId, start: s, end: s + w, key: `occ-${occId}` })
-    }
-  }
-  visit(rev.syntax.root.body, rev.syntax.root.leading)
+  walkTopLevel(rev.syntax, (_kind, occId, start, end) => {
+    out.push({ occId, start, end, key: `occ-${occId}` })
+  })
   return out
 }
 
@@ -235,19 +215,15 @@ export function patchVNextBlocksInto(
   // First mount or forced rebuild: render each top-level block into keyed wrappers
   if (!prevState || prevState.blocks.length === 0) {
     const tRender0 = performance.now()
-    const fullHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
-      ...options?.renderOptions,
-      emitOccurrenceIds: true,
-    })
-    const renderMs = performance.now() - tRender0
-
-    // Parse full HTML into a template and partition or mount keyed block wrappers
     const nextEntries: MountedBlockEntry[] = []
     const nextByKey = new Map<string, MountedBlockEntry>()
     const frag = doc.createDocumentFragment()
 
     // If single-block or flat content, mount per-block wrappers cleanly
     if (blocks.length <= 1) {
+      const fullHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
+        ...options?.renderOptions, revision: rev, emitOccurrenceIds: true,
+      })
       const b = blocks[0] ?? { occId: rev.syntax.root.occurrenceId, start: 0, end: rev.source.utf16Length, key: `occ-${rev.syntax.root.occurrenceId}` }
       const el = createBlockWrapper(doc, b.key, b.occId, fullHtml)
       frag.appendChild(el)
@@ -256,7 +232,7 @@ export function patchVNextBlocksInto(
       nextByKey.set(b.key, entry)
     } else {
       for (const b of blocks) {
-        const html = renderVNextBlockHtml(rev, b, options?.renderOptions)
+        const html = renderVNextCanvasBlock(rev, b.occId, options?.renderOptions)
         const el = createBlockWrapper(doc, b.key, b.occId, html)
         frag.appendChild(el)
         const entry: MountedBlockEntry = { key: b.key, occId: b.occId, element: el, html }
@@ -265,6 +241,7 @@ export function patchVNextBlocksInto(
       }
     }
 
+    const renderMs = performance.now() - tRender0
     container.replaceChildren(frag)
     container.scrollTop = savedScrollTop
     containerStates.set(container, { revisionId: rev.id as number, blocks: nextEntries, byKey: nextByKey })
@@ -305,12 +282,16 @@ export function patchVNextBlocksInto(
   }
 
   // Index ONLY unreferenced previous entries by exact HTML signature for zero-rebuild DnD move adoption
+  // A local reparse can renumber intact blocks. Compare their markup
+  // independently of occurrence IDs, then refresh the IDs on adoption.
+  const signature = (html: string) => html.replace(/ data-(?:occ-id|node-id|bb-leaf)="\d+"/g, '')
   const unusedByHtml = new Map<string, MountedBlockEntry[]>()
   for (const old of prevState.blocks) {
     if (reservedKeys.has(old.key)) continue
-    const q = unusedByHtml.get(old.html) ?? []
+    const key = signature(old.html)
+    const q = unusedByHtml.get(key) ?? []
     q.push(old)
-    unusedByHtml.set(old.html, q)
+    unusedByHtml.set(key, q)
   }
 
   for (const b of blocks) {
@@ -329,7 +310,7 @@ export function patchVNextBlocksInto(
     }
 
     const r0 = performance.now()
-    const nextHtml = renderVNextBlockHtml(rev, b, options?.renderOptions)
+    const nextHtml = renderVNextCanvasBlock(rev, b.occId, options?.renderOptions)
     renderMs += performance.now() - r0
 
     if (existing) {
@@ -346,7 +327,7 @@ export function patchVNextBlocksInto(
       nextByKey.set(b.key, existing)
     } else {
       // Front 5: Check if an identical mounted block was moved (Drag & Drop) -> adopt its live DOM element!
-      const candidates = unusedByHtml.get(nextHtml)
+      const candidates = unusedByHtml.get(signature(nextHtml))
       let adopted: MountedBlockEntry | undefined
       while (candidates && candidates.length > 0) {
         const cand = candidates.shift()!
@@ -357,6 +338,7 @@ export function patchVNextBlocksInto(
       }
       if (adopted) {
         retainedElements.add(adopted.element)
+        if (adopted.html !== nextHtml) domMutations += morphChildrenInPlace(adopted.element, nextHtml)
         adopted.element.setAttribute('data-vnext-block', b.key)
         adopted.element.setAttribute('data-occ-id', String(b.occId))
         const movedEntry: MountedBlockEntry = { key: b.key, occId: b.occId, element: adopted.element, html: nextHtml }
@@ -410,36 +392,24 @@ export function patchVNextBlocksInto(
   }
 }
 
-/**
- * Render one top-level block slice using the canonical vNext renderer on a
- * lightweight single-block revision (preserves exact dialect/theme/box/audio markup).
- */
-function renderVNextBlockHtml(
-  rev: VNextDocumentRevision,
-  block: TopLevelBlockDescriptor,
-  options?: VNextRenderOptions,
-): string {
-  const slice = rev.source.slice(block.start, block.end)
-  if (!slice) return ''
-  // Render just the slice via createDocumentRevision-free fast path when single block
-  if (block.start === 0 && block.end === rev.source.utf16Length) {
-    return renderVNextDocumentHtml(rev.syntax, rev.source, {
-      ...options,
-      revision: rev,
-      emitOccurrenceIds: true,
-    })
-  }
-  // Sub-slice render using the same dialect config so [box], [audio], [color] etc. match 100%
-  const subRev = createDocumentRevision(slice, rev.dialectConfig, rev.syntax.config)
-  return renderVNextDocumentHtml(subRev.syntax, subRev.source, {
-    ...options,
-    revision: subRev,
-    emitOccurrenceIds: true,
-  })
-}
-
 export function clearVNextPatchState(container: HTMLElement): void {
   containerStates.delete(container)
+  lastProseTarget.delete(container)
+}
+
+// Include entire chunks and containers crossing the window edge. If a
+// branch was rebuilt, descend until we can prove identity or bail out.
+function samePrefix(before: VNextChildBranch, after: VNextChildBranch, end: number): boolean {
+  for (let i = 0, offset = 0; offset < end; i++) {
+    const a = before.children[i]
+    const b = after.children[i]
+    if (!a || !b) return false
+    if (a !== b) {
+      return a.kind === 'branch' && b.kind === 'branch' && samePrefix(a, b, end - offset)
+    }
+    offset += a.utf16Width
+  }
+  return true
 }
 
 /**
@@ -461,15 +431,28 @@ export function tryPatchVNextFastProse(
   rev: VNextDocumentRevision,
   delta: BackendRevisionDelta | null | undefined,
   renderOptions: VNextRenderOptions = {},
+  previousPrefix?: VNextChildBranch,
 ): boolean {
-  if (!delta || delta.repairScope !== 'fast-prose' || delta.utf16Edits.length !== 1) return false
   if (container.childNodes.length === 0) return false
+  const win = renderOptions.windowRange
+  // Coalesced frames can span several revisions. Shared immutable branches
+  // prove the entire mounted prefix is unchanged even without a direct delta.
+  if (win?.start === 0 && win.end > 0 && previousPrefix &&
+      samePrefix(previousPrefix, rev.syntax.root.body, win.end)) return true
+  if (delta?.repairScope !== 'fast-prose' || delta.utf16Edits.length !== 1) return false
   const edit = delta.utf16Edits[0]
   const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
   if (occId === null) return false
 
-  const targetEl = container.querySelector(`[data-node-id="${occId}"]`)
-  if (!targetEl) return false
+  const cached = lastProseTarget.get(container)
+  const targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
+    ? cached
+    : container.querySelector(`[data-node-id="${occId}"]`)
+  if (!targetEl) {
+    // The mounted prefix is unchanged by a prose edit beyond it. A block
+    // straddling the cutoff still has a target and is patched below.
+    return !!win && edit.start >= win.end && win.start === 0
+  }
 
   const subtreeHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
     ...renderOptions,
@@ -486,6 +469,7 @@ export function tryPatchVNextFastProse(
   const nextEl = tpl.content.firstElementChild
   if (!nextEl || nextEl.tagName !== targetEl.tagName) return false
 
+  lastProseTarget.set(container, targetEl)
   syncElementAttributes(targetEl, nextEl)
   morphNodeList(targetEl, nextEl)
   return true

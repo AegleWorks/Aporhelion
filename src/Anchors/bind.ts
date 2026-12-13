@@ -9,14 +9,14 @@
  * See docs/11-Anchors-Plan.md.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { NodeKind } from '../Types/core'
 import type { AddAnchorOptions, Anchor, AnchorSet } from './AnchorSet'
 
 /** The range an anchor for `node` covers: its opening delimiter. */
-export function openerRange(node: RedNode): { start: number; end: number } {
+export function openerRange(node: VNextVisualNode): { start: number; end: number } {
   const start = node.range.start
-  return { start, end: start + node.green.leadingWidth }
+  return { start, end: node.innerStart }
 }
 
 /**
@@ -24,8 +24,8 @@ export function openerRange(node: RedNode): { start: number; end: number } {
  * `'never-grows'`: text typed right before the opener or right after it (the
  * start of the body) is not the opener.
  */
-export function anchorForNode(set: AnchorSet, node: RedNode, options: AddAnchorOptions = {}): Anchor {
-  if (node.green.leadingWidth === 0) {
+export function anchorForNode(set: AnchorSet, node: VNextVisualNode, options: AddAnchorOptions = {}): Anchor {
+  if (node.innerStart === node.range.start) {
     throw new Error(`a ${node.kind} node has no opening delimiter to anchor`)
   }
   const { start, end } = openerRange(node)
@@ -40,10 +40,10 @@ export function anchorForNode(set: AnchorSet, node: RedNode, options: AddAnchorO
  * Descends into the one child whose range holds the anchor's start, found by
  * binary search, so it costs O(depth · log width), not the size of the tree.
  */
-export function resolveNode(root: RedNode, anchor: Anchor, kinds: ReadonlySet<NodeKind | string>): RedNode | null {
+export function resolveNode(root: VNextVisualNode, anchor: Anchor, kinds: ReadonlySet<NodeKind | string>): VNextVisualNode | null {
   if (anchor.deleted || anchor.start === anchor.end) return null
-  let best: RedNode | null = null
-  let node: RedNode = root
+  let best: VNextVisualNode | null = null
+  let node: VNextVisualNode = root
   for (;;) {
     const children = node.children
     // The last child starting at or before the anchor.
@@ -57,7 +57,7 @@ export function resolveNode(root: RedNode, anchor: Anchor, kinds: ReadonlySet<No
     if (at < 0) return best
     const child = children[at]
     if (anchor.start >= child.range.end) return best
-    if (kinds.has(child.kind) && child.green.leadingWidth > 0) {
+    if (kinds.has(child.kind) && child.innerStart > child.range.start) {
       const opener = openerRange(child)
       // Overlap with the opener; an exact match wins over a partial one.
       if (opener.start < anchor.end && anchor.start < opener.end) {

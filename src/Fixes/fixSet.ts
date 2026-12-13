@@ -7,7 +7,7 @@
  */
 
 import type { Diagnostic } from '../Types/diagnostics'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { SurgicalEdit } from '../Utils/textDiff'
 import { editsConflict } from '../Edits/EditPlan'
 import { getCodeFixMeta } from './CodeFixRegistry'
 

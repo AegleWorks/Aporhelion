@@ -17,7 +17,8 @@ import {
   type BoxToggleDetail,
 } from '../Visuals/BoxDrawer'
 import { bindLyneAudio } from '../Visuals/LyneAudio'
-import type { OccurrenceId, Utf16Edit } from './contracts'
+import type { OccurrenceId, SourceSnapshot, Utf16Edit } from './contracts'
+import { VNextSourceSnapshot } from './SourceSnapshot'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { readElementOccurrenceId } from './VNextCanvasPositions'
 import { getVNextRootView, type VNextNodeView } from './VNextCommands'
@@ -114,7 +115,7 @@ function normalizeMarkdownOutput(text: string): string {
 }
 
 function exportVNextNodeToMarkdown(
-  rev: VNextDocumentRevision,
+  source: SourceSnapshot,
   node: VNextNodeView,
   depth: number,
   parentOrdered: boolean,
@@ -123,7 +124,7 @@ function exportVNextNodeToMarkdown(
   const kids = node.children()
 
   if (kind === 'text') {
-    return rev.source.slice(node.utf16Start, node.utf16End)
+    return source.slice(node.utf16Start, node.utf16End)
   }
 
   const exportSequence = (children: readonly VNextNodeView[], nextDepth: number, ordered: boolean): string => {
@@ -133,7 +134,7 @@ function exportVNextNodeToMarkdown(
         parts.push('\n')
         continue
       }
-      const piece = exportVNextNodeToMarkdown(rev, child, nextDepth, ordered)
+      const piece = exportVNextNodeToMarkdown(source, child, nextDepth, ordered)
       if (piece === '') continue
       if (MD_BLOCK_KINDS.has(child.kindName)) {
         parts.push('\n\n', piece, '\n')
@@ -149,7 +150,7 @@ function exportVNextNodeToMarkdown(
   }
 
   if (kind === 'list') {
-    const attrVal = stripLeadingEq(node.attrText(rev.source))
+    const attrVal = stripLeadingEq(node.attrText(source))
     const isOrdered = attrVal !== undefined && attrVal !== ''
     const lines: string[] = []
     let orderIdx = 1
@@ -164,10 +165,10 @@ function exportVNextNodeToMarkdown(
 
   const content = MD_BLOCK_KINDS.has(kind)
     ? exportSequence(kids, depth, false)
-    : kids.map((c) => exportVNextNodeToMarkdown(rev, c, depth, false)).join('')
+    : kids.map((c) => exportVNextNodeToMarkdown(source, c, depth, false)).join('')
 
-  const attr = stripLeadingEq(node.attrText(rev.source))
-  const innerSource = rev.source.slice(node.innerStart, node.innerEnd)
+  const attr = stripLeadingEq(node.attrText(source))
+  const innerSource = source.slice(node.innerStart, node.innerEnd)
 
   switch (kind) {
     case 'bold': return `**${content}**`
@@ -234,7 +235,10 @@ function exportVNextNodeToMarkdown(
     case 'spoilerbox':
     case 'box':
     case 'boxw': {
-      const title = attr ?? ''
+      const rawTitle = attr ?? ''
+      const title = node.titleSubtree
+        ? exportVNextNodeToMarkdown(VNextSourceSnapshot.fromString(rawTitle), getVNextRootView(node.titleSubtree), 0, false).trim()
+        : rawTitle
       const header = title ? `::: details ${title}` : '::: details'
       return `${header}\n${trimEdgeNewlines(content)}\n:::`
     }
@@ -260,7 +264,7 @@ function exportVNextNodeToMarkdown(
 
 /** Exports a `VNextDocumentRevision` to hybrid Markdown directly over `VNextNodeView`. */
 export function exportVNextMarkdown(rev: VNextDocumentRevision): string {
-  return normalizeMarkdownOutput(exportVNextNodeToMarkdown(rev, getVNextRootView(rev.syntax), 0, false))
+  return normalizeMarkdownOutput(exportVNextNodeToMarkdown(rev.source, getVNextRootView(rev.syntax), 0, false))
 }
 
 // ─── 3. Cursor-Native Raster Tag Pipeline ────────────────────────────────────

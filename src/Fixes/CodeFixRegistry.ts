@@ -16,13 +16,13 @@
  */
 
 import type { CodeActionKind, Diagnostic, FixOperation } from '../Types/diagnostics'
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 
 export interface CodeFixContext {
   /** Original source the diagnostic was reported against */
   source: string
   /** Deepest node at the diagnostic range, when the host could resolve one */
-  node: RedNode | null
+  node: VNextVisualNode | null
 }
 
 /**

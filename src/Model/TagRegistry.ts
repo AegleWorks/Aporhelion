@@ -8,7 +8,6 @@
  * Each tag definition includes:
  * - Parser handler (how to parse this tag from tokens)
  * - Renderer (how to render this tag to HTML, Markdown, etc.)
- * - Validator (semantic validation rules)
  * - Toolbar definition (for the visual editor)
  * - Property editor (for the properties panel)
  *
@@ -16,10 +15,8 @@
  */
 
 import type { NodeKind, NodeAttributes } from '../Types/core'
-import type { RedNode } from '../Syntax/RedNode'
-import { GreenNode } from '../Syntax/GreenNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { RenderNode } from '../RenderPipeline/RenderTree'
-import type { Validator } from '../Semantic/SemanticAnalyzer'
 import { compileCompositionText } from '../Composition/compileText'
 import {
   evaluateEffect,
@@ -29,16 +26,16 @@ import {
 // ─── Tag Handler ───────────────────────────────────────────────
 
 export interface TagHandlerContext {
-  node: RedNode
+  node: VNextVisualNode
   source: string
-  visitChildren: (node: RedNode) => string
-  renderChild: (node: RedNode) => RenderNode
+  visitChildren: (node: VNextVisualNode) => string
+  renderChild: (node: VNextVisualNode) => RenderNode
   /**
    * Export `node`'s children with each character of their text wrapped in the
    * style of the segment it falls in, keeping every tag they carry. Returns
    * `null` when the segments do not line up with the children's text.
    */
-  paintChildren?: (node: RedNode, segments: StyledSegment[], text?: string) => string | null
+  paintChildren?: (node: VNextVisualNode, segments: StyledSegment[], text?: string) => string | null
 }
 
 export interface TagDefinition {
@@ -76,8 +73,6 @@ export interface TagDefinition {
 
   // ─── Validation ─────────────────────────────────────────
 
-  /** Additional validator for this specific tag */
-  validator?: Validator
 
   // ─── UI Metadata ────────────────────────────────────────
 
@@ -120,7 +115,7 @@ export interface PropertyDefinition {
  * reason every two-dimensional axis (`line`, `column`, `radial`) measured
  * a block one line tall.
  */
-export function extractTextContent(node: RedNode): string {
+export function extractTextContent(node: VNextVisualNode): string {
   if (node.kind === 'text') return node.text
   if (node.kind === 'spacing' || node.kind === 'empty_line') return '\n'
   return node.children.map(extractTextContent).join('')
@@ -136,7 +131,7 @@ export function extractTextContent(node: RedNode): string {
 // result.
 
 /** Effect parameters carried on a node, plus its span in a longer effect. */
-function effectParamsOf(node: RedNode): { params: EffectParams; span: EffectSpan } {
+function effectParamsOf(node: VNextVisualNode): { params: EffectParams; span: EffectSpan } {
   const meta = (node.metadata ?? {}) as Record<string, unknown>
   const params: EffectParams = {}
   for (const [key, value] of Object.entries(meta)) {
@@ -152,7 +147,7 @@ function effectParamsOf(node: RedNode): { params: EffectParams; span: EffectSpan
   }
 }
 
-function effectSegments(node: RedNode, kind: EffectKind, text = extractTextContent(node)): StyledSegment[] {
+function effectSegments(node: VNextVisualNode, kind: EffectKind, text = extractTextContent(node)): StyledSegment[] {
   if (!text) return []
   const { params, span } = effectParamsOf(node)
   return evaluateEffect(text, kind, params, span)
@@ -180,7 +175,7 @@ export function segmentsToBBCode(segments: StyledSegment[]): string {
 }
 
 /** True when anything under `node` is more than text and line breaks. */
-function hasFormattedDescendant(node: RedNode): boolean {
+function hasFormattedDescendant(node: VNextVisualNode): boolean {
   for (const child of node.children) {
     if (child.kind === 'text' || child.kind === 'spacing' || child.kind === 'empty_line') continue
     return true

@@ -14,7 +14,7 @@
  * change touches has nothing it can safely mean — the whole set is refused.
  */
 
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { SurgicalEdit } from '../Utils/textDiff'
 
 /** The region `from` and `to` differ in: `[start, end)` in `from`, and how long it became. */
 export interface ChangedRegion {

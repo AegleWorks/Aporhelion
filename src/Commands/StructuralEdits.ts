@@ -25,16 +25,16 @@
  * caller should let the browser have it.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
-import type { TextChange } from '../Incremental/ChangeTracker'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
+import type { TextChange } from '../Edits/TextChange'
 import type { FormatEdit, SourceSelection } from './InlineFormat'
 import type { NodeKind } from '../Types/core'
-import { isBlockKind } from '../BBCode/BBCodeToGreenNode'
+import { isBlockKind } from '../BBCode/tagKinds'
 
 /** Kinds whose content is raw text: nothing in it means anything, and spaces stay as written. */
 const RAW: ReadonlySet<string> = new Set(['code'])
 
-export function inRaw(root: RedNode, at: number): boolean {
+export function inRaw(root: VNextVisualNode, at: number): boolean {
   const here = root.findNodeAtOffset(at) ?? (at > 0 ? root.findNodeAtOffset(at - 1) : null)
   for (const n of ancestors(here)) {
     if (RAW.has(n.kind) && at >= n.innerStart && at <= n.innerEnd) return true
@@ -50,17 +50,17 @@ function caret(at: number): SourceSelection {
 }
 
 /** `node` and its ancestors up to the root, nearest first. */
-function* ancestors(node: RedNode | null): Generator<RedNode> {
+function* ancestors(node: VNextVisualNode | null): Generator<VNextVisualNode> {
   for (let n = node; n; n = n.parent) yield n
 }
 
 /** The deepest node whose span holds `offset`, preferring one that starts or ends there. */
-function nodeAt(root: RedNode, offset: number): RedNode {
+function nodeAt(root: VNextVisualNode, offset: number): VNextVisualNode {
   return root.findNodeAtOffset(offset) ?? root
 }
 
 /** The list item the caret is in, if any. */
-function itemAt(root: RedNode, offset: number): RedNode | null {
+function itemAt(root: VNextVisualNode, offset: number): VNextVisualNode | null {
   // `[*]x|` sits at the item's content end, which is the start of its own `\n`.
   for (const n of ancestors(nodeAt(root, offset))) if (n.kind === 'list_item') return n
   const before = offset > 0 ? root.findNodeAtOffset(offset - 1) : null
@@ -69,7 +69,7 @@ function itemAt(root: RedNode, offset: number): RedNode | null {
 }
 
 /** Where an item's text ends: before the `\n` that closes it, if it has one. */
-function itemTextEnd(item: RedNode): number {
+function itemTextEnd(item: VNextVisualNode): number {
   const last = item.children[item.children.length - 1]
   return last && last.kind === 'spacing' ? last.range.start : item.innerEnd
 }
@@ -79,14 +79,14 @@ function itemTextEnd(item: RedNode): number {
  * `⏎[/box]` are layout, not lines. Not the root (no tags), not list items
  * (their `⏎` ends the item), not inline formats (a `⏎` inside `[b]` is a line).
  */
-function hasSwallowedEdges(node: RedNode): boolean {
+function hasSwallowedEdges(node: VNextVisualNode): boolean {
   // Only a node with tags has edges: a root paragraph or a break has none.
   if (node.parent === null || node.range.start === node.innerStart) return false
   return node.kind !== 'list_item' && node.kind !== 'list' && isBlockKind(node.kind as NodeKind)
 }
 
 /** Whether the `\n` at `at` is a block container's own edge (right after its opener or right before its closer). */
-function isEdgeNewline(root: RedNode, at: number): boolean {
+function isEdgeNewline(root: VNextVisualNode, at: number): boolean {
   const node = root.findNodeAtOffset(at)
   if (!node || (node.kind !== 'spacing' && node.kind !== 'empty_line')) return false
   const parent = node.parent
@@ -95,7 +95,7 @@ function isEdgeNewline(root: RedNode, at: number): boolean {
 }
 
 /** The block container whose content starts or ends exactly at `at`, if any. */
-function blockEdgeAt(root: RedNode, at: number): RedNode | null {
+function blockEdgeAt(root: VNextVisualNode, at: number): VNextVisualNode | null {
   for (const n of ancestors(nodeAt(root, at))) {
     if (!hasSwallowedEdges(n)) continue
     return at === n.innerStart || at === n.innerEnd ? n : null
@@ -108,7 +108,7 @@ function blockEdgeAt(root: RedNode, at: number): RedNode | null {
  *
  * Null for a range (the caller deletes it first, or lets the browser do it).
  */
-export function insertLineBreak(root: RedNode, source: string, selection: SourceSelection): FormatEdit | null {
+export function insertLineBreak(root: VNextVisualNode, source: string, selection: SourceSelection): FormatEdit | null {
   if (selection.start !== selection.end) return null
   const at = selection.start
 
@@ -169,7 +169,7 @@ export function insertLineBreak(root: RedNode, source: string, selection: Source
  * Null anywhere else — deleting a character is ordinary typing, which the
  * reconciler already turns into a surgical edit.
  */
-export function joinBackward(root: RedNode, source: string, selection: SourceSelection): FormatEdit | null {
+export function joinBackward(root: VNextVisualNode, source: string, selection: SourceSelection): FormatEdit | null {
   if (selection.start !== selection.end) return deleteRange(root, source, selection)
   const at = selection.start
   if (at === 0) return { changes: [], selection: caret(0), action: 'join' }
@@ -194,7 +194,7 @@ export function joinBackward(root: RedNode, source: string, selection: SourceSel
 }
 
 /** Delete at a caret: joins a line with the one after it. The mirror of `joinBackward`. */
-export function joinForward(root: RedNode, source: string, selection: SourceSelection): FormatEdit | null {
+export function joinForward(root: VNextVisualNode, source: string, selection: SourceSelection): FormatEdit | null {
   if (selection.start !== selection.end) return deleteRange(root, source, selection)
   const at = selection.start
   if (at >= source.length) return { changes: [], selection: caret(at), action: 'join' }
@@ -213,8 +213,8 @@ export function joinForward(root: RedNode, source: string, selection: SourceSele
 }
 
 /** The inline tag that holds exactly `[s, e)`: deleting all it holds leaves no tag to keep. */
-function emptiedInline(root: RedNode, s: number, e: number): RedNode | null {
-  let found: RedNode | null = null
+function emptiedInline(root: VNextVisualNode, s: number, e: number): VNextVisualNode | null {
+  let found: VNextVisualNode | null = null
   for (const n of ancestors(nodeAt(root, s))) {
     if (n.parent === null || n.range.start === n.innerStart) continue
     if (n.innerStart !== s || n.innerEnd !== e || isBlockKind(n.kind as NodeKind)) break
@@ -233,7 +233,7 @@ function emptiedInline(root: RedNode, s: number, e: number): RedNode | null {
  * a format emptied by it goes too, and a space it leaves on the edge of a line
  * stays on screen.
  */
-export function deleteRange(root: RedNode, source: string, selection: SourceSelection): FormatEdit | null {
+export function deleteRange(root: VNextVisualNode, source: string, selection: SourceSelection): FormatEdit | null {
   const emptied = emptiedInline(root, Math.min(selection.start, selection.end), Math.max(selection.start, selection.end))
   const edit = deleteSelection(root, source, emptied ? { start: emptied.range.start, end: emptied.range.end } : selection)
   if (!edit || edit.changes.length !== 1) return edit
@@ -259,7 +259,7 @@ type Neighbour = 'edge' | 'space' | 'char'
  * What is next to `at` on screen, tags aside, walking `step` (±1): a line's edge,
  * a space, or anything else. HTML collapses a space next to the first two.
  */
-function neighbour(root: RedNode, source: string, at: number, step: 1 | -1): Neighbour {
+function neighbour(root: VNextVisualNode, source: string, at: number, step: 1 | -1): Neighbour {
   let i = step === 1 ? at : at - 1
   while (i >= 0 && i < source.length) {
     const n = root.findNodeAtOffset(i)
@@ -278,17 +278,17 @@ function neighbour(root: RedNode, source: string, at: number, step: 1 | -1): Nei
 }
 
 /** A space right before `at` would collapse. */
-export function collapses(root: RedNode, source: string, at: number): boolean {
+export function collapses(root: VNextVisualNode, source: string, at: number): boolean {
   return neighbour(root, source, at, 1) !== 'char'
 }
 
 /** A space right after `at` would collapse. */
-export function collapsesBefore(root: RedNode, source: string, at: number): boolean {
+export function collapsesBefore(root: VNextVisualNode, source: string, at: number): boolean {
   return neighbour(root, source, at, -1) !== 'char'
 }
 
 /** Every tagged node overlapping `[s, e)`, in source order. */
-function tagged(node: RedNode, s: number, e: number, out: RedNode[]): void {
+function tagged(node: VNextVisualNode, s: number, e: number, out: VNextVisualNode[]): void {
   for (const child of node.children) {
     const r = child.range
     if (r.end <= s || r.start >= e) continue
@@ -306,12 +306,12 @@ function tagged(node: RedNode, s: number, e: number, out: RedNode[]): void {
  * `pá[b]rita[/b]`. List items are the exception — a range from one item into
  * the next joins them, so the next item's `[*]` goes too.
  */
-export function deleteSelection(root: RedNode, source: string, selection: SourceSelection): FormatEdit | null {
+export function deleteSelection(root: VNextVisualNode, source: string, selection: SourceSelection): FormatEdit | null {
   let s = Math.min(selection.start, selection.end)
   let e = Math.max(selection.start, selection.end)
   if (s === e) return null
 
-  const nodes: RedNode[] = []
+  const nodes: VNextVisualNode[] = []
   tagged(root, s, e, nodes)
   // Never cut a tag in half: an edge inside one moves out of it.
   for (const n of nodes) {

@@ -1,8 +1,4 @@
-/**
- * The contract between the preview's HTML and the paths that read it back
- * (`HTMLToGreenNode`, `SurgicalReconciler`): markers the renderer leaves in the
- * DOM for source text that has no layout of its own.
- */
+/** DOM markers preserve source text without layout for VNextSurgicalReconciler. */
 
 /**
  * A newline osu! swallows, carried as `<span data-bb-nl hidden></span>`: no

@@ -1,5 +1,5 @@
 /**
- * BBCodeLexer — decisions on malformed input.
+ * VNextLexer — decisions on malformed input.
  *
  * The lexer had no tests of its own, which is backwards: its whole job is to
  * make a defensible decision about garbage, and an editor's buffer is garbage
@@ -18,47 +18,35 @@
  */
 import { describe, it, expect } from 'vitest'
 import { REFERENCE_DOCUMENT, REFERENCE_DOCUMENT_WITH_GRADIENT } from './referenceDocument'
-import { scanBBCode, type BBCodeToken } from '../Lexer/BBCodeLexer'
+import { scanVNextTokens, VNEXT_TOKEN_KINDS } from '../VNext/VNextLexer'
 
-/** Compact form of a token stream, for readable expectations. */
-const brief = (source: string): string[] =>
-  scanBBCode(source).map(t => {
-    switch (t.kind) {
-      case 'open': return `open:${t.tag}${t.attrs ? `(${t.attrs})` : ''}`
-      case 'close': return `close:${t.tag}`
-      case 'text': return `text:${JSON.stringify(t.value)}`
-      case 'newline': return `nl:${JSON.stringify(t.value)}`
+function brief(source: string): string[] {
+  const buf = scanVNextTokens(source)
+  return Array.from({ length: buf.count }, (_, i) => {
+    const kind = VNEXT_TOKEN_KINDS[buf.kinds[i]]
+    if (kind === 'open' || kind === 'close') {
+      const attrs = buf.attrSlice(i)
+      return `${kind}:${buf.tagNameOf(buf.tagIds[i])}${attrs ? `(${attrs})` : ''}`
     }
+    return `${kind === 'newline' ? 'nl' : kind}:${JSON.stringify(source.slice(buf.starts[i], buf.ends[i]))}`
   })
+}
 
-/** Tokens must tile the source exactly — no gaps, no overlaps, nothing dropped. */
 function coverageGap(source: string): string | null {
+  const buf = scanVNextTokens(source)
   let expected = 0
-  for (const t of scanBBCode(source)) {
-    if (t.start !== expected) {
-      return `token en [${t.start}..${t.end}] pero se esperaba empezar en ${expected}`
+  for (let i = 0; i < buf.count; i++) {
+    const start = buf.starts[i]
+    const end = buf.ends[i]
+    if (start !== expected || end <= start || end > source.length) {
+      return `token en [${start}..${end}] pero se esperaba empezar en ${expected}`
     }
-    expected = t.end
+    expected = end
   }
-  return expected === source.length
-    ? null
-    : `los tokens acaban en ${expected}, la fuente mide ${source.length}`
+  return expected === source.length ? null : `los tokens acaban en ${expected}, la fuente mide ${source.length}`
 }
 
-/** Every token's span must contain exactly the text it claims. */
-function textMismatch(source: string): string | null {
-  for (const t of scanBBCode(source) as BBCodeToken[]) {
-    if (t.kind === 'text' || t.kind === 'newline') {
-      const slice = source.slice(t.start, t.end)
-      if (slice !== t.value) {
-        return `[${t.start}..${t.end}] contiene ${JSON.stringify(slice)} pero el token dice ${JSON.stringify(t.value)}`
-      }
-    }
-  }
-  return null
-}
-
-describe('BBCodeLexer', () => {
+describe('VNextLexer', () => {
   describe('etiquetas válidas', () => {
     it('abre y cierra', () => {
       expect(brief('[b]x[/b]')).toEqual(['open:b', 'text:"x"', 'close:b'])
@@ -187,7 +175,6 @@ describe('BBCodeLexer', () => {
     for (const [name, source] of Object.entries(fixtures)) {
       it(`fixture ${name}`, () => {
         expect(coverageGap(source)).toBeNull()
-        expect(textMismatch(source)).toBeNull()
       })
     }
 
@@ -199,7 +186,6 @@ describe('BBCodeLexer', () => {
     for (const source of cases) {
       it(JSON.stringify(source), () => {
         expect(coverageGap(source)).toBeNull()
-        expect(textMismatch(source)).toBeNull()
       })
     }
   })
@@ -233,20 +219,22 @@ describe('BBCodeLexer', () => {
 
           const gap = coverageGap(source)
           if (gap) throw new Error(`semilla ${seed} #${i}: ${gap}\n  src=${JSON.stringify(source)}`)
-          const mismatch = textMismatch(source)
-          if (mismatch) throw new Error(`semilla ${seed} #${i}: ${mismatch}\n  src=${JSON.stringify(source)}`)
         }
       })
     }
   })
 })
 
-describe('scanBBCode — brackets nest only inside an attribute value', () => {
+describe('scanVNextTokens — brackets nest only inside an attribute value', () => {
   // A stray `[word` before a real tag used to span to the balanced `]` and
   // swallow the tag into one unknown "tag", rendered as literal text. osu!
   // pairs the inner tag (measured with the parity harness on
   // docs/ai/examples/Mimiyu.bbc: `RGB [Lekker [color=#4ed9d4]L60[/color] …]`).
-  const kinds = (src: string) => scanBBCode(src).map(t => `${t.kind}:${src.slice(t.start, t.end)}`)
+  const kinds = (src: string) => {
+    const buf = scanVNextTokens(src)
+    return Array.from({ length: buf.count }, (_, i) =>
+      `${VNEXT_TOKEN_KINDS[buf.kinds[i]]}:${src.slice(buf.starts[i], buf.ends[i])}`)
+  }
 
   it('a bracketed word before a tag leaves the tag a tag', () => {
     expect(kinds('a [Lekker [color=red]L60[/color]] z')).toEqual([

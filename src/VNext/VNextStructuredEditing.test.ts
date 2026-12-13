@@ -41,19 +41,6 @@ import {
   deleteSelectionVNext,
   insertContentVNext,
 } from './VNextCommands'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import {
-  insertLineBreak,
-  joinBackward,
-  joinForward,
-  deleteRange,
-  deleteSelection,
-} from '../Commands/StructuralEdits'
-import {
-  insertContent,
-  replaceWithLineBreak,
-  insertTypedText,
-} from '../Commands/InsertContent'
 import {
   allVNextOptimizationRules,
   flattenOsuNestingVNextRule,
@@ -438,96 +425,6 @@ describe('VNextFixes & VNextLightbulbHost over VNextDiagnostics', () => {
 })
 
 // ─── 5. Architectural Zero-Legacy Invariant ──────────────────────────────────
-
-describe('VNext structural editing parity against legacy Commands/StructuralEdits & InsertContent', () => {
-  const parseLegacy = (source: string) => new BBCodeDocumentModel({ source, dialect: 'miliastry' }).redRoot!
-  const applyLegacy = (source: string, edit: { changes: readonly { start: number; end: number; text: string }[] } | null) => {
-    if (!edit) return null
-    let out = source
-    for (const c of [...edit.changes].sort((a, b) => b.start - a.start)) {
-      out = out.slice(0, c.start) + c.text + out.slice(c.end)
-    }
-    return out
-  }
-  const applyVNext = (rev: ReturnType<typeof makeRev>, plan: ReturnType<typeof insertLineBreakVNext>) => {
-    if (!plan) return null
-    return applyUtf16EditsToString(rev.source.slice(0, rev.source.utf16Length), plan.edits)
-  }
-
-  it('matches insertLineBreak & replaceWithLineBreak across lists, headings, box edges, code, and spaces', () => {
-    const cases: Array<[string, number, number]> = [
-      ['[list]\n[*]alpha\n[*]beta\n[/list]', 12, 12],
-      ['[list]\n[*]alpha\n[*]\n[/list]', 19, 19],
-      ['[heading]Title[/heading]', 9, 9],
-      ['[heading]Title[/heading]', 14, 14],
-      ['[heading]Title[/heading]', 11, 11],
-      ['[box=T]body[/box]', 7, 7],
-      ['[box=T]body[/box]', 11, 11],
-      ['[code]x y[/code]', 8, 8],
-      ['hello world', 5, 5],
-      ['hello [b]world[/b]', 3, 12],
-    ]
-    for (const [src, s, e] of cases) {
-      const rev = makeRev(src, 'miliastry')
-      const root = parseLegacy(src)
-      const legacyBr = insertLineBreak(root, src, { start: s, end: e })
-      const vnextBr = insertLineBreakVNext(rev, { start: s, end: e })
-      expect(applyVNext(rev, vnextBr), `insertLineBreak(${src}, ${s}..${e})`).toBe(applyLegacy(src, legacyBr))
-      expect(vnextBr?.selection?.start).toBe(legacyBr?.selection.start)
-
-      const legacyRep = replaceWithLineBreak(root, src, { start: s, end: e }, parseLegacy)
-      const vnextRep = replaceWithLineBreakVNext(rev, { start: s, end: e })
-      expect(applyVNext(rev, vnextRep), `replaceWithLineBreak(${src}, ${s}..${e})`).toBe(applyLegacy(src, legacyRep))
-      expect(vnextRep?.selection?.start).toBe(legacyRep?.selection.start)
-    }
-  })
-
-  it('matches joinBackward, joinForward, deleteRange, and deleteSelection', () => {
-    const cases: Array<[string, number, number]> = [
-      ['line1\nline2', 6, 6],
-      ['line1\nline2', 5, 5],
-      ['[box=T]\nbody\n[/box]', 8, 8],
-      ['[box=T]\nbody\n[/box]', 12, 12],
-      ['[list]\n[*]one\n[*]two\n[/list]', 17, 17],
-      ['[list]\n[*]one\n[*]two\n[/list]', 13, 13],
-      ['[b]x[/b]', 3, 4],
-      ['foo [b]bar[/b] baz', 2, 10],
-      ['a  b', 2, 3],
-    ]
-    for (const [src, s, e] of cases) {
-      const rev = makeRev(src, 'miliastry')
-      const root = parseLegacy(src)
-      expect(applyVNext(rev, joinBackwardVNext(rev, { start: s, end: e })), `joinBackward(${src})`)
-        .toBe(applyLegacy(src, joinBackward(root, src, { start: s, end: e })))
-      expect(applyVNext(rev, joinForwardVNext(rev, { start: s, end: e })), `joinForward(${src})`)
-        .toBe(applyLegacy(src, joinForward(root, src, { start: s, end: e })))
-      expect(applyVNext(rev, deleteSelectionVNext(rev, { start: s, end: e })), `deleteSelection(${src})`)
-        .toBe(applyLegacy(src, deleteSelection(root, src, { start: s, end: e })))
-      expect(applyVNext(rev, deleteRangeVNext(rev, { start: s, end: e })), `deleteRange(${src})`)
-        .toBe(applyLegacy(src, deleteRange(root, src, { start: s, end: e })))
-    }
-  })
-
-  it('matches insertContent & insertTypedText (inline, block escape, box title, NBSP)', () => {
-    const cases: Array<[string, number, number, string]> = [
-      ['[b]hello[/b]', 5, 5, '[notice]hi[/notice]'],
-      ['[heading]Title[/heading]', 11, 11, '[box=B]x[/box]'],
-      ['[box=My Title]body[/box]', 8, 8, '[notice]hi[/notice]'],
-      ['[code]hello[/code]', 8, 8, '[notice]hi[/notice]'],
-      ['hello world', 5, 5, ' '],
-      ['hello\u00A0', 6, 6, 'w'],
-      ['hello [b]world[/b]', 3, 12, 'X'],
-    ]
-    for (const [src, s, e, text] of cases) {
-      const rev = makeRev(src, 'miliastry')
-      const root = parseLegacy(src)
-      expect(applyVNext(rev, insertContentVNext(rev, { start: s, end: e }, text)), `insertContent(${src})`)
-        .toBe(applyLegacy(src, insertContent(root, src, { start: s, end: e }, text, parseLegacy)))
-      expect(applyVNext(rev, insertTypedTextVNext(rev, { start: s, end: e }, text)), `insertTypedText(${src})`)
-        .toBe(applyLegacy(src, insertTypedText(root, src, { start: s, end: e }, text, parseLegacy)))
-    }
-  })
-})
 
 describe('VNext structured editing architectural purity', () => {
   it('imports zero legacy AST/SemanticAnalyzer/SurgicalReconciler modules', () => {

@@ -2,17 +2,25 @@
  * osu! BBCode tree -> portable GFM.
  *
  * The target is Markdown that reads well on GitHub and Discord, not
- * Miliastry's hybrid dialect (`MarkdownExporter` keeps that job). Whatever
+ * Miliastry's hybrid dialect (`exportVNextMarkdown` keeps that job). Whatever
  * Markdown has no form for is flattened to its text and reported in `losses`.
  */
 
-import { RedNode } from '../Syntax/RedNode'
-import { MAX_NESTING_DEPTH } from '../BBCode/Parser'
+import type { VNextDocumentRevision } from '../VNext/DocumentRevision'
+import { getVNextRootView, type VNextNodeView } from '../VNext/VNextCommands'
+import { MAX_NESTING_DEPTH } from '../BBCode/tagKinds'
 import { LossBook, type MarkdownLoss } from '../Markdown/MarkdownLoss'
 
 export interface PortableMarkdownResult {
   markdown: string
   losses: MarkdownLoss[]
+}
+
+interface MarkdownNode {
+  readonly kind: string
+  readonly text: string
+  readonly children: readonly MarkdownNode[]
+  readonly metadata?: Readonly<Record<string, unknown>>
 }
 
 const ZWSP = /​/g
@@ -24,12 +32,12 @@ const BLOCK_KINDS = new Set([
 ])
 const NEWLINE_KINDS = new Set(['spacing', 'empty_line'])
 
-function isNewline(node: RedNode): boolean {
+function isNewline(node: MarkdownNode): boolean {
   return NEWLINE_KINDS.has(node.kind)
 }
 
 /** All literal text under a node, newlines included. */
-function rawText(node: RedNode): string {
+function rawText(node: MarkdownNode): string {
   if (isNewline(node)) return '\n'
   if (node.children.length === 0) return node.kind === 'text' ? node.text : ''
   let s = ''
@@ -39,7 +47,7 @@ function rawText(node: RedNode): string {
 
 const oneLine = (s: string): string => s.replace(/\s*\n\s*/g, ' ').trim()
 
-function attrOf(node: RedNode): string {
+function attrOf(node: MarkdownNode): string {
   const t = node.text || ''
   return t.startsWith('=') ? t.slice(1).trim().replace(/^"([\s\S]*)"$/, '$1') : ''
 }
@@ -47,15 +55,15 @@ function attrOf(node: RedNode): string {
 class Exporter {
   readonly losses = new LossBook()
 
-  document(root: RedNode): string {
+  document(root: MarkdownNode): string {
     return this.flow(root.children, 0).trim()
   }
 
   // ----- flow: blocks separated by blank lines ------------------------------
 
-  private flow(children: readonly RedNode[], depth: number): string {
-    const flat: RedNode[] = []
-    const expand = (list: readonly RedNode[]): void => {
+  private flow(children: readonly MarkdownNode[], depth: number): string {
+    const flat: MarkdownNode[] = []
+    const expand = (list: readonly MarkdownNode[]): void => {
       for (const c of list) {
         if (c.kind === 'paragraph') expand(c.children)
         else flat.push(c)
@@ -112,7 +120,7 @@ class Exporter {
 
   // ----- blocks ---------------------------------------------------------------
 
-  private block(node: RedNode, depth: number): string {
+  private block(node: MarkdownNode, depth: number): string {
     switch (node.kind) {
       case 'heading': {
         const text = oneLine(this.inlineChildren(node.children, depth))
@@ -163,7 +171,7 @@ class Exporter {
     return this.inline(node, depth)
   }
 
-  private imagemap(node: RedNode): string {
+  private imagemap(node: MarkdownNode): string {
     this.losses.add('imagemap', rawText(node))
     const lines = rawText(node).split('\n').map((l) => l.trim()).filter(Boolean)
     if (lines.length === 0) return ''
@@ -181,10 +189,10 @@ class Exporter {
     return out.join('\n')
   }
 
-  private list(node: RedNode, depth: number): string {
+  private list(node: MarkdownNode, depth: number): string {
     const ordered = !!node.metadata?.ordered
     const parts: string[] = []
-    const title: RedNode[] = []
+    const title: MarkdownNode[] = []
     let n = 0
     for (const child of node.children) {
       if (child.kind !== 'list_item') {
@@ -204,9 +212,9 @@ class Exporter {
   }
 
   /** An item is a tight run of inline text plus nested blocks, one per line. */
-  private item(node: RedNode, depth: number): string {
+  private item(node: MarkdownNode, depth: number): string {
     const out: string[] = []
-    let run: RedNode[] = []
+    let run: MarkdownNode[] = []
     const flush = (): void => {
       const text = this.flow(run, depth).replace(/\n\n/g, '\n').trim()
       if (text) out.push(text)
@@ -225,13 +233,13 @@ class Exporter {
 
   // ----- inline ---------------------------------------------------------------
 
-  private inlineChildren(children: readonly RedNode[], depth: number): string {
+  private inlineChildren(children: readonly MarkdownNode[], depth: number): string {
     let s = ''
     for (const c of children) s += this.inline(c, depth + 1)
     return s
   }
 
-  private inline(node: RedNode, depth: number): string {
+  private inline(node: MarkdownNode, depth: number): string {
     if (isNewline(node)) return '\n'
     if (depth > MAX_DEPTH) return this.escape(rawText(node))
     switch (node.kind) {
@@ -318,7 +326,7 @@ class Exporter {
   }
 
   private inlineCode(value: string): string {
-    const text = value.replace(/\n/g, ' ')
+    const text = value.replace(ZWSP, '').replace(/\n/g, ' ')
     if (text.trim() === '') return ''
     const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length))
     const fence = '`'.repeat(longest + 1)
@@ -364,11 +372,35 @@ class Exporter {
   }
 }
 
-/**
- * Export an osu! BBCode tree as portable GFM, reporting what had no form.
- * Never throws; on an unexpected tree it falls back to the plain text.
- */
-export function exportPortableMarkdown(root: RedNode): PortableMarkdownResult {
+/** Export portable GFM and a loss report directly from vNext syntax. */
+export function exportVNextPortableMarkdown(revision: VNextDocumentRevision): PortableMarkdownResult {
+  const { source, syntax } = revision
+  const project = (view: VNextNodeView): MarkdownNode => {
+    const kind = view.kindName
+    const attr = view.attrText(source) ?? ''
+    const value = attr.startsWith('=') ? attr.slice(1).trim().replace(/^"([\s\S]*)"$/, '$1') : ''
+    const content = () => source.slice(view.innerStart, view.innerEnd)
+    const metadata = kind === 'list' ? { ordered: Boolean(value) }
+      : kind === 'box' || kind === 'boxw' || kind === 'spoilerbox'
+        ? { title: value.replace(/:(?:#[0-9a-f]{3,8}|\$[\w.-]+)$/i, '') || (kind === 'spoilerbox' ? 'Spoiler' : '') }
+        : undefined
+    return {
+      kind,
+      text: kind === 'text' ? content() : attr,
+      metadata,
+      get children() {
+        const children = view.children()
+        if (kind === 'imagemap' || (children.length === 0 && kind !== 'text' && view.innerEnd > view.innerStart)) {
+          return [{ kind: 'text', text: content(), children: [] }]
+        }
+        return children.map(project)
+      },
+    }
+  }
+  return exportMarkdownTree(project(getVNextRootView(syntax)))
+}
+
+function exportMarkdownTree(root: MarkdownNode): PortableMarkdownResult {
   const exporter = new Exporter()
   if (!root) return { markdown: '', losses: [] }
   try {

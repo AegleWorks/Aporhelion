@@ -20,8 +20,8 @@
  */
 
 import type { Diagnostic, FixOperation } from '../Types/diagnostics'
-import type { RedNode } from '../Syntax/RedNode'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
+import type { SurgicalEdit } from '../Utils/textDiff'
 import { getCodeFix } from './CodeFixRegistry'
 import { ensureValidatorFixes } from './validatorFixes'
 import { AcceptedEdits, mergeInsertionRuns, type FixCandidate } from './fixSet'
@@ -69,7 +69,7 @@ export interface FixAllOptions {
 export interface FixAllTarget {
   getSource(): string
   getDiagnostics(): Diagnostic[]
-  findNode?(diagnostic: Diagnostic): RedNode | null
+  findNode?(diagnostic: Diagnostic): VNextVisualNode | null
   transact(edits: SurgicalEdit[]): void
 }
 
@@ -105,7 +105,7 @@ export function planFixAllGroups(
   source: string,
   diagnostics: readonly Diagnostic[],
   equivalenceKey: string,
-  findNode: (diagnostic: Diagnostic) => RedNode | null = () => null,
+  findNode: (diagnostic: Diagnostic) => VNextVisualNode | null = () => null,
 ): { groups: FixCandidate[]; deferred: number } {
   ensureValidatorFixes()
   let deferred = 0
@@ -117,10 +117,10 @@ export function planFixAllGroups(
     if (!provider) continue
     // `node` resolves only if the provider reads it. No built-in does, and
     // resolving it eagerly was a tree search per finding.
-    let node: RedNode | null | undefined
+    let node: VNextVisualNode | null | undefined
     const context = {
       source,
-      get node(): RedNode | null {
+      get node(): VNextVisualNode | null {
         if (node === undefined) node = findNode(diagnostic)
         return node
       },
@@ -174,7 +174,7 @@ export function planFixAll(
   source: string,
   diagnostics: Diagnostic[],
   equivalenceKey: string,
-  findNode: (diagnostic: Diagnostic) => RedNode | null = () => null,
+  findNode: (diagnostic: Diagnostic) => VNextVisualNode | null = () => null,
 ): FixAllPlan {
   const { groups, deferred } = planFixAllGroups(source, diagnostics, equivalenceKey, findNode)
   const accepted: SurgicalEdit[] = []

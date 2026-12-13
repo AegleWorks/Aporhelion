@@ -55,6 +55,7 @@ export function readElementOccurrenceId(el: Element | null): OccurrenceId | null
 
 function queryElementByOccId(container: HTMLElement, occId: OccurrenceId): Element | null {
   return (
+    container.querySelector(`[data-occ-id="${occId}"]:not([data-vnext-block])`) ??
     container.querySelector(`[data-occ-id="${occId}"]`) ??
     container.querySelector(`[data-node-id="occ-${occId}"]`)
   )

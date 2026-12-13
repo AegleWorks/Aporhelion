@@ -9,7 +9,8 @@
  *  4. extractDocumentStatsView  (replaces QuasarEngineService.ts)
  */
 
-import type { ChunkId, OccurrenceId, Utf16Offset } from './contracts'
+import { VNEXT_FLAG_HAS_COLOR } from './VNextParser'
+import type { OccurrenceId, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, walkPreorder } from './SyntaxCursor'
 import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
@@ -107,6 +108,8 @@ export interface FusedQueryViewsResult {
   readonly branchesPruned: number
 }
 
+type ColorVisitor = (color: string, start: number, end: number) => void
+
 interface RelativeChunkViews {
   readonly outline: readonly { occId: OccurrenceId; kind: string; relStart: number; relEnd: number; label: string }[]
   readonly sections: readonly { occId: OccurrenceId; kind: string; relStart: number; relEnd: number; title: string }[]
@@ -115,13 +118,18 @@ interface RelativeChunkViews {
 
 /**
  * Phase 7A: Fused single-pass query view extractor with:
- *  - Selective per-ChunkId memoization (untouched chunks across revisions cost 0 re-scan!)
+ *  - Selective per-chunk memoization (untouched chunks across revisions cost 0 re-scan!)
  *  - Monoidal branch pruning for landmark-only queries (`extractOutlinePruned`)
  */
 export class VNextQueryViewsCache {
-  private readonly byChunk = new Map<ChunkId, RelativeChunkViews>()
+  private byChunk = new WeakMap<VNextSyntaxChunk, RelativeChunkViews>()
 
-  clear(): void { this.byChunk.clear() }
+  clear(): void { this.byChunk = new WeakMap() }
+
+  forEachColor(rev: VNextDocumentRevision, visit: ColorVisitor): void {
+    if (rev.tokenIndex.pages.length && !(rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
+    this.collect(rev, visit)
+  }
 
   /** Monoidally pruned outline query: skips any branch with landmarkCount === 0 in O(1)! */
   extractOutlinePruned(rev: VNextDocumentRevision): { outline: OutlineEntry[]; branchesPruned: number; chunksScanned: number } {
@@ -167,8 +175,14 @@ export class VNextQueryViewsCache {
     return { outline, branchesPruned, chunksScanned }
   }
 
-  /** Fused single-pass extraction of ALL 4 views with per-ChunkId memoization. */
+  /** Fused single-pass extraction of ALL 4 views with per-chunk memoization. */
   extractAllViewsFused(rev: VNextDocumentRevision): FusedQueryViewsResult {
+    return this.collect(rev)
+  }
+
+  private collect(rev: VNextDocumentRevision, onColor?: ColorVisitor): FusedQueryViewsResult {
+    // Synthetic trees have no token pages or parser flags.
+    const pruneColors = onColor && rev.tokenIndex.pages.length > 0
     const outline: OutlineEntry[] = []
     const sections: DetectedSection[] = []
     const colors: ColorSpan[] = []
@@ -177,7 +191,7 @@ export class VNextQueryViewsCache {
     let chunksScanned = 0
 
     const scanChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset): RelativeChunkViews => {
-      const cached = this.byChunk.get(chunk.chunkId)
+      const cached = this.byChunk.get(chunk)
       if (cached !== undefined) {
         chunksReused++
         return cached
@@ -206,13 +220,21 @@ export class VNextQueryViewsCache {
       }
 
       const views: RelativeChunkViews = { outline: cOut, sections: cSec, colors: cCol }
-      this.byChunk.set(chunk.chunkId, views)
+      this.byChunk.set(chunk, views)
       return views
     }
 
     const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+      if (pruneColors && !(item.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
       if (item.kind === 'chunk') {
         const v = scanChunk(item, baseOff)
+        for (const c of v.colors) {
+          const start = baseOff + c.relStart
+          const end = baseOff + c.relEnd
+          if (onColor) onColor(c.color, start, end)
+          else colors.push({ occurrenceId: c.occId, color: c.color, start, end })
+        }
+        if (onColor) return
         for (let i = 0; i < v.outline.length; i++) {
           const e = v.outline[i]
           outline.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, label: e.label })
@@ -221,18 +243,15 @@ export class VNextQueryViewsCache {
           const e = v.sections[i]
           sections.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, title: e.title })
         }
-        for (let i = 0; i < v.colors.length; i++) {
-          const e = v.colors[i]
-          colors.push({ occurrenceId: e.occId, color: e.color, start: baseOff + e.relStart, end: baseOff + e.relEnd })
-        }
       } else if (item.kind === 'container') {
         const k = kinds[item.kindId]
-        if (OUTLINE_KINDS.has(k) || SECTION_KINDS.has(k) || k === 'color') {
+        if (k === 'color' || (!onColor && (OUTLINE_KINDS.has(k) || SECTION_KINDS.has(k)))) {
           const raw = item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading)
           const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
           if (OUTLINE_KINDS.has(k)) outline.push({ occurrenceId: item.occurrenceId, kind: k, start: baseOff, end: baseOff + item.utf16Width, label: val || k })
           if (SECTION_KINDS.has(k)) sections.push({ occurrenceId: item.occurrenceId, kind: k, start: baseOff, end: baseOff + item.utf16Width, title: val || k })
-          if (k === 'color' && val) colors.push({ occurrenceId: item.occurrenceId, color: val, start: baseOff, end: baseOff + item.utf16Width })
+          if (onColor && val) onColor(val, baseOff, baseOff + item.utf16Width)
+          else if (k === 'color' && val) colors.push({ occurrenceId: item.occurrenceId, color: val, start: baseOff, end: baseOff + item.utf16Width })
         }
         visit(item.body, baseOff + item.leading)
       } else {

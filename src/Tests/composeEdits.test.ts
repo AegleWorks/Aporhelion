@@ -1,108 +1,107 @@
 import { describe, it, expect } from 'vitest'
-import { composeEditPasses } from '../Edits/composeEdits'
-import { applyEditsToSource } from '../Edits/applyEdits'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import { composeUtf16EditPasses, applyUtf16EditsToString } from '../VNext/VNextEditPlan'
+import type { Utf16Edit } from '../VNext/contracts'
 
 /**
- * `composeEditPasses` folds the chain of passes `optimizeBBCodeFully` runs
- * into ONE `SurgicalEdit[]` addressed to the very first source — what lets
+ * `composeUtf16EditPasses` folds the chain of passes `optimizeRevisionFully` runs
+ * into ONE `Utf16Edit[]` addressed to the very first source — what lets
  * the in-place minifier reach the same fixpoint the export does, in a single
  * undo stop. These cases are plain strings, not BBCode: the composer only
  * ever sees offsets and opaque replacement text, never tags.
  */
 
-describe('composeEditPasses — trivial inputs', () => {
+describe('composeUtf16EditPasses — trivial inputs', () => {
   it('returns no edits for an empty pass list', () => {
-    expect(composeEditPasses('hello world', [])).toEqual([])
+    expect(composeUtf16EditPasses('hello world', [])).toEqual([])
   })
 
   it('returns no edits when every pass is empty', () => {
-    expect(composeEditPasses('hello', [[], []])).toEqual([])
+    expect(composeUtf16EditPasses('hello', [[], []])).toEqual([])
   })
 
   it('handles an empty source with no passes', () => {
-    expect(composeEditPasses('', [])).toEqual([])
+    expect(composeUtf16EditPasses('', [])).toEqual([])
   })
 
   it('ignores an empty pass mixed in with real ones', () => {
-    const real: SurgicalEdit[] = [{ start: 0, end: 0, text: '>' }]
-    expect(composeEditPasses('hello', [[], real, []])).toEqual(real)
+    const real: Utf16Edit[] = [{ start: 0, end: 0, insertedText: '>' }]
+    expect(composeUtf16EditPasses('hello', [[], real, []])).toEqual(real)
   })
 })
 
-describe('composeEditPasses — deletion/insertion interplay', () => {
+describe('composeUtf16EditPasses — deletion/insertion interplay', () => {
   const SOURCE = '0123456789'
 
   it('pass 2 deleting exactly what pass 1 inserted composes to nothing', () => {
     // pass 1: '01234' + 'abc' + '56789'  (insert before '5')
-    const pass1: SurgicalEdit[] = [{ start: 5, end: 5, text: 'abc' }]
+    const pass1: Utf16Edit[] = [{ start: 5, end: 5, insertedText: 'abc' }]
     // pass 2, over the 13-char pass-1 output: delete the 'abc' just inserted
-    const pass2: SurgicalEdit[] = [{ start: 5, end: 8, text: '' }]
+    const pass2: Utf16Edit[] = [{ start: 5, end: 8, insertedText: '' }]
 
-    const composed = composeEditPasses(SOURCE, [pass1, pass2])
+    const composed = composeUtf16EditPasses(SOURCE, [pass1, pass2])
 
     expect(composed).toEqual([])
-    expect(applyEditsToSource(SOURCE, composed)).toBe(SOURCE)
+    expect(applyUtf16EditsToString(SOURCE, composed)).toBe(SOURCE)
   })
 
   it('pass 2 re-inserting exactly what pass 1 deleted composes to NO edit', () => {
     // pass 1: delete '567' -> '01234' + '89'
-    const pass1: SurgicalEdit[] = [{ start: 5, end: 8, text: '' }]
+    const pass1: Utf16Edit[] = [{ start: 5, end: 8, insertedText: '' }]
     // pass 2, over the 7-char pass-1 output: re-insert '567' right before '8'
-    const pass2: SurgicalEdit[] = [{ start: 5, end: 5, text: '567' }]
+    const pass2: Utf16Edit[] = [{ start: 5, end: 5, insertedText: '567' }]
 
-    const composed = composeEditPasses(SOURCE, [pass1, pass2])
+    const composed = composeUtf16EditPasses(SOURCE, [pass1, pass2])
 
     expect(composed).toEqual([])
-    expect(applyEditsToSource(SOURCE, composed)).toBe(SOURCE)
+    expect(applyUtf16EditsToString(SOURCE, composed)).toBe(SOURCE)
   })
 
   it('composes a pass-2 edit that straddles a pass-1 insertion boundary', () => {
     // pass 1: insert 'XY' before '5' -> '01234' + 'XY' + '56789' (12 chars)
-    const pass1: SurgicalEdit[] = [{ start: 5, end: 5, text: 'XY' }]
-    // pass 2, over that 12-char text: replace [3,9) = '34XY56' with 'Z'.
+    const pass1: Utf16Edit[] = [{ start: 5, end: 5, insertedText: 'XY' }]
+    // pass 2, over that 12-char insertedText: replace [3,9) = '34XY56' with 'Z'.
     // That span covers original '34' (offsets 3-4), all of pass 1's 'XY',
     // and original '56' (offsets 5-6) — straddling the insertion on both sides.
-    const pass2: SurgicalEdit[] = [{ start: 3, end: 9, text: 'Z' }]
+    const pass2: Utf16Edit[] = [{ start: 3, end: 9, insertedText: 'Z' }]
 
-    const composed = composeEditPasses(SOURCE, [pass1, pass2])
+    const composed = composeUtf16EditPasses(SOURCE, [pass1, pass2])
 
     // Minimal composed form: original[3,7) ('3456') replaced by 'Z' — the
     // inserted 'XY' never touched the original source, so it disappears
     // entirely rather than showing up as a separate edit.
-    expect(composed).toEqual([{ start: 3, end: 7, text: 'Z' }])
-    expect(applyEditsToSource(SOURCE, composed)).toBe('012Z789')
+    expect(composed).toEqual([{ start: 3, end: 7, insertedText: 'Z' }])
+    expect(applyUtf16EditsToString(SOURCE, composed)).toBe('012Z789')
   })
 
   it('deletions that meet across two passes merge into one composed edit', () => {
     const source = 'abcdefgh'
     // pass 1: delete 'cde' -> 'ab' + 'fgh'
-    const pass1: SurgicalEdit[] = [{ start: 2, end: 5, text: '' }]
+    const pass1: Utf16Edit[] = [{ start: 2, end: 5, insertedText: '' }]
     // pass 2, over the 5-char 'abfgh': delete 'fgh' -> 'ab'
-    const pass2: SurgicalEdit[] = [{ start: 2, end: 5, text: '' }]
+    const pass2: Utf16Edit[] = [{ start: 2, end: 5, insertedText: '' }]
 
-    const composed = composeEditPasses(source, [pass1, pass2])
+    const composed = composeUtf16EditPasses(source, [pass1, pass2])
 
-    expect(composed).toEqual([{ start: 2, end: 8, text: '' }])
-    expect(applyEditsToSource(source, composed)).toBe('ab')
+    expect(composed).toEqual([{ start: 2, end: 8, insertedText: '' }])
+    expect(applyUtf16EditsToString(source, composed)).toBe('ab')
   })
 
   it('composes insertions at the start and end across two passes', () => {
     const source = 'hello'
     // pass 1: prepend '[' -> '[hello' (6 chars)
-    const pass1: SurgicalEdit[] = [{ start: 0, end: 0, text: '[' }]
+    const pass1: Utf16Edit[] = [{ start: 0, end: 0, insertedText: '[' }]
     // pass 2, over the 6-char '[hello': append ']' at the very end
-    const pass2: SurgicalEdit[] = [{ start: 6, end: 6, text: ']' }]
+    const pass2: Utf16Edit[] = [{ start: 6, end: 6, insertedText: ']' }]
 
-    const composed = composeEditPasses(source, [pass1, pass2])
+    const composed = composeUtf16EditPasses(source, [pass1, pass2])
 
     // Both insertions are addressed back to the ORIGINAL offsets (0 and 5),
     // not the 6 that pass 2 saw.
     expect(composed).toEqual([
-      { start: 0, end: 0, text: '[' },
-      { start: 5, end: 5, text: ']' },
+      { start: 0, end: 0, insertedText: '[' },
+      { start: 5, end: 5, insertedText: ']' },
     ])
-    expect(applyEditsToSource(source, composed)).toBe('[hello]')
+    expect(applyUtf16EditsToString(source, composed)).toBe('[hello]')
   })
 })
 
@@ -136,12 +135,12 @@ function randomText(rand: () => number, length: number): string {
 
 /**
  * One random, valid pass over a text of `length` characters: sorted and
- * pairwise non-overlapping, exactly the precondition `composeEditPasses`
+ * pairwise non-overlapping, exactly the precondition `composeUtf16EditPasses`
  * documents.
  */
-function randomPass(rand: () => number, length: number): SurgicalEdit[] {
+function randomPass(rand: () => number, length: number): Utf16Edit[] {
   const count = Math.floor(rand() * 4) // 0..3 edits per pass
-  const edits: SurgicalEdit[] = []
+  const edits: Utf16Edit[] = []
   let cursor = 0
   let previousWasInsertionHere = false
 
@@ -159,7 +158,7 @@ function randomPass(rand: () => number, length: number): SurgicalEdit[] {
     }
 
     const end = start + width
-    edits.push({ start, end, text: randomText(rand, Math.floor(rand() * 5)) })
+    edits.push({ start, end, insertedText: randomText(rand, Math.floor(rand() * 5)) })
     previousWasInsertionHere = width === 0
     cursor = end
   }
@@ -167,7 +166,7 @@ function randomPass(rand: () => number, length: number): SurgicalEdit[] {
   return edits
 }
 
-describe('composeEditPasses — seeded random property', () => {
+describe('composeUtf16EditPasses — seeded random property', () => {
   it('matches sequential application for random chains of random passes', () => {
     const rand = mulberry32(FUZZ_SEED)
 
@@ -175,25 +174,25 @@ describe('composeEditPasses — seeded random property', () => {
       const source = randomText(rand, Math.floor(rand() * 40))
       const passCount = 1 + Math.floor(rand() * 4) // 1..4 passes
 
-      const passes: SurgicalEdit[][] = []
+      const passes: Utf16Edit[][] = []
       let current = source
       for (let p = 0; p < passCount; p++) {
         const pass = randomPass(rand, current.length)
         passes.push(pass)
-        current = applyEditsToSource(current, pass)
+        current = applyUtf16EditsToString(current, pass)
       }
 
-      const composed = composeEditPasses(source, passes)
+      const composed = composeUtf16EditPasses(source, passes)
 
       // Sorted, pairwise non-overlapping, and free of no-op edits.
       for (let i = 0; i < composed.length; i++) {
         const edit = composed[i]
         expect(edit.start).toBeLessThanOrEqual(edit.end)
-        expect(edit.start === edit.end && edit.text === '').toBe(false)
+        expect(edit.start === edit.end && edit.insertedText === '').toBe(false)
         if (i > 0) expect(composed[i - 1].end).toBeLessThanOrEqual(edit.start)
       }
 
-      expect(applyEditsToSource(source, composed)).toBe(current)
+      expect(applyUtf16EditsToString(source, composed)).toBe(current)
     }
   })
 })

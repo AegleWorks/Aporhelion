@@ -27,12 +27,12 @@ import {
 import { toTokenResolver, resolveTokenValue } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
 import { evaluateEffect, parseEffectParams, type EffectKind } from '../Utils/EffectMath'
-import { beatmapCardHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
+import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
 import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/compositionSpec'
-import type { OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
+import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import type { VNextDedicatedQueries } from './SemanticOverlays'
-import { extractSourceAttrText } from './SyntaxCursor'
+import { extractSourceAttrText, findAtOffset } from './SyntaxCursor'
 import {
   VNextChildBranch,
   VNextContainerNode,
@@ -116,6 +116,12 @@ function escapeHtml(str: string): string {
 function stripAttrEq(raw: string | undefined): string {
   if (!raw) return ''
   return raw.startsWith('=') ? raw.slice(1) : raw
+}
+
+function unquoteAttribute(value: string): string {
+  const text = value.trim()
+  const quote = text[0]
+  return text.length > 1 && (quote === '"' || quote === "'") && text.endsWith(quote) ? text.slice(1, -1) : text
 }
 
 function safeHref(rawUrl: string): string | null {
@@ -270,25 +276,27 @@ function renderImagemapHtml(
   idAttr: string,
   isOsu: boolean,
   mediaProxy?: (url: string) => string,
+  areaAttr?: (offset: number) => string,
 ): string {
   if (isOsu && !isOsuImagemapBody(rawText)) {
     return `<span${idAttr}>${escapeHtml(`[imagemap]${rawText}[/imagemap]`)}</span>`
   }
-  const textLines = rawText.split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
+  const textLines = [...rawText.matchAll(/[^\r\n]+/g)].filter((line) => line[0].trim())
   if (textLines.length === 0) {
     return `<div class="media-error" data-bb-empty="imagemap">[imagemap] missing image URL</div>`
   }
-  const rawImageUrl = textLines[0]
+  const rawImageUrl = textLines[0][0].trim()
   if (!rawImageUrl.startsWith('http://') && !rawImageUrl.startsWith('https://')) {
     return `<div class="media-error" data-bb-empty="imagemap">[imagemap] invalid image URL: ${escapeHtml(rawImageUrl)}</div>`
   }
   const imageUrl = mediaProxy ? mediaProxy(rawImageUrl) : rawImageUrl
   let areas = ''
   for (let i = 1; i < textLines.length; i++) {
-    const fields = parseImagemapFields(textLines[i])
+    const fields = parseImagemapFields(textLines[i][0].trim())
     if (fields === null) continue
     const { x, y, w, h, url, label } = fields
     if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(w) || Number.isNaN(h)) continue
+    const attr = areaAttr?.(textLines[i].index) ?? ''
     let areaUrl = url
     if (areaUrl && !areaUrl.startsWith('http://') && !areaUrl.startsWith('https://') && !areaUrl.startsWith('mailto:')) {
       areaUrl = 'https://' + areaUrl
@@ -298,10 +306,10 @@ function renderImagemapHtml(
       const title = ` title="${escapeHtml(label)}"`
       const href = osuPurifiedHref(areaUrl)
       areas += url === '#'
-        ? `<span class="imagemap__link" style="${pos}"${title}></span>`
-        : `<a class="imagemap__link"${href ? ` href="${escapeHtml(href)}"` : ''} style="${pos}"${title}></a>`
+        ? `<span class="imagemap__link"${attr} style="${pos}"${title}></span>`
+        : `<a class="imagemap__link"${attr}${href ? ` href="${escapeHtml(href)}"` : ''} style="${pos}"${title}></a>`
     } else {
-      areas += `<a href="${escapeHtml(areaUrl)}" target="_blank" rel="noopener" class="imagemap-area bbcode-imap-area" style="position:absolute;left:${x}%;top:${y}%;width:${w}%;height:${h}%;" title="${escapeHtml(label || 'Link')}"></a>`
+      areas += `<a href="${escapeHtml(areaUrl)}" target="_blank" rel="noopener" class="imagemap-area bbcode-imap-area"${attr} style="position:absolute;left:${x}%;top:${y}%;width:${w}%;height:${h}%;" title="${escapeHtml(label || 'Link')}"></a>`
     }
   }
   if (isOsu) {
@@ -390,6 +398,8 @@ export interface VNextRenderOptions extends VNextExternalResolvers {
    * Defaults to `false` so standard rendering and exports NEVER emit temporary `blob:` URLs.
    */
   readonly allowBlobImages?: boolean
+  /** Render author-entered newlines in box titles as visible breaks. */
+  readonly boxTitleLineBreaks?: boolean
   /** Visual theme for markup classes ('osu' | 'lyne' | 'miliastry'). Default: 'osu'. */
   readonly theme?: 'osu' | 'lyne' | 'miliastry'
   /** Optional revision + dedicatedQueries to enable OsuSemanticOverlay (OsuTitleClaims). */
@@ -407,6 +417,22 @@ export interface VNextRenderOptions extends VNextExternalResolvers {
   readonly windowRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset }
 }
 
+/** Static HTML rendering for a standalone BBCode string. */
+export function renderVNextSourceHtml(
+  source: string,
+  options: VNextRenderOptions & Partial<DialectConfig> = {},
+): string {
+  const {
+    dialect = 'miliastry',
+    pairing = 'quasar',
+    strictMode = false,
+    tagRegistryVersion = options.pluginRegistry?.version ?? 1,
+    theme = dialect,
+  } = options
+  const revision = createDocumentRevision(source, { dialect, pairing, strictMode, tagRegistryVersion })
+  return renderVNextDocumentHtml(revision.syntax, revision.source, { ...options, theme })
+}
+
 export function renderVNextDocumentHtml(
   snapshot: VNextSyntaxSnapshot,
   source: SourceSnapshot,
@@ -421,6 +447,12 @@ export function renderVNextDocumentHtml(
     emitNodeIds
       ? (emitIds ? ` data-node-id="${id}" data-occ-id="${id}"` : ` data-node-id="${id}"`)
       : (emitIds ? ` data-occ-id="${id}"` : '')
+  const renderMap = (bodyStart: number, bodyEnd: number, id: OccurrenceId) =>
+    renderImagemapHtml(source.slice(bodyStart, bodyEnd), nodeAndOccAttr(id), isOsu, options.mediaProxy,
+      folioMode ? (offset) => {
+        const leaf = findAtOffset(snapshot, bodyStart + offset)
+        return leaf?.kindName === 'text' ? nodeAndOccAttr(leaf.occurrenceId) : ''
+      } : undefined)
   const inlineNodeAttr = (id: OccurrenceId) => (emitNodeIds ? ` data-node-id="${id}"` : '')
   const theme = options.theme ?? 'osu'
   const isLyne = theme === 'lyne'
@@ -455,11 +487,9 @@ export function renderVNextDocumentHtml(
     let idx = out.length - 1
     while (idx >= startIdx) {
       const piece = out[idx]
-      if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>'))) {
-        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden></span>`
-        idx--
-      } else if (piece.startsWith('<div class="bb-empty-line"')) {
-        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden></span>`
+      if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>')) || piece.startsWith('<div class="bb-empty-line"')) {
+        const id = piece.match(/ data-occ-id="\d+"/)?.[0] ?? ''
+        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden${id}></span>`
         idx--
       } else if (piece.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
         idx--
@@ -558,7 +588,8 @@ export function renderVNextDocumentHtml(
       }, escapeHtml)
     }
     if (kind === 'progress') {
-      const val = Number(kv.value ?? attrRaw ?? '50')
+      const positional = /^(-?\d+(?:\.\d+)?)(?=\s|$)/.exec(attrRaw)?.[1]
+      const val = Number(kv.value ?? positional ?? '50')
       return progressHTML({
         id: idAttr,
         percent: Number.isFinite(val) ? Math.max(0, Math.min(100, val)) : 50,
@@ -604,7 +635,7 @@ export function renderVNextDocumentHtml(
         return [`<pre class="${isLyne ? 'lyne-code' : 'bbcode-code'}"${idAttr}><code>`, '</code></pre>']
       case 'quote': {
         if (isOsu) {
-          const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+          const raw = unquoteAttribute(stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)))
           const header = raw ? `<div style="margin-bottom:8px"><strong>${escapeHtml(raw)} wrote:</strong></div>` : ''
           return [`<blockquote${idAttr}>${header}`, '</blockquote>']
         }
@@ -636,16 +667,16 @@ export function renderVNextDocumentHtml(
       case 'imagemap': return [`<div class="bbcode-imagemap"${idAttr}>`, '</div>']
       case 'paragraph': return [`<span class="bb-paragraph"${idAttr}>`, '</span>']
       case 'color': {
-        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const raw = unquoteAttribute(stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
         const safe = sanitizeColor(resolved)
         return safe ? [`<span${inlineIdAttr} style="color:${safe};">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
       case 'font_size': {
-        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const raw = unquoteAttribute(stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
         const safe = sanitizeFontSize(resolved)
-        return safe ? [`<span${inlineIdAttr} style="font-size:${safe}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
+        return safe ? [`<span${inlineIdAttr} style="font-size:${isLyne ? safe : Math.min(200, Number(safe))}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
       case 'url': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
@@ -690,9 +721,9 @@ export function renderVNextDocumentHtml(
         const hasExplicitEq = rawWithEq.startsWith('=')
         const rawAttr = stripAttrEq(rawWithEq)
         const defaultLabel = isOsu ? 'SPOILER' : 'Spoiler'
-        const displayTitle = hasExplicitEq ? rawAttr : (rawAttr || defaultLabel)
+        const displayTitle = hasExplicitEq ? (isOsu ? rawAttr : unquoteAttribute(rawAttr)) : (rawAttr || defaultLabel)
         const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
-        const titleHtml = titleSubtree
+        const rawTitleHtml = titleSubtree
           ? renderVNextDocumentHtml(titleSubtree, {
               utf16Length: rawAttr.length,
               reader: rawAttr,
@@ -702,6 +733,9 @@ export function renderVNextDocumentHtml(
           : folioMode
             ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${escapeHtml(displayTitle)}</span>`
             : escapeHtml(displayTitle)
+        const titleHtml = options.boxTitleLineBreaks === false
+          ? rawTitleHtml.replace(/<br\s*\/?>/g, '\n')
+          : rawTitleHtml.replace(/\r\n?|\n/g, '<br>')
         const bodyNodeAttr = options.emitNodeIds === true && !folioMode ? ` data-node-id="${occId}:body"` : ''
         if (isOsu) {
           return [
@@ -925,12 +959,19 @@ export function renderVNextDocumentHtml(
         return
       }
 
+      if (k === 'divider') {
+        const label = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l || w))
+        out.push(dividerHTML(nodeAndOccAttr(occId), label, escapeHtml))
+        return
+      }
+
       // osu! Card tags
       if (k === 'profilecard' || k === 'beatmap' || k === 'progress' || k === 'score') {
         const openDelim = l > 0 ? source.slice(s, s + l) : ''
         const spaceIdx = openDelim.search(/\s/)
         const openKv = spaceIdx > 0 && openDelim.endsWith(']') ? openDelim.slice(spaceIdx, -1) : ''
-        const attrRaw = openKv || stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        const attr = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
+        const attrRaw = k === 'progress' && /^\[progress=/i.test(openDelim) ? attr : openKv || attr
         const inner = source.slice(s + l, s + w - t)
         out.push(renderCard(k, attrRaw, inner, nodeAndOccAttr(occId)))
         return
@@ -1017,9 +1058,7 @@ export function renderVNextDocumentHtml(
         eatNewlinesRemaining = 0
         eatFromGhost = false
         ghostSwallowedRun = false
-        const idPart = nodeAndOccAttr(occId)
-        const rawBody = source.slice(s + l, s + w - t)
-        const html = renderImagemapHtml(rawBody, idPart, isOsu, options.mediaProxy)
+        const html = renderMap(s + l, s + w - t, occId)
         out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
         eatNewlinesRemaining = afterCloseBudget('imagemap')
         return
@@ -1080,7 +1119,7 @@ export function renderVNextDocumentHtml(
             out.push(rendered)
           }
         } else if (k === 'spacing') {
-          const idPart = inlineNodeAttr(occId)
+          const idPart = nodeAndOccAttr(occId)
           if (eatNewlinesRemaining > 0 && w === 1) {
             eatNewlinesRemaining--
             if (eatFromGhost) ghostSwallowedRun = true
@@ -1094,7 +1133,7 @@ export function renderVNextDocumentHtml(
           eatFromGhost = false
           out.push(`<br${idPart}>`)
         } else if (k === 'empty_line') {
-          const idPart = inlineNodeAttr(occId)
+          const idPart = nodeAndOccAttr(occId)
           if (eatNewlinesRemaining > 0) {
             eatNewlinesRemaining--
             if (eatFromGhost) ghostSwallowedRun = true
@@ -1226,9 +1265,7 @@ export function renderVNextDocumentHtml(
         eatNewlinesRemaining = 0
         eatFromGhost = false
         ghostSwallowedRun = false
-        const idPart = nodeAndOccAttr(item.occurrenceId)
-        const rawBody = source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing)
-        const html = renderImagemapHtml(rawBody, idPart, isOsu, options.mediaProxy)
+        const html = renderMap(baseOff + item.leading, baseOff + item.utf16Width - item.trailing, item.occurrenceId)
         out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
         eatNewlinesRemaining = afterCloseBudget('imagemap')
         return
@@ -1339,4 +1376,15 @@ export function renderVNextDocumentHtml(
 
   visit(snapshot.root, 0)
   return out.join('')
+}
+
+/** Render a mounted block with the same occurrence IDs as its owning document. */
+export function renderVNextCanvasBlock(
+  revision: VNextDocumentRevision,
+  onlyOccurrenceId: OccurrenceId,
+  options?: VNextRenderOptions,
+): string {
+  return renderVNextDocumentHtml(revision.syntax, revision.source, {
+    ...options, revision, onlyOccurrenceId, emitOccurrenceIds: true,
+  })
 }

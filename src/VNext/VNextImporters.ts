@@ -5,6 +5,14 @@
  * (via createSyntheticRevision — ZERO GreenNode / RedNode materialization!).
  */
 
+import type { MarkdownNode } from '../Markdown/MarkdownAST'
+import { scanMarkdown } from '../Markdown/MarkdownLexer'
+import { parseInlineMarkdown, parseMarkdown } from '../Markdown/MarkdownParser'
+import { rewriteMarkdownBlocks } from '../MilHibri/MarkdownBlocks'
+import { usesBBCodeStructure } from '../MilHibri/sourceMode'
+import { getVNextRootView, type VNextNodeView } from './VNextCommands'
+import { exportVNextBBCode } from './VNextExporter'
+import { findAncestorsAtOffset } from './SyntaxCursor'
 import { EXPERIMENTAL_REFERENCE_LAYOUT, type DialectConfig, type VNextLayoutConfig } from './contracts'
 import {
   createDocumentRevision,
@@ -15,23 +23,42 @@ import {
 
 // ─── 1. Markdown Importer ────────────────────────────────────────────────────
 
-function parseMarkdownInline(line: string): SyntheticNodeInput[] {
-  const out: SyntheticNodeInput[] = []
-  const re = /(\*\*([^*]+)\*\*|\*([^*]+)\*|`([^`]+)`|\[([^\]]+)\]\(([^)]+)\))/g
-  let last = 0
-  let m: RegExpExecArray | null
-  while ((m = re.exec(line)) !== null) {
-    if (m.index > last) out.push({ kind: 'text', text: line.slice(last, m.index) })
-    if (m[2] !== undefined) out.push({ kind: 'bold', children: [{ kind: 'text', text: m[2] }] })
-    else if (m[3] !== undefined) out.push({ kind: 'italic', children: [{ kind: 'text', text: m[3] }] })
-    else if (m[4] !== undefined) out.push({ kind: 'inline_code', children: [{ kind: 'text', text: m[4] }] })
-    else if (m[5] !== undefined && m[6] !== undefined) {
-      out.push({ kind: 'url', attrText: `=${m[6]}`, children: [{ kind: 'text', text: m[5] }] })
+function markdownNode(node: MarkdownNode): SyntheticNodeInput {
+  const children = 'children' in node ? node.children.map(markdownNode) : undefined
+  const attr = (value: string | number | undefined) => value ? `=${value}` : undefined
+  switch (node.type) {
+    case 'text': return { kind: 'text', text: node.value }
+    case 'spacing':
+    case 'empty_line': return { kind: node.type, text: '\n' }
+    case 'code_block':
+    case 'code_inline': return {
+      kind: node.type === 'code_block' ? 'code' : 'inline_code',
+      children: [{ kind: 'text', text: node.value }],
     }
-    last = m.index + m[0].length
+    case 'strong': return { kind: 'bold', children }
+    case 'emphasis': return { kind: 'italic', children }
+    case 'heading': return { kind: 'heading', attrText: attr(node.level), children }
+    case 'blockquote': return { kind: 'quote', attrText: attr(node.source), children }
+    case 'link': return { kind: 'url', attrText: attr(node.url), children }
+    case 'image': return { kind: 'image', children: [{ kind: 'text', text: node.url }] }
+    case 'list': return { kind: 'list', attrText: node.ordered ? '=1' : undefined, children }
+    case 'color':
+    case 'notice':
+    case 'wnotice': return { kind: node.type, attrText: attr(node.color), children }
+    case 'font': return { kind: 'font', attrText: attr(node.font), children }
+    case 'font_size': return { kind: 'font_size', attrText: attr(node.size), children }
+    case 'box':
+    case 'spoilerbox': return { kind: node.type, attrText: attr(node.rawTitle ?? node.title), children }
+    case 'bbcode_tag': {
+      const name = node.tagName.toLowerCase()
+      return {
+        kind: name === 'img' ? 'image' : name === 'youtube' ? 'video' : name,
+        attrText: attr(node.attrValue),
+        children,
+      }
+    }
+    default: return { kind: node.type, children }
   }
-  if (last < line.length) out.push({ kind: 'text', text: line.slice(last) })
-  return out.length > 0 ? out : [{ kind: 'text', text: '' }]
 }
 
 export function importMarkdownToVNext(
@@ -39,66 +66,8 @@ export function importMarkdownToVNext(
   dialectConfig?: DialectConfig,
   layoutConfig: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
 ): VNextDocumentRevision {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
-  const nodes: SyntheticNodeInput[] = []
-  let inFence = false
-  let fenceLines: string[] = []
-  let listItems: SyntheticNodeInput[] = []
-
-  const flushList = () => {
-    if (listItems.length > 0) {
-      nodes.push({ kind: 'list', children: listItems })
-      listItems = []
-    }
-  }
-
-  for (const line of lines) {
-    if (line.trimStart().startsWith('```')) {
-      flushList()
-      if (inFence) {
-        nodes.push({ kind: 'code', children: [{ kind: 'text', text: fenceLines.join('\n') }] })
-        fenceLines = []
-        inFence = false
-      } else {
-        inFence = true
-      }
-      continue
-    }
-    if (inFence) { fenceLines.push(line); continue }
-
-    if (line.trim() === '') {
-      flushList()
-      nodes.push({ kind: 'empty_line', text: '\n' })
-      continue
-    }
-
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line)
-    if (heading) {
-      flushList()
-      nodes.push({ kind: 'heading', attrText: `=${heading[1].length}`, children: parseMarkdownInline(heading[2]) })
-      continue
-    }
-
-    const quote = /^>\s?(.*)$/.exec(line)
-    if (quote) {
-      flushList()
-      nodes.push({ kind: 'quote', children: parseMarkdownInline(quote[1]) })
-      continue
-    }
-
-    const li = /^[-*+]\s+(.*)$/.exec(line)
-    if (li) {
-      listItems.push({ kind: 'list_item', children: parseMarkdownInline(li[1]) })
-      continue
-    }
-
-    flushList()
-    nodes.push({ kind: 'paragraph', children: parseMarkdownInline(line) })
-  }
-  flushList()
-  if (inFence) nodes.push({ kind: 'code', children: [{ kind: 'text', text: fenceLines.join('\n') }] })
-
-  return createSyntheticRevision(nodes, dialectConfig, layoutConfig)
+  const document = parseMarkdown(scanMarkdown(markdown), { lineBreaks: 'soft' })
+  return createSyntheticRevision(document.children.map(markdownNode), dialectConfig, layoutConfig)
 }
 
 // ─── 2. HTML Importer ────────────────────────────────────────────────────────
@@ -285,16 +254,81 @@ export function importHtmlToVNext(
 
 // ─── 3. MilHibri Importer (Hybrid Markdown + BBCode) ─────────────────────────
 
+const HYBRID_LITERAL_NODES = new Set([
+  'code', 'inline_code', 'raw', 'noparse', 'plain', 'image', 'video', 'audio',
+  'imagemap', 'url', 'email', 'profile', 'style_tag',
+])
+
+function rewriteInlineCode(source: string, revision: VNextDocumentRevision): string {
+  const delimitedSpans = /(?<!`)(`+)([^\r\n]*?)\1(?!`)/g
+  return source.replace(delimitedSpans, (whole: string, fence: string, body: string, offset: number) => {
+    const closing = offset + whole.length - fence.length
+    const inTagOrLiteral = (position: number) =>
+      findAncestorsAtOffset(revision.syntax, position).some((node) =>
+        node.kindName !== 'document' && (
+          HYBRID_LITERAL_NODES.has(node.kindName) ||
+          position < node.innerStart || position >= node.innerEnd
+        ))
+    if (inTagOrLiteral(offset) || inTagOrLiteral(closing)) return whole
+    // Inline BBCode still recognizes tags. Disarm bracket syntax inside Markdown code spans.
+    return `[c]${body.replace(/\[/g, '[\u200b')}[/c]`
+  })
+}
+
 export function importMilHibriToVNext(
   source: string,
-  dialectConfig?: DialectConfig,
+  dialectConfig: DialectConfig = { dialect: 'miliastry', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1 },
   layoutConfig: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
 ): VNextDocumentRevision {
-  // If source contains BBCode tags and no Markdown block markers, parse natively as BBCode
-  const hasMarkdownBlocks = /^(?:#{1,6}\s|>\s|```|[-*+]\s)/m.test(source)
-  if (!hasMarkdownBlocks) {
-    return createDocumentRevision(source, dialectConfig, layoutConfig)
+  if (!usesBBCodeStructure(source)) return importMarkdownToVNext(source, dialectConfig, layoutConfig)
+  let rewritten = rewriteMarkdownBlocks(source).source
+  const config = { ...dialectConfig, pairing: 'osu' as const }
+  let revision = createDocumentRevision(rewritten, config, layoutConfig)
+  if (rewritten.includes('`')) {
+    const withInlineCode = rewriteInlineCode(rewritten, revision)
+    if (withInlineCode !== rewritten) {
+      rewritten = withInlineCode
+      revision = createDocumentRevision(rewritten, config, layoutConfig)
+    }
   }
-  // Hybrid: convert Markdown headings/lists/quotes/inline while preserving BBCode spans intact
-  return importMarkdownToVNext(source, dialectConfig, layoutConfig)
+  const edits: { start: number; end: number; text: string }[] = []
+
+  const visit = (node: VNextNodeView) => {
+    if (HYBRID_LITERAL_NODES.has(node.kindName)) return
+    let start = -1
+    let end = -1
+    const flush = () => {
+      if (start < 0) return
+      const text = rewritten.slice(start, end)
+      if (/[*~+`\[]/.test(text)) {
+        const nodes = parseInlineMarkdown(text)
+        if (nodes.some((item) => item.type !== 'text')) {
+          const result = createSyntheticRevision(nodes.map(markdownNode), config, layoutConfig)
+          edits.push({ start, end, text: exportVNextBBCode(result.syntax, result.source) })
+        }
+      }
+      start = -1
+    }
+    for (const child of node.children()) {
+      if (child.kindName === 'text') {
+        if (start < 0) start = child.utf16Start
+        end = child.utf16End
+      } else {
+        flush()
+        visit(child)
+      }
+    }
+    flush()
+  }
+
+  visit(getVNextRootView(revision.syntax))
+  if (edits.length === 0) return revision
+  const parts: string[] = []
+  let cursor = 0
+  for (const edit of edits) {
+    parts.push(rewritten.slice(cursor, edit.start), edit.text)
+    cursor = edit.end
+  }
+  parts.push(rewritten.slice(cursor))
+  return createDocumentRevision(parts.join(''), config, layoutConfig)
 }

@@ -18,7 +18,7 @@ import {
   VNextCanvasDocument,
   type VNextCanvasHost,
 } from './VNextCanvasDocument'
-import { toggleInlineFormatPlan } from './VNextCommands'
+import { replaceWithLineBreakVNext, toggleInlineFormatPlan } from './VNextCommands'
 
 function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne'): VNextDocumentRevision {
   return createDocumentRevision(source, {
@@ -182,6 +182,35 @@ describe('VNextSurgicalReconciler cursor-native DOM -> VNextEditPlan', () => {
 // ─── 3. VNextCanvasDocument & OwnedVNextCanvasHost ───────────────────────────
 
 describe('VNextCanvasDocument incremental patching, read-only guard, discard & history', () => {
+  it.each([
+    ['[box=T]first\nsecond[/box]', 'first'],
+    ['[list]\n[*]first\n[*]second\n[/list]', 'first'],
+    ['[box=T][i]first[/i]\n[/box]', 'first'],
+    ['[notice]first[/notice]', 'first'],
+    ['first', 'first'],
+  ])('keeps the caret on the inserted line in a later block of %s', (body, word) => {
+    const container = makeContainer()
+    const source = 'prefix\n\n' + body
+    const host = new OwnedVNextCanvasHost(source)
+    const canvas = new VNextCanvasDocument(container, { host, renderOptions: { theme: 'osu' } })
+    try {
+      canvas.show({ repaint: true })
+      const at = source.indexOf(word) + word.length
+      const selection = { start: at, end: at }
+      expect(canvas.restoreSelection(selection)).toBe(true)
+      expect(canvas.readSelection()).toEqual(selection)
+      const plan = replaceWithLineBreakVNext(canvas.revision!, selection)!
+      canvas.edit(plan)
+      expect(canvas.restoreSelection(plan.selection!)).toBe(true)
+      const range = window.getSelection()!.getRangeAt(0)
+      expect(exactSourceOffsetVNext(canvas.revision!, container, range.startContainer, range.startOffset))
+        .toBe(plan.selection!.start)
+    } finally {
+      canvas.dispose()
+      container.remove()
+    }
+  })
+
   it('preserves untouched block DOM identity across edits and supports undo/redo via OwnedVNextCanvasHost', () => {
     const container = makeContainer()
     try {

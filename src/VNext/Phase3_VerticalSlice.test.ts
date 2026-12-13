@@ -1,19 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { performance } from 'node:perf_hooks'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { BBCodeExporter } from '../Visitors/BBCodeExporter'
-import { HTMLRenderer } from '../Visitors/HTMLRenderer'
-import { EXPERIMENTAL_REFERENCE_LAYOUT } from './contracts'
 import { createDocumentRevision } from './DocumentRevision'
 import { assertRevisionInvariants, captureRevisionGuard, checkRevisionIsolation, collectAllOccurrenceIds } from './invariants'
 import { findAtOffset, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
 import { VNextDocumentStore } from './VNextDocumentStore'
 import { deserializeVNextRevision, PersistenceCorruptionError } from './VNextPersistence'
-import { VNEXT_RENDERER_COVERAGE } from './VNextRenderer'
-
-const CORPUS_547K = readFileSync(resolve(__dirname, '../../500KCharsTest'), 'utf-8')
 
 function preorderSignature(rev: ReturnType<typeof createDocumentRevision>): string[] {
   const out: string[] = []
@@ -21,7 +11,47 @@ function preorderSignature(rev: ReturnType<typeof createDocumentRevision>): stri
   return out
 }
 
-describe('Phase 3 — Vertical Slice: Conservative Repair, Persistence, CompatRedView & Combined Cost', () => {
+describe('Phase 3 — Vertical Slice: Conservative Repair, Persistence & Combined Cost', () => {
+  it.each(['quasar', 'osu'] as const)('matches a fresh parse after a %s batch and undoes it atomically', pairing => {
+    const dialect = { dialect: 'miliastry' as const, pairing, strictMode: false, tagRegistryVersion: 1 }
+    const store = VNextDocumentStore.open('abc', dialect)
+    const base = store.current
+    const edits = [
+      { start: 0, end: 1, insertedText: '[box=[b]Título[/b]]' },
+      { start: 2, end: 3, insertedText: '[/box] [B]🎨[/B] [url=bad]x[/url]' },
+    ]
+    expect(store.editBatch([...edits].reverse(), edits, { validateInvariants: true }).ok).toBe(true)
+    const fresh = createDocumentRevision(edits[0].insertedText + 'b' + edits[1].insertedText, dialect)
+    expect(preorderSignature(store.current)).toEqual(preorderSignature(fresh))
+    expect(store.current.tokenIndex.root.summary).toEqual(fresh.tokenIndex.root.summary)
+    expect(store.current.syntax.root.occurrenceId).toBe(base.syntax.root.occurrenceId)
+    expect(store.current.deltaFromParent?.utf16Edits).toEqual(edits)
+    store.undo()
+    expect(store.current).toBe(base)
+  })
+
+  it.each(['[centre]title[/centre]', '\nnext', '\r\nnext'])('continues text before %j', (suffix) => {
+    const store = VNextDocumentStore.open('word' + suffix)
+    const original = findAtOffset(store.current.syntax, 3)!.occurrenceId
+    expect(store.edit({ start: 4, end: 4, insertedText: 's' }).ok).toBe(true)
+    expect(store.current.deltaFromParent?.repairScope).toBe('fast-prose')
+    expect(findAtOffset(store.current.syntax, 4)?.occurrenceId).toBe(original)
+    expect(preorderSignature(store.current)).toEqual(preorderSignature(createDocumentRevision('words' + suffix)))
+  })
+
+  it('repairs line edits inside an implicitly closed box without rebuilding the document', () => {
+    let source = '[box=[b]Title[/b]]\n[b]one[/b]\n\n[i]two[/i]'
+    const store = VNextDocumentStore.open(source)
+    const at = source.indexOf('[i]')
+    for (const insertedText of ['\n\n', 'x']) {
+      expect(store.edit({ start: at, end: at, insertedText }).ok).toBe(true)
+      source = source.slice(0, at) + insertedText + source.slice(at)
+      expect(store.current.deltaFromParent?.repairScope).toBe('local-chunk')
+      expect(preorderSignature(store.current)).toEqual(preorderSignature(createDocumentRevision(source)))
+      assertRevisionInvariants(store.current)
+    }
+  })
+
   it('1. Conservative cross-boundary repair: escalates cleanly when isolation is not provable (ZERO silent corruption)', () => {
     const src =
       '[box=Alpha]\n' +
@@ -158,109 +188,4 @@ describe('Phase 3 — Vertical Slice: Conservative Repair, Persistence, CompatRe
     new DataView(badVersion.buffer).setUint32(4, 999, true)
     expect(() => deserializeVNextRevision(badVersion)).toThrow(PersistenceCorruptionError)
   })
-
-  it('4. CompatRedView is strictly read-only and never corrupts snapshots across revisions', () => {
-    const src = '[b]one[/b]\n[color=#ff0000]two[/color]\n[b]three[/b]'
-    const store = VNextDocumentStore.open(src)
-    const view0 = store.compatReadOnlyView()
-    const guard0 = captureRevisionGuard(store.current)
-
-    const child0 = view0.childAt(0)!
-    expect(child0.range.start).toBe(0)
-    // Frozen read-only contract: mutating range or view throws TypeError in strict mode
-    expect(() => { (child0.range as { start: number }).start = 999 }).toThrow(TypeError)
-    expect(() => { (child0 as { kind: string }).kind = 'hacked' }).toThrow(TypeError)
-
-    // Edit document and read view0 again -> live revision AND rev0 remain 100% isolated!
-    store.edit({ start: 3, end: 3, insertedText: 'PREFIX' })
-    const view1 = store.compatReadOnlyView()
-    expect(view0.childAt(view0.childCount - 1)!.range.start).not.toBe(view1.childAt(view1.childCount - 1)!.range.start)
-    expect(checkRevisionIsolation([guard0])).toEqual([])
-  })
-
-  it('5. Combined Cost & Instrumentation Benchmark: vNext (on-demand attrText) vs Aporhelion on 547 KB (+ 10 MB parse)', () => {
-    // ── A. vNext Combined Cost on 547 KB (Parse + Attr Query Sweep + Rich HTML Render + BBCode Export + Binary Save/Reopen) ──
-    const tVParse = performance.now()
-    const vStore = VNextDocumentStore.open(CORPUS_547K, undefined, EXPERIMENTAL_REFERENCE_LAYOUT)
-    const vParseMs = performance.now() - tVParse
-
-    // Measure on-demand attrText extraction across EVERY node in 547 KB
-    const tVAttrs = performance.now()
-    let vAttrCount = 0
-    walkPreorder(vStore.current.syntax, (n) => {
-      if (n.attrText !== undefined) vAttrCount++
-    }, vStore.current.source)
-    const vAttrsMs = performance.now() - tVAttrs
-
-    const tVRender = performance.now()
-    const vHtml = vStore.renderHtml({ emitOccurrenceIds: false })
-    const vRenderMs = performance.now() - tVRender
-
-    const tVExport = performance.now()
-    const vExported = vStore.exportBBCode()
-    const vExportMs = performance.now() - tVExport
-    expect(vExported).toBe(CORPUS_547K)
-
-    const tVSave = performance.now()
-    const vBin = vStore.saveBinary()
-    const vSaveMs = performance.now() - tVSave
-
-    const tVReopen = performance.now()
-    const vReopened = VNextDocumentStore.reopen(vBin)
-    const vReopenMs = performance.now() - tVReopen
-    expect(vReopened.current.syntax.nodeCount).toBe(vStore.current.syntax.nodeCount)
-
-    // ── B. Aporhelion Combined Cost on 547 KB (Parse + HTMLRenderer + BBCodeExporter) ──
-    const tAParse = performance.now()
-    const aModel = new BBCodeDocumentModel({ source: CORPUS_547K, dialect: 'miliastry', nativeSyntax: true, autoAnalyze: false })
-    const aParseMs = performance.now() - tAParse
-
-    const tARender = performance.now()
-    const aHtml = new HTMLRenderer({ dialect: 'miliastry', idMode: 'none' }).render(aModel.root!, aModel.sourceReader)
-    const aRenderMs = performance.now() - tARender
-
-    const tAExport = performance.now()
-    const aExported = new BBCodeExporter(undefined, 'miliastry').export(aModel.root!, { target: 'miliastry' })
-    const aExportMs = performance.now() - tAExport
-
-    // ── C. 10 MB Parse with on-demand attrText (compare against Phase 2's 1,196.6 ms with eager attrText!) ──
-    const doc10m = CORPUS_547K.repeat(18)
-    const t10m = performance.now()
-    const rev10m = createDocumentRevision(doc10m, undefined, EXPERIMENTAL_REFERENCE_LAYOUT)
-    const v10mParseMs = performance.now() - t10m
-
-    const breakdown547 = vStore.current.syntax.measureStorageBreakdown()
-    const breakdown10m = rev10m.syntax.measureStorageBreakdown()
-    expect(breakdown547.auxAttrEntries).toBe(0) // PROVEN: 0 eager attrText Map entries!
-    expect(breakdown10m.auxAttrEntries).toBe(0)
-
-    console.log('\n================ PHASE 3 COMBINED COST & INSTRUMENTATION REPORT ================')
-    console.log('547 KB vNext (Tier 2 — on-demand attrText):', {
-      parseMs: +vParseMs.toFixed(2),
-      attrSweepAllNodesMs: +vAttrsMs.toFixed(2),
-      attrsExtractedOnDemand: vAttrCount,
-      renderRichHtmlMs: +vRenderMs.toFixed(2),
-      renderHtmlLen: vHtml.length,
-      exportBBCodeMs: +vExportMs.toFixed(2),
-      combinedParseRenderExportMs: +(vParseMs + vRenderMs + vExportMs).toFixed(2),
-      binarySaveMs: +vSaveMs.toFixed(2),
-      binarySizeKB: +(vBin.byteLength / 1024).toFixed(1),
-      binaryReopenMs: +vReopenMs.toFixed(2),
-      storage: breakdown547,
-    })
-    console.log('547 KB Aporhelion (Tier 2/3 reference):', {
-      parseMs: +aParseMs.toFixed(2),
-      renderHtmlMs: +aRenderMs.toFixed(2),
-      renderHtmlLen: aHtml.length,
-      exportBBCodeMs: +aExportMs.toFixed(2),
-      exportLen: aExported.length,
-      combinedParseRenderExportMs: +(aParseMs + aRenderMs + aExportMs).toFixed(2),
-    })
-    console.log('10 MB vNext Parse (on-demand attrText vs Phase 2 eager 1196.64 ms):', {
-      parse10MBMs: +v10mParseMs.toFixed(2),
-      storage10MB: breakdown10m,
-    })
-    console.log('Renderer Coverage Manifest:', VNEXT_RENDERER_COVERAGE)
-    console.log('================================================================================\n')
-  }, 120_000)
 })

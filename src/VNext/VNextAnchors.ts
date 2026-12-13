@@ -27,7 +27,7 @@ import type {
 import type { VNextDocumentRevision } from './DocumentRevision'
 import {
   findVNextNodeView,
-  getVNextRootView,
+  findVNextAncestorChain,
   type VNextNodeView,
 } from './VNextCommands'
 
@@ -380,7 +380,7 @@ export function anchorForVNextNode(
  * Resolves `anchor` to the matching `VNextNodeView` in `rev`:
  *  1. Fast path: if `anchor.occurrenceId` exists in `rev.syntax`, has a matching kind
  *     (when `kinds` is provided), and its opener overlaps `anchor`, returns in O(log N).
- *  2. General path: binary-search descent over `VNextNodeView` children in O(depth · log width),
+ *  2. General path: follow the indexed ancestor chain at the source position,
  *     working across reloads, different dialects, and fresh parses.
  */
 export function resolveVNextNode(
@@ -404,40 +404,18 @@ export function resolveVNextNode(
     }
   }
 
-  // 2. Position-based O(depth · log width) binary descent
+  // Across revisions the occurrence hint can be stale. Search only the
+  // ancestors at the anchor, preferring an exact opener over an overlap.
+  const chain = findVNextAncestorChain(rev.syntax, anchor.start)
   let best: VNextNodeView | null = null
-  let current: VNextNodeView = getVNextRootView(rev.syntax)
-
-  for (;;) {
-    const children = current.children()
-    if (children.length === 0) return best
-
-    let lo = 0
-    let hi = children.length - 1
-    let at = -1
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1
-      if (children[mid].utf16Start <= anchor.start) {
-        at = mid
-        lo = mid + 1
-      } else {
-        hi = mid - 1
-      }
-    }
-    if (at < 0) return best
-    const child = children[at]
-    if (anchor.start >= child.utf16End) return best
-
-    if (child.leading > 0 && (!kinds || kinds.has(child.kindName))) {
-      const opStart = child.utf16Start
-      const opEnd = child.innerStart
-      if (opStart < anchor.end && anchor.start < opEnd) {
-        if (opStart === anchor.start && opEnd === anchor.end) return child
-        best ??= child
-      }
-    }
-    current = child
+  for (let i = 1; i < chain.length; i++) {
+    const child = chain[i]
+    if (child.leading === 0 || (kinds && !kinds.has(child.kindName))) continue
+    if (child.utf16Start >= anchor.end || anchor.start >= child.innerStart) continue
+    if (child.utf16Start === anchor.start && child.innerStart === anchor.end) return child
+    best ??= child
   }
+  return best
 }
 
 // ─── Layer 3: Persisted W3C Web Annotation Selectors ─────────────────────────

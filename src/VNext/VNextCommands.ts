@@ -43,6 +43,8 @@ import type { VNextDocumentStore } from './VNextDocumentStore'
 import {
   applyEditPlanToRevision,
   applyEditPlanToStore,
+  applyUtf16EditsToString,
+  changedUtf16Region,
   createEditPlan,
   type VNextEditPlan,
   type VNextSelection,
@@ -61,6 +63,7 @@ export interface VNextNodeView {
   readonly innerEnd: Utf16Offset
   readonly flags: number
   readonly isContainer: boolean
+  readonly titleSubtree?: VNextSyntaxSnapshot
   attrText(source?: SourceSnapshot): string | undefined
   /** Direct structural children in document order (never allocates RedNodes). */
   children(): VNextNodeView[]
@@ -90,6 +93,7 @@ function makeChunkNodeView(
     innerEnd: s + w - t,
     flags,
     isContainer: false,
+    titleSubtree: chunk.titleSubtree(slot),
     attrText: (source?: SourceSnapshot) =>
       chunk.attrText(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
     children: () => {
@@ -149,6 +153,7 @@ function makeContainerNodeView(
     innerEnd: e - t,
     flags: container.flagsMask,
     isContainer: true,
+    titleSubtree: container.titleSubtree,
     attrText: (source?: SourceSnapshot) =>
       container.attrText ?? (source ? extractSourceAttrText(source, s, l) : undefined),
     children: () => {
@@ -186,19 +191,66 @@ export function findVNextAncestorChain(
   snapshot: VNextSyntaxSnapshot,
   offset: Utf16Offset,
 ): VNextNodeView[] {
-  const chain: VNextNodeView[] = []
-  const descend = (node: VNextNodeView): void => {
-    chain.push(node)
-    const kids = node.children()
-    for (let i = 0; i < kids.length; i++) {
-      const c = kids[i]
-      if (offset >= c.utf16Start && (offset < c.utf16End || (offset === c.utf16End && i === kids.length - 1 && c.utf16Start === c.utf16End))) {
-        descend(c)
-        return
+  const chain = [getVNextRootView(snapshot)]
+  // Only the last sibling can match a zero-width caret at its end.
+  const contains = (start: number, width: number, last: boolean) =>
+    offset >= start && (offset < start + width || (last && width === 0 && offset === start))
+
+  // Skip whole branches by width instead of materializing every sibling view.
+  let branch = snapshot.root.body
+  let base = snapshot.root.leading
+  let last = true
+  descend: while (offset >= base) {
+    for (let i = 0; i < branch.children.length; i++) {
+      const item = branch.children[i]
+      const final: boolean = last && i === branch.children.length - 1
+      if (offset >= base + item.utf16Width && !(final && offset === base + item.utf16Width)) {
+        base += item.utf16Width
+        continue
       }
+      if (item.kind === 'branch') {
+        branch = item
+        last = final
+        continue descend
+      }
+      if (item.kind === 'container') {
+        if (!contains(base, item.utf16Width, final)) break descend
+        chain.push(makeContainerNodeView(snapshot, item, base))
+        base += item.leading
+        branch = item.body
+        last = true
+        continue descend
+      }
+
+      // Locate the last root starting at or before the caret, then skip
+      // unrelated subtrees using the packed preorder sizes.
+      let lo = 0
+      let hi = item.rootCount
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (base + item.startDelta(item.rootSlot(mid)) <= offset) lo = mid + 1
+        else hi = mid
+      }
+      if (lo === 0) break descend
+      let slot = item.rootSlot(lo - 1)
+      if (!contains(base + item.startDelta(slot), item.width(slot), final && lo === item.rootCount)) break descend
+      chain.push(makeChunkNodeView(snapshot, item, slot, base))
+      let end = slot + item.subtreeSize(slot)
+      slot++
+      while (slot < end) {
+        const next = slot + item.subtreeSize(slot)
+        if (contains(base + item.startDelta(slot), item.width(slot), next === end)) {
+          chain.push(makeChunkNodeView(snapshot, item, slot, base))
+          end = next
+          slot++
+        } else {
+          slot = next
+        }
+      }
+      break descend
     }
+    break
   }
-  descend(getVNextRootView(snapshot))
   return chain
 }
 
@@ -993,24 +1045,15 @@ function isVNextBlockKind(kind: string): boolean {
 
 /** Root-to-deepest chain covering `offset` (`start <= offset < end`, or `[root]` at EOF). */
 function chainAtOffset(snapshot: VNextSyntaxSnapshot, offset: Utf16Offset): VNextNodeView[] {
-  const root = getVNextRootView(snapshot)
-  if (offset < root.utf16Start || offset > root.utf16End) return []
-  const chain: VNextNodeView[] = [root]
-  let cur = root
-  while (true) {
-    if (offset < cur.innerStart || offset >= cur.innerEnd) break
-    const kids = cur.children()
-    let found: VNextNodeView | null = null
-    for (let i = 0; i < kids.length; i++) {
-      const c = kids[i]
-      if (offset >= c.utf16Start && offset < c.utf16End) {
-        found = c
-        break
-      }
+  if (offset < 0 || offset > snapshot.root.utf16Width) return []
+  const chain = findVNextAncestorChain(snapshot, offset)
+  // Structural commands stop at wrapper boundaries and ignore empty caret nodes.
+  for (let i = 1; i < chain.length; i++) {
+    const parent = chain[i - 1]
+    if (offset < parent.innerStart || offset >= parent.innerEnd || offset >= chain[i].utf16End) {
+      chain.length = i
+      break
     }
-    if (!found) break
-    chain.push(found)
-    cur = found
   }
   return chain
 }
@@ -1084,10 +1127,6 @@ export function inRawVNext(rev: VNextDocumentRevision, at: Utf16Offset): boolean
   return false
 }
 
-function sourceText(rev: VNextDocumentRevision): string {
-  return rev.source.slice(0, rev.source.utf16Length)
-}
-
 function makeStructuralPlan(
   rev: VNextDocumentRevision,
   edits: readonly Utf16Edit[],
@@ -1100,14 +1139,14 @@ function makeStructuralPlan(
 type VNextNeighbour = 'edge' | 'space' | 'char'
 
 function neighbourVNext(rev: VNextDocumentRevision, at: Utf16Offset, step: 1 | -1): VNextNeighbour {
-  const source = sourceText(rev)
+  const source = rev.source.reader
   let i = step === 1 ? at : at - 1
   while (i >= 0 && i < source.length) {
     const n = deepestAtOffset(rev.syntax, i)
     if (!n) return 'edge'
     if (n.kindName === 'spacing' || n.kindName === 'empty_line') return 'edge'
     if (n.kindName === 'text' || (i >= n.innerStart && i < n.innerEnd)) {
-      const ch = source[i]
+      const ch = source.charAt(i)
       return ch === ' ' || ch === VNEXT_NBSP || ch === '\t' ? 'space' : 'char'
     }
     if (isVNextBlockKind(n.kindName)) return 'edge'
@@ -1130,6 +1169,7 @@ export function collapsesBeforeVNext(rev: VNextDocumentRevision, at: Utf16Offset
 
 /** Whether `content`, parsed in `rev`'s dialect, contains any non-layout block element. */
 export function isBlockContentVNext(content: string, rev: VNextDocumentRevision): boolean {
+  if (!content.includes('[')) return false
   const parsed = createDocumentRevision(content, rev.dialectConfig)
   const walk = (n: VNextNodeView): boolean =>
     (!VNEXT_LAYOUT_ONLY_KINDS.has(n.kindName) && isVNextBlockKind(n.kindName)) ||
@@ -1147,26 +1187,11 @@ function normalizeSel(sel: VNextSelection): { start: Utf16Offset; end: Utf16Offs
     : { start: sel.end, end: sel.start }
 }
 
-function applyUtf16EditsToString(source: string, edits: readonly Utf16Edit[]): string {
-  let out = source
-  const sorted = [...edits].sort((a, b) => b.start - a.start)
-  for (let i = 0; i < sorted.length; i++) {
-    const e = sorted[i]
-    out = out.slice(0, e.start) + e.insertedText + out.slice(e.end)
-  }
-  return out
-}
-
 function singleDiffEdit(a: string, b: string): Utf16Edit {
-  let s = 0
-  while (s < a.length && s < b.length && a[s] === b[s]) s++
-  let ea = a.length
-  let eb = b.length
-  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) {
-    ea--
-    eb--
-  }
-  return { start: s, end: ea, insertedText: b.slice(s, eb) }
+  const region = changedUtf16Region(a, b)
+  if (!region) return { start: 0, end: 0, insertedText: '' }
+  const { oldStart: start, oldEnd: end, newEnd } = region
+  return { start, end, insertedText: b.slice(start, newEnd) }
 }
 
 /**
@@ -1179,7 +1204,7 @@ export function insertLineBreakVNext(
   const { start, end } = normalizeSel(selection)
   if (start !== end) return null
   const at = start
-  const source = sourceText(rev)
+  const source = rev.source.reader
 
   const foundItem = itemWithParentAt(rev.syntax, at)
   if (foundItem && at >= foundItem.item.innerStart && at <= itemTextEndVNext(foundItem.item)) {
@@ -1248,7 +1273,7 @@ export function insertLineBreakVNext(
     !raw &&
     next &&
     at > 0 &&
-    source[at - 1] !== '\n' &&
+    source.charAt(at - 1) !== '\n' &&
     next.utf16Start === at &&
     next.utf16Start < next.innerStart &&
     isVNextBlockKind(next.kindName)
@@ -1257,21 +1282,6 @@ export function insertLineBreakVNext(
   }
 
   return makeStructuralPlan(rev, [{ start: at, end: at, insertedText: '\n' }], caretSel(at + 1), 'break')
-}
-
-function collectTaggedOverlapping(
-  node: VNextNodeView,
-  s: Utf16Offset,
-  e: Utf16Offset,
-  out: VNextNodeView[],
-): void {
-  const kids = node.children()
-  for (let i = 0; i < kids.length; i++) {
-    const child = kids[i]
-    if (child.utf16End <= s || child.utf16Start >= e) continue
-    if (child.utf16Start < child.innerStart || child.innerEnd < child.utf16End) out.push(child)
-    collectTaggedOverlapping(child, s, e, out)
-  }
 }
 
 /**
@@ -1284,10 +1294,11 @@ export function deleteSelectionVNext(
 ): VNextEditPlan | null {
   let { start: s, end: e } = normalizeSel(selection)
   if (s === e) return null
-  const source = sourceText(rev)
-
-  const nodes: VNextNodeView[] = []
-  collectTaggedOverlapping(getVNextRootView(rev.syntax), s, e, nodes)
+  // Fully selected subtrees disappear. Only wrappers crossing either edge survive.
+  const nodes = findVNextAncestorChain(rev.syntax, s)
+  for (const node of findVNextAncestorChain(rev.syntax, e - 1)) {
+    if (node.utf16Start > s) nodes.push(node)
+  }
 
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i]
@@ -1298,30 +1309,21 @@ export function deleteSelectionVNext(
   }
   if (e <= s) return null
 
-  const startItemParentId = itemWithParentAt(rev.syntax, s)?.parent?.occurrenceId
   const kept: { at: number; text: string }[] = []
-
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i]
-    const inside = n.utf16Start >= s && n.utf16End <= e
-    if (inside) continue
-    if (n.utf16Start >= s && n.innerStart <= e) {
-      let joinsItems = false
-      if (n.kindName === 'list_item' && startItemParentId !== undefined) {
-        const nParentId = itemWithParentAt(rev.syntax, n.utf16Start)?.parent?.occurrenceId
-        joinsItems = nParentId === startItemParentId
+  for (const n of nodes) {
+    if (n.utf16Start >= s && n.innerStart <= e && n.utf16End > e && n.leading) {
+      if (n.kindName === 'list_item') {
+        const parent = itemWithParentAt(rev.syntax, s)?.parent
+        if (parent && itemWithParentAt(rev.syntax, n.utf16Start)?.parent?.occurrenceId === parent.occurrenceId) continue
       }
-      if (!joinsItems) kept.push({ at: n.utf16Start, text: source.slice(n.utf16Start, n.innerStart) })
+      kept.push({ at: n.utf16Start, text: rev.source.slice(n.utf16Start, n.innerStart) })
     }
-    if (n.innerEnd >= s && n.utf16End <= e) {
-      kept.push({ at: n.innerEnd, text: source.slice(n.innerEnd, n.utf16End) })
+    if (n.innerEnd >= s && n.utf16End <= e && n.utf16Start < s && n.trailing) {
+      kept.push({ at: n.innerEnd, text: rev.source.slice(n.innerEnd, n.utf16End) })
     }
   }
-
-  kept.sort((a, b) => a.at - b.at)
-  const closers = kept.filter(k => source.startsWith('[/', k.at))
-  const openers = kept.filter(k => !source.startsWith('[/', k.at))
-  const text = [...closers, ...openers].map(k => k.text).join('')
+  kept.sort((a, b) => Number(b.text.startsWith('[/')) - Number(a.text.startsWith('[/')) || a.at - b.at)
+  const text = kept.map(k => k.text).join('')
 
   return makeStructuralPlan(rev, [{ start: s, end: e, insertedText: text }], caretSel(s), 'delete')
 }
@@ -1362,8 +1364,8 @@ export function deleteRangeVNext(
   )
   if (!plan || plan.edits.length !== 1) return plan
   const [change] = plan.edits
-  const source = sourceText(rev)
-  if (change.insertedText === '' && source[change.start - 1] === ' ' && collapsesVNext(rev, change.end)) {
+  const source = rev.source.reader
+  if (change.insertedText === '' && source.charAt(change.start - 1) === ' ' && collapsesVNext(rev, change.end)) {
     return makeStructuralPlan(
       rev,
       [{ start: change.start - 1, end: change.end, insertedText: VNEXT_NBSP }],
@@ -1371,7 +1373,7 @@ export function deleteRangeVNext(
       'delete',
     )
   }
-  if (change.insertedText === '' && source[change.end] === ' ' && collapsesBeforeVNext(rev, change.start)) {
+  if (change.insertedText === '' && source.charAt(change.end) === ' ' && collapsesBeforeVNext(rev, change.start)) {
     return makeStructuralPlan(
       rev,
       [{ start: change.start, end: change.end + 1, insertedText: VNEXT_NBSP }],
@@ -1395,14 +1397,14 @@ export function joinBackwardVNext(
   const at = start
   if (at === 0) return makeStructuralPlan(rev, [], caretSel(0), 'join')
 
-  const source = sourceText(rev)
+  const source = rev.source.reader
   const foundItem = itemWithParentAt(rev.syntax, at)
   if (foundItem && at === foundItem.item.innerStart) {
     const { item, parent } = foundItem
     const siblings = parent ? parent.children().filter(c => c.kindName === 'list_item') : []
     const index = siblings.findIndex(c => c.occurrenceId === item.occurrenceId)
     if (index <= 0) return null
-    const from = source[item.utf16Start - 1] === '\n' ? item.utf16Start - 1 : item.utf16Start
+    const from = source.charAt(item.utf16Start - 1) === '\n' ? item.utf16Start - 1 : item.utf16Start
     return makeStructuralPlan(
       rev,
       [{ start: from, end: item.innerStart, insertedText: '' }],
@@ -1412,8 +1414,8 @@ export function joinBackwardVNext(
   }
 
   let line = at
-  while (line > 0 && (source[line - 1] === ' ' || source[line - 1] === '\t')) line--
-  if (source[line - 1] !== '\n') return null
+  while (line > 0 && (source.charAt(line - 1) === ' ' || source.charAt(line - 1) === '\t')) line--
+  if (source.charAt(line - 1) !== '\n') return null
   if (isEdgeNewlineVNext(rev.syntax, line - 1)) return makeStructuralPlan(rev, [], caretSel(at), 'join')
   return makeStructuralPlan(rev, [{ start: line - 1, end: line, insertedText: '' }], caretSel(at - 1), 'join')
 }
@@ -1429,7 +1431,7 @@ export function joinForwardVNext(
   const { start, end } = normalizeSel(selection)
   if (start !== end) return deleteRangeVNext(rev, selection)
   const at = start
-  const source = sourceText(rev)
+  const source = rev.source.reader
   if (at >= source.length) return makeStructuralPlan(rev, [], caretSel(at), 'join')
 
   const foundItem = itemWithParentAt(rev.syntax, at)
@@ -1442,7 +1444,7 @@ export function joinForwardVNext(
     return makeStructuralPlan(rev, [{ start: at, end: next.innerStart, insertedText: '' }], caretSel(at), 'join')
   }
 
-  if (source[at] !== '\n') return null
+  if (source.charAt(at) !== '\n') return null
   if (isEdgeNewlineVNext(rev.syntax, at)) return makeStructuralPlan(rev, [], caretSel(at), 'join')
   return makeStructuralPlan(rev, [{ start: at, end: at + 1, insertedText: '' }], caretSel(at), 'join')
 }
@@ -1451,16 +1453,16 @@ function blockTargetVNext(
   rev: VNextDocumentRevision,
   at: Utf16Offset,
 ): { at: Utf16Offset; before: string; after: string } | null {
-  const source = sourceText(rev)
+  const source = rev.source.reader
   const chain = chainAtOffset(rev.syntax, at)
 
   // Inside a box/container opening tag (e.g. `[box=My Ti|tle]`): move into first line of body
   for (let i = chain.length - 1; i >= 1; i--) {
     const n = chain[i]
     if (n.utf16Start >= n.innerStart || at <= n.utf16Start || at >= n.innerStart) continue
-    const edge = source[n.innerStart] === '\n' ? 1 : 0
+    const edge = source.charAt(n.innerStart) === '\n' ? 1 : 0
     const into = n.innerStart + edge
-    return { at: into, before: edge ? '' : '\n', after: source[into] === '\n' ? '' : '\n' }
+    return { at: into, before: edge ? '' : '\n', after: source.charAt(into) === '\n' ? '' : '\n' }
   }
 
   // Outside every inline tag and one-line heading, to the end of the line
@@ -1504,24 +1506,18 @@ export function insertContentVNext(
 ): VNextEditPlan | null {
   const { start, end } = normalizeSel(selection)
   if (content === '') return start === end ? null : deleteSelectionVNext(rev, selection)
-  const source = sourceText(rev)
-
   if (start !== end) {
     const del = deleteSelectionVNext(rev, selection)
     if (!del) return null
+    const [cut] = del.edits
+    // Inline content stays at the cut, before any preserved edge tags.
+    if (cut && (!isBlockContentVNext(content, rev) || (cut.start === 0 && cut.end === rev.source.utf16Length))) {
+      const insertedText = content + cut.insertedText
+      return makeStructuralPlan(rev, [{ ...cut, insertedText }], caretSel(cut.start + content.length), 'insert')
+    }
+    const source = rev.source.slice(0, rev.source.utf16Length)
     const cleared = applyUtf16EditsToString(source, del.edits)
-    const then = cleared === ''
-      ? makeStructuralPlan(
-          rev,
-          [{ start: 0, end: 0, insertedText: content }],
-          caretSel(content.length),
-          'insert',
-        )
-      : insertContentVNext(
-          createDocumentRevision(cleared, rev.dialectConfig),
-          del.selection ?? caretSel(start),
-          content,
-        )
+    const then = insertContentVNext(createDocumentRevision(cleared, rev.dialectConfig), del.selection ?? caretSel(start), content)
     if (!then) return null
     const final = applyUtf16EditsToString(cleared, then.edits)
     return makeStructuralPlan(
@@ -1534,7 +1530,7 @@ export function insertContentVNext(
 
   const at = start
   let place = { at, before: '', after: '' }
-  if (!inRawVNext(rev, at) && isBlockContentVNext(content, rev)) {
+  if (isBlockContentVNext(content, rev) && !inRawVNext(rev, at)) {
     place = blockTargetVNext(rev, at) ?? place
   }
   const text = place.before + content + place.after
@@ -1555,9 +1551,9 @@ function keepingEdgeSpacesVNext(
   if (!plan || !change || change.insertedText !== '\n' || change.start !== change.end || inRawVNext(rev, change.start)) {
     return plan
   }
-  const source = sourceText(rev)
-  const before = source[change.start - 1] === ' '
-  const after = source[change.start] === ' '
+  const source = rev.source.reader
+  const before = source.charAt(change.start - 1) === ' '
+  const after = source.charAt(change.start) === ' '
   if (!before && !after) return plan
   const text = `${before ? VNEXT_NBSP : ''}\n${after ? VNEXT_NBSP : ''}`
   return makeStructuralPlan(
@@ -1580,7 +1576,7 @@ export function replaceWithLineBreakVNext(
   if (start === end) return keepingEdgeSpacesVNext(rev, insertLineBreakVNext(rev, selection))
   const del = deleteSelectionVNext(rev, selection)
   if (!del) return null
-  const source = sourceText(rev)
+  const source = rev.source.slice(0, rev.source.utf16Length)
   const cleared = applyUtf16EditsToString(source, del.edits)
   const afterRev = createDocumentRevision(cleared, rev.dialectConfig)
   const broken = keepingEdgeSpacesVNext(
@@ -1610,11 +1606,8 @@ export function insertTypedTextVNext(
   if (start !== end) return insertContentVNext(rev, selection, text)
   const at = start
   const caret = at + text.length
-  if (inRawVNext(rev, at)) {
-    return makeStructuralPlan(rev, [{ start: at, end: at, insertedText: text }], caretSel(caret), 'insert')
-  }
-  const source = sourceText(rev)
-  if (text === ' ') {
+  // Only space conversion depends on whether the caret is inside [code].
+  if (text === ' ' && !inRawVNext(rev, at)) {
     const nbsp = collapsesBeforeVNext(rev, at) || collapsesVNext(rev, at)
     return makeStructuralPlan(
       rev,
@@ -1623,7 +1616,8 @@ export function insertTypedTextVNext(
       'insert',
     )
   }
-  if (source[at - 1] === VNEXT_NBSP && !collapsesBeforeVNext(rev, at - 1) && !/^\s/.test(text)) {
+  if (rev.source.reader.charAt(at - 1) === VNEXT_NBSP && !/^\s/.test(text) &&
+      !inRawVNext(rev, at) && !collapsesBeforeVNext(rev, at - 1)) {
     return makeStructuralPlan(
       rev,
       [{ start: at - 1, end: at, insertedText: ` ${text}` }],

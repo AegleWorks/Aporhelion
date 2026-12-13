@@ -2,13 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { IDBFactory } from 'fake-indexeddb'
 import { VNextDocumentStore } from './VNextDocumentStore'
 import { VNextIndexedDBChunkStore } from './VNextIndexedDBStore'
-import {
-  resolveConfiguredEngineBackend,
-  registerPendingEditFlusher,
-  flushPendingEditsBeforeTransition,
-  isBackendTransitionInProgress,
-  executeSafeBackendTransition,
-} from './backendContract'
 import { renderVNextDocumentHtml } from './VNextRenderer'
 import {
   VNEXT_ENGINE_VERSION,
@@ -41,30 +34,6 @@ describe('Phase 6D.0 — Web Locks Fallback, Cross-Tab GC Safety & Privacy Telem
       Object.defineProperty(globalThis, 'navigator', originalNavigator)
     } else {
       delete (globalThis as Record<string, unknown>).navigator
-    }
-  })
-
-  it('defaults to vnext across development, production, and test, and honors explicit overrides', () => {
-    const prevNodeEnv = process.env.NODE_ENV
-    const prevTestBackend = process.env.QUASAR_TEST_BACKEND
-    try {
-      delete process.env.QUASAR_TEST_BACKEND
-      process.env.NODE_ENV = 'production'
-      expect(resolveConfiguredEngineBackend()).toBe('vnext')
-
-      process.env.NODE_ENV = 'test'
-      expect(resolveConfiguredEngineBackend()).toBe('vnext')
-
-      process.env.NODE_ENV = 'development'
-      expect(resolveConfiguredEngineBackend()).toBe('vnext')
-
-      // Explicit rollback override beats development/production/test default
-      process.env.QUASAR_TEST_BACKEND = 'aporhelion'
-      expect(resolveConfiguredEngineBackend()).toBe('aporhelion')
-    } finally {
-      process.env.NODE_ENV = prevNodeEnv
-      if (prevTestBackend === undefined) delete process.env.QUASAR_TEST_BACKEND
-      else process.env.QUASAR_TEST_BACKEND = prevTestBackend
     }
   })
 
@@ -327,73 +296,6 @@ describe('Phase 6D.0 — Web Locks Fallback, Cross-Tab GC Safety & Privacy Telem
     expect(transported[0].totalLogicalOps).toBe(2)
     expect(transported[0].rejectedCount).toBe(1)
 
-    // Pre-rollback pending edit consolidation
-    let pendingBuffer = 'unsaved edit'
-    let durable = ''
-    const unregister = registerPendingEditFlusher(() => {
-      durable = pendingBuffer
-      pendingBuffer = ''
-    })
-    try {
-      expect(flushPendingEditsBeforeTransition()).toBe(1)
-      expect(durable).toBe('unsaved edit')
-      expect(pendingBuffer).toBe('')
-    } finally {
-      unregister()
-    }
-  })
-
-  it('P0 safe explicit backend transition: locks mutations, flushes pending edits, confirms durable save, and cancels cleanly on save failure', async () => {
-    let pending = 'unsaved-p0-edit'
-    let durable = ''
-    const unregister = registerPendingEditFlusher(() => {
-      durable = pending
-      pending = ''
-    })
-
-    try {
-      // 1. Failure path: durable save rejects -> transition MUST cancel, reload NEVER called, lock released
-      let reloaded = false
-      let sawLockedDuringSave = false
-      const failed = await executeSafeBackendTransition({
-        targetBackend: 'aporhelion',
-        saveDurable: async () => {
-          sawLockedDuringSave = isBackendTransitionInProgress()
-          // Re-entrant transition while in progress must be rejected
-          const reentrant = await executeSafeBackendTransition({
-            targetBackend: 'aporhelion',
-            saveDurable: async () => true,
-            applyAndReload: () => {},
-          })
-          expect(reentrant).toEqual({ ok: false, reason: 'already_in_progress' })
-          throw new Error('IndexedDB quota exceeded')
-        },
-        applyAndReload: () => {
-          reloaded = true
-        },
-      })
-      expect(sawLockedDuringSave).toBe(true)
-      expect(failed.ok).toBe(false)
-      if (!failed.ok) expect(failed.reason).toBe('save_failed')
-      expect(reloaded).toBe(false)
-      expect(isBackendTransitionInProgress()).toBe(false)
-      expect(durable).toBe('unsaved-p0-edit')
-
-      // 2. Success path: durable save succeeds -> applyAndReload called with targetBackend
-      let switchedTo: string | null = null
-      const ok = await executeSafeBackendTransition({
-        targetBackend: 'aporhelion',
-        saveDurable: async () => true,
-        applyAndReload: (target) => {
-          switchedTo = target
-        },
-      })
-      expect(ok).toEqual({ ok: true, targetBackend: 'aporhelion', flushedBuffers: 1 })
-      expect(switchedTo).toBe('aporhelion')
-      expect(isBackendTransitionInProgress()).toBe(false)
-    } finally {
-      unregister()
-    }
   })
 
   it('P1 blob: image security: strips blob: by default and only allows strict local blob URLs when allowBlobImages is explicitly true', () => {

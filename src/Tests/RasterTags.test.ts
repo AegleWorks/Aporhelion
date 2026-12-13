@@ -1,17 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { HTMLRenderer } from '../Visitors/HTMLRenderer'
-import { BBCodeExporter } from '../Visitors/BBCodeExporter'
-import {
-  RASTERIZABLE_TAGS,
-  collectRasterNodes,
-  hashRasterNode,
-  describeRasterNode,
-} from '../Raster/rasterTags'
+import { createDocumentRevision } from '../VNext/DocumentRevision'
+import { renderVNextDocumentHtml } from '../VNext/VNextRenderer'
+import { exportVNextBBCode } from '../VNext/VNextExporter'
+import { VNEXT_RASTERIZABLE_TAGS, collectVNextRasterNodes, hashVNextRasterNode, describeVNextRasterNode } from '../VNext/VNextOutputs'
 
 describe('raster tags — osu!-native cards', () => {
   it('exposes five rasterizable tags', () => {
-    expect([...RASTERIZABLE_TAGS]).toEqual(['profilecard', 'beatmap', 'progress', 'divider', 'score'])
+    expect([...VNEXT_RASTERIZABLE_TAGS]).toEqual(['profilecard', 'beatmap', 'progress', 'divider', 'score'])
   })
 
   it('parses, renders and round-trips each tag', () => {
@@ -23,25 +18,21 @@ describe('raster tags — osu!-native cards', () => {
       '[score grade=S artist=Camellia title=Ghost diff=Expert mapper=Pro mods=HDHR acc=98.5 combo=1234x/1500x pp=456]',
     ]
     for (const source of sources) {
-      const model = new BBCodeDocumentModel({ source, autoAnalyze: false })
-      expect(model.redRoot).toBeTruthy()
-      const nodes = collectRasterNodes(model.redRoot!)
+      const revision = createDocumentRevision(source)
+      const nodes = collectVNextRasterNodes(revision)
       expect(nodes).toHaveLength(1)
-      const html = new HTMLRenderer({ dialect: 'miliastry' }).render(model.redRoot!)
+      const html = renderVNextDocumentHtml(revision.syntax, revision.source)
       expect(html).toContain('bb-')
-      const exported = new BBCodeExporter(model.tagRegistry, 'miliastry').export(model.redRoot!)
+      const exported = exportVNextBBCode(revision.syntax, revision.source)
       expect(exported).toBe(source)
-      expect(hashRasterNode(nodes[0], source)).toMatch(/^raster-/)
-      expect(describeRasterNode(nodes[0]).length).toBeGreaterThan(0)
+      expect(hashVNextRasterNode(revision, nodes[0])).toMatch(/^raster-/)
+      expect(describeVNextRasterNode(revision, nodes[0]).length).toBeGreaterThan(0)
     }
   })
 
   it('degrades to plain content on osu target (safe fallback before raster)', () => {
-    const model = new BBCodeDocumentModel({
-      source: '[progress=72]texto[/progress]',
-      autoAnalyze: false,
-    })
-    const exported = new BBCodeExporter(model.tagRegistry, 'osu').export(model.redRoot!)
+    const revision = createDocumentRevision('[progress=72]texto[/progress]')
+    const exported = exportVNextBBCode(revision.syntax, revision.source, { target: 'osu' })
     expect(exported).not.toContain('[progress')
     expect(exported).toContain('texto')
   })

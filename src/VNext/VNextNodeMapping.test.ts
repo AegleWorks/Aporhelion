@@ -22,6 +22,20 @@ describe('Quasar vNext — native bidirectional BBCode ↔ HTML node mapping', (
     backend.dispose()
   })
 
+  it('keeps sibling ids when editing a box title and reparses changed structure', () => {
+    const source = '[box=Title]Body[/box]\n[heading]Next[/heading]'
+    const backend = VNextSyntaxBackend.open(source)
+    const sibling = backend.findAtOffset(source.indexOf('[heading]'))!
+    const at = source.indexOf('Title') + 1
+    backend.applyEdit({ start: at, end: at, insertedText: 'X' })
+    expect(backend.findAtOffset(source.indexOf('[heading]') + 1)?.occurrenceId).toBe(sibling.occurrenceId)
+    expect(backend.renderHtml()).toContain('TXitle')
+    backend.applyEdit({ start: 0, end: source.indexOf('\n') + 1, insertedText: '[b]Body[/b]' })
+    expect(backend.findAtOffset(0)?.kind).toBe('bold')
+    expect(backend.renderHtml()).toContain('<strong>Body</strong>')
+    backend.dispose()
+  })
+
   it('does not leak local titleSubtree occurrence IDs into box titles', () => {
     const source = '[box=[b]Styled[/b]]Body[/box]'
     const backend = VNextSyntaxBackend.open(source)
@@ -96,6 +110,39 @@ describe('Quasar vNext — native bidirectional BBCode ↔ HTML node mapping', (
     expect(backend.resolveBlockIdRuns([{ start: insideProse, end: insideProse }])).toEqual([[`${boxId}:body`]])
     expect(backend.resolveBlockIdRuns([{ start: source.indexOf('just'), end: source.indexOf('prose') + 5 }])).toEqual([[`${boxId}:body`]])
 
+    backend.dispose()
+  })
+
+  it('leaves a rendered prefix untouched when prose changes after it', () => {
+    const source = '[b]first[/b]\n[i]last[/i]'
+    const backend = VNextSyntaxBackend.open(source)
+    const container = document.createElement('div')
+    const options = { folioMode: true, windowRange: { start: 0, end: 12 } }
+    container.innerHTML = backend.renderHtml(options)
+    const first = container.firstChild
+    const at = source.indexOf('last') + 1
+    const tx = backend.applyEdit({ start: at, end: at, insertedText: 'x' })
+    expect(tx.ok && tryPatchVNextFastProse(container, backend.store.current, tx.delta, options)).toBe(true)
+    expect(container.firstChild).toBe(first)
+    expect(container.innerHTML).toBe(backend.renderHtml(options))
+    backend.dispose()
+  })
+
+  it('skips a local repair only when the entire rendered prefix is shared', () => {
+    const source = '[b]first[/b]\n'.repeat(500) + '\n'
+    const backend = VNextSyntaxBackend.open(source)
+    const prev = backend.store.current.syntax.root.body
+    const container = document.createElement('div')
+    const options = { folioMode: true, windowRange: { start: 0, end: 12 } }
+    container.innerHTML = backend.renderHtml(options)
+    const tx = backend.applyEdit({ start: source.length, end: source.length, insertedText: 'x' })
+    expect(tx.ok && tx.delta?.repairScope).toBe('local-chunk')
+    expect(tx.ok && tryPatchVNextFastProse(container, backend.store.current, tx.delta, options, prev)).toBe(true)
+    expect(container.innerHTML).toBe(backend.renderHtml(options))
+    expect(tryPatchVNextFastProse(container, backend.store.current, null, options, prev)).toBe(true)
+    options.windowRange.end = source.length
+    expect(tryPatchVNextFastProse(container, backend.store.current, null, options, prev)).toBe(false)
+    expect(tx.ok && tryPatchVNextFastProse(container, backend.store.current, tx.delta, options, prev)).toBe(false)
     backend.dispose()
   })
 

@@ -16,7 +16,7 @@
  */
 
 import type { OccurrenceId, Utf16Edit } from './contracts'
-import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
+import type { VNextDocumentRevision } from './DocumentRevision'
 import { walkPreorder } from './SyntaxCursor'
 import {
   findVNextNodeView,
@@ -32,7 +32,7 @@ import {
   readElementOccurrenceId,
   VNEXT_REVEALED_LINE_ATTR,
 } from './VNextCanvasPositions'
-import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { renderVNextCanvasBlock, type VNextRenderOptions } from './VNextRenderer'
 
 // ─── Public Types ────────────────────────────────────────────────────────────
 
@@ -250,19 +250,6 @@ function collectNodeTextLeaves(rev: VNextDocumentRevision, node: VNextNodeView):
   }
   walk(node)
   return out
-}
-
-function renderBaselineForNode(
-  rev: VNextDocumentRevision,
-  node: VNextNodeView,
-  renderOptions?: VNextRenderOptions,
-): string {
-  const slice = rev.source.slice(node.utf16Start, node.utf16End)
-  const subRev = createDocumentRevision(slice, rev.dialectConfig)
-  return renderVNextDocumentHtml(subRev.syntax, subRev.source, {
-    ...renderOptions,
-    emitOccurrenceIds: true,
-  })
 }
 
 function unwrapBlockDom(el: HTMLElement): HTMLElement {
@@ -527,7 +514,7 @@ export function reconcileVNextDomToEditPlan(
       continue
     }
 
-    const baselineHtml = renderBaselineForNode(rev, node, options.renderOptions)
+    const baselineHtml = renderVNextCanvasBlock(rev, node.occurrenceId, options.renderOptions)
     const liveHtml = el.hasAttribute('data-vnext-block') ? normalizedInnerHtml(el) : normalizedOuterHtml(el)
     if (liveHtml === baselineHtml.replace(ZWSP_RE, '').replace(OPEN_DETAILS_RE, '$1')) {
       continue

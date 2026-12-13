@@ -375,6 +375,21 @@ export class VNextTokenBranch {
   }
 }
 
+// A prose edit changes one page width. Share all branches off its path.
+function replaceTokenPage(branch: VNextTokenBranch, index: number, page: VNextTokenPage): VNextTokenBranch {
+  const children = branch.children.slice()
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]
+    const count = child.kind === 'tpage' ? 1 : child.pageCount
+    if (index < count) {
+      children[i] = child.kind === 'tpage' ? page : replaceTokenPage(child, index, page)
+      return new VNextTokenBranch(branch.height, children)
+    }
+    index -= count
+  }
+  throw new RangeError('Token page outside branch')
+}
+
 function buildTokenBranch(pages: readonly VNextTokenPage[], branchFactor: number): VNextTokenBranch {
   if (pages.length === 0) return new VNextTokenBranch(0, [new VNextTokenPage(EMPTY_TOKEN_MONOID)])
   let level: (VNextTokenPage | VNextTokenBranch)[] = [...pages]
@@ -473,11 +488,12 @@ export class VNextTokenIndex {
     pages: readonly VNextTokenPage[],
     pairing: 'quasar' | 'osu',
     config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
+    root?: VNextTokenBranch,
   ) {
     this.pages = pages
     this.pairing = pairing
     this.config = config
-    this.root = buildTokenBranch(pages, config.branchFactor)
+    this.root = root ?? buildTokenBranch(pages, config.branchFactor)
   }
 
   static build(
@@ -604,6 +620,7 @@ export class VNextTokenIndex {
         lastPage = i
         spanEnd = pEnd
         oldMonoid = combineTokenMonoids(oldMonoid, p.summary)
+        if (editEnd <= pEnd) break
       }
       off = pEnd
     }
@@ -621,8 +638,9 @@ export class VNextTokenIndex {
       const targetPage = this.pages[firstPage]
       const nextPages = this.pages.slice()
       nextPages[firstPage] = targetPage.withAdjustedWidth(delta)
+      const root = replaceTokenPage(this.root, firstPage, nextPages[firstPage])
       return {
-        index: new VNextTokenIndex(nextPages, this.pairing, this.config),
+        index: new VNextTokenIndex(nextPages, this.pairing, this.config, root),
         telemetry: {
           semanticTokensScanned: 0,
           physicalTokensResummarized: 0,

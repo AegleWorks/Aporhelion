@@ -24,7 +24,7 @@
  * @see resolveEditConflicts
  */
 
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { SurgicalEdit } from '../Utils/textDiff'
 
 // ── Planned edits ─────────────────────────────────────────────────
 

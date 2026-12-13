@@ -2,8 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TagRegistry, type TagHandlerContext } from '../Model/TagRegistry'
-import { RedNode } from '../Syntax/RedNode'
-import { greenNode, greenLeaf } from '../Syntax/GreenNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { NodeKind, NodeMetadata } from '../Types/core'
 
 /**
@@ -54,11 +53,9 @@ const SNAPSHOT: SnapshotCase[] = JSON.parse(
   readFileSync(join(__dirname, 'EffectSegments.snapshot.json'), 'utf8'),
 )
 
-function effectNode(kind: string, text: string, metadata: NodeMetadata): RedNode {
-  const leaf = greenLeaf('text', text)
-  const parent = new RedNode(greenNode(kind, '', [leaf]), { kind: kind as NodeKind, metadata })
-  parent.initChildren([new RedNode(leaf, { kind: 'text' })])
-  return parent
+function effectNode(kind: string, text: string, metadata: NodeMetadata): VNextVisualNode {
+  const leaf = { kind: 'text', text, children: [] }
+  return { kind, metadata, children: [leaf] } as unknown as VNextVisualNode
 }
 
 describe('effect handlers match the pre-consolidation outputs exactly', () => {

@@ -21,6 +21,7 @@
 
 import type {
   RevisionId,
+  SourceSnapshot,
   TransactionResult,
   Utf16Edit,
   Utf16Offset,
@@ -292,7 +293,7 @@ export function applyUtf16EditsToString(source: string, edits: readonly Utf16Edi
  * Normalizes a batch of non-overlapping edits (merges touching edits, drops
  * pure no-ops where `source.slice(start, end) === insertedText`).
  */
-export function normalizeUtf16Edits(source: string, edits: readonly Utf16Edit[]): Utf16Edit[] {
+export function normalizeUtf16Edits(source: string | SourceSnapshot, edits: readonly Utf16Edit[]): Utf16Edit[] {
   if (edits.length === 0) return []
   const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end)
   const merged: Utf16Edit[] = []
@@ -311,7 +312,7 @@ export function normalizeUtf16Edits(source: string, edits: readonly Utf16Edit[])
     }
   }
 
-  return merged.filter((e) => source.slice(e.start, e.end) !== e.insertedText)
+  return merged.filter(e => e.end - e.start !== e.insertedText.length || source.slice(e.start, e.end) !== e.insertedText)
 }
 
 interface ComposedPiece {
@@ -557,8 +558,7 @@ export function createEditPlan(
     readonly origin?: string
   },
 ): VNextEditPlan {
-  const source = rev.source.slice(0, rev.source.utf16Length)
-  const normalized = normalizeUtf16Edits(source, edits)
+  const normalized = normalizeUtf16Edits(rev.source, edits)
   return {
     baseRevisionId: rev.id,
     edits: normalized,

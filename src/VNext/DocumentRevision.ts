@@ -77,13 +77,7 @@ function parseRichTitleSubtree(
   const titleSource = attrText.startsWith('=') ? attrText.slice(1) : attrText
   if (!titleSource) return undefined
   const col = new VNextNativeCollector(titleSource)
-  const buf = scanVNextTokens(titleSource, { pairing: dialectConfig.pairing })
-  const rootRow = parseVNextTokens(buf, {
-    dialect: dialectConfig.dialect,
-    strictMode: dialectConfig.strictMode,
-    pairing: dialectConfig.pairing,
-    normalizeParagraphs: false,
-  }, col)
+  const rootRow = parseIntoCollector(titleSource, dialectConfig, false, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   const root = buildContainerFromCollector(col, rootRow, dialectConfig, layoutConfig, occAlloc, metrics, false)
   return new VNextSyntaxSnapshot({
@@ -196,7 +190,7 @@ function packSubtreesToVNextChunk(
 
 function buildItemsFromCollector(
   col: VNextNativeCollector,
-  childRows: readonly number[],
+  parent: number,
   dialectConfig: DialectConfig,
   layoutConfig: VNextLayoutConfig,
   occAlloc: BoundedIdAllocator<OccurrenceId>,
@@ -214,8 +208,10 @@ function buildItemsFromCollector(
     batchSize = 0
   }
 
-  for (let i = 0; i < childRows.length; i++) {
-    const row = childRows[i]
+  const first = col.firstChild[parent]
+  const count = col.childCounts[parent]
+  for (let i = 0; i < count; i++) {
+    const row = col.children[first + i]
     const sz = col.sizes[row]
     if (sz > layoutConfig.chunkCapacity) {
       flush()
@@ -238,13 +234,9 @@ function buildContainerFromCollector(
   occAlloc: BoundedIdAllocator<OccurrenceId>,
   metrics: { chunksCreated: number; branchesCreated: number; bytesAllocated: number },
   parseRichTitles: boolean,
+  occId = occAlloc.allocate(),
 ): VNextContainerNode {
-  const occId = occAlloc.allocate()
-  const first = col.firstChild[postRow]
-  const count = col.childCounts[postRow]
-  const childRows = new Array<number>(count)
-  for (let i = 0; i < count; i++) childRows[i] = col.children[first + i]
-  const children = buildItemsFromCollector(col, childRows, dialectConfig, layoutConfig, occAlloc, metrics, parseRichTitles)
+  const children = buildItemsFromCollector(col, postRow, dialectConfig, layoutConfig, occAlloc, metrics, parseRichTitles)
   const body = buildVNextBranchTree(children, layoutConfig.branchFactor, metrics)
   const kindName = col.kinds[col.kindIds[postRow]]
   const attrText = extractAttrIfNonLeaf(kindName, col.attrTextOf(postRow))
@@ -267,24 +259,6 @@ function buildContainerFromCollector(
   })
 }
 
-/** Parse text into VNextNativeCollector using VNext native SoA lexer + parser. */
-function parseTextIntoCollector(
-  text: string,
-  dialectConfig: DialectConfig,
-  normalizeParagraphs: boolean,
-  col: VNextNativeCollector,
-  parseStateOut?: VNextParseOptions['parseStateOut'],
-): number {
-  const buf = scanVNextTokens(text, { pairing: dialectConfig.pairing })
-  return parseVNextTokens(buf, {
-    dialect: dialectConfig.dialect,
-    strictMode: dialectConfig.strictMode,
-    pairing: dialectConfig.pairing,
-    normalizeParagraphs,
-    parseStateOut,
-  }, col)
-}
-
 export interface VNextDocumentRevision extends DocumentRevision {
   readonly source: VNextSourceSnapshot
   readonly syntax: VNextSyntaxSnapshot
@@ -293,14 +267,29 @@ export interface VNextDocumentRevision extends DocumentRevision {
   readonly occAllocator: BoundedIdAllocator<OccurrenceId>
 }
 
-/** Single-pass SoA tokenization feeding BOTH VNextTokenIndex and VNextParser! */
-function parseTokenBufferIntoCollector(
-  buf: VNextTokenBuffer,
+/** Assign a runtime revision ID when a persisted snapshot becomes a live document. */
+export function rebaseArchivedRevision(revision: VNextDocumentRevision): VNextDocumentRevision {
+  const id = revisionIdAllocator.allocate()
+  return {
+    ...revision,
+    id,
+    parentRevisionId: null,
+    historyBranchId: branchIdAllocator.allocate(),
+    deltaFromParent: null,
+    syntax: new VNextSyntaxSnapshot({ ...revision.syntax, revisionId: id }),
+    occAllocator: new BoundedIdAllocator<OccurrenceId>('OccurrenceId', revision.syntax.nextOccurrenceId),
+  }
+}
+
+/** Reuse tokens from indexing or isolation checks when available. */
+function parseIntoCollector(
+  input: string | VNextTokenBuffer,
   dialectConfig: DialectConfig,
   normalizeParagraphs: boolean,
   col: VNextNativeCollector,
   parseStateOut?: VNextParseOptions['parseStateOut'],
 ): number {
+  const buf = typeof input === 'string' ? scanVNextTokens(input, { pairing: dialectConfig.pairing }) : input
   return parseVNextTokens(buf, {
     dialect: dialectConfig.dialect,
     strictMode: dialectConfig.strictMode,
@@ -321,7 +310,7 @@ export function createDocumentRevision(
   const tokenIndex = VNextTokenIndex.fromBuffer(tokenBuf, dialectConfig.pairing, layoutConfig, sourceText.length)
   const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId')
   const col = new VNextNativeCollector(sourceText)
-  const rootPostRow = parseTokenBufferIntoCollector(tokenBuf, dialectConfig, true, col)
+  const rootPostRow = parseIntoCollector(tokenBuf, dialectConfig, true, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   const root = buildContainerFromCollector(col, rootPostRow, dialectConfig, layoutConfig, occAlloc, metrics, true)
   const revId = revisionIdAllocator.allocate()
@@ -454,39 +443,23 @@ function findSpanForEdit(
   return { start, end, singleChunk: hits === 1 ? singleChunk : undefined }
 }
 
-/**
- * Conservative isolation proof for a local BBCode slice.
- * Returns true ONLY if:
- *  - Every `[` and `]` bracket in the slice is balanced
- *  - Every open tag is matched by a close tag strictly inside the slice (no orphan opens or closes)
- *  - No raw/code/imagemap/noparse block leaks out of the slice
- *  - No leading/trailing paragraph-merging seam risk (slice starts/ends cleanly on block/newline boundaries)
- *
- * If ANY condition cannot be proven, returns false so the caller escalates to the enclosing
- * container or full document re-parse. NEVER publishes an unverified revision.
- */
 const RAW_OR_GLOBAL_TAG_RE = /\[\/?(?:code|imagemap|raw|noparse)\b/i
 const OSU_NONLOCAL_TAG_RE = /\[\/?(?:code|imagemap|raw|noparse|quote|list|box|boxw|spoilerbox|url|email|img)\b|\[\*\]/i
 
-function isSliceProvablyIsolated(
+/** Return reusable tokens only if brackets, tags and paragraph boundaries are isolated. */
+function scanIsolatedSlice(
   sliceText: string,
   pairing: 'quasar' | 'osu',
   atDocStart: boolean,
   atDocEnd: boolean,
-  boundaryMonoidUnchanged = false,
-): boolean {
-  if (RAW_OR_GLOBAL_TAG_RE.test(sliceText)) {
-    return false
-  }
-  if (pairing === 'osu' && !boundaryMonoidUnchanged && OSU_NONLOCAL_TAG_RE.test(sliceText)) {
-    return false
-  }
+): VNextTokenBuffer | null {
+  if (RAW_OR_GLOBAL_TAG_RE.test(sliceText)) return null
   // If not at doc start/end, require clean newline boundaries so paragraphs cannot merge across chunks
   if (!atDocStart && sliceText.length > 0 && sliceText.charCodeAt(0) !== 10 && sliceText.charCodeAt(0) !== 91 /* [ */) {
-    return false
+    return null
   }
   if (!atDocEnd && sliceText.length > 0 && sliceText.charCodeAt(sliceText.length - 1) !== 10 && sliceText.charCodeAt(sliceText.length - 1) !== 93 /* ] */) {
-    return false
+    return null
   }
 
   // Verify balanced brackets
@@ -496,10 +469,10 @@ function isSliceProvablyIsolated(
     if (c === 91 /* [ */) bracketDepth++
     else if (c === 93 /* ] */) {
       bracketDepth--
-      if (bracketDepth < 0) return false
+      if (bracketDepth < 0) return null
     }
   }
-  if (bracketDepth !== 0) return false
+  if (bracketDepth !== 0) return null
 
   // Verify strictly balanced open/close BBCode tag stack (zero orphan opens, zero orphan closes!)
   const buf = scanVNextTokens(sliceText, { pairing })
@@ -512,11 +485,24 @@ function isSliceProvablyIsolated(
       stack.push(tid)
     } else if (k === VNEXT_TOK_CLOSE) {
       const tid = buf.tagIds[i]
-      if (stack.length === 0 || stack[stack.length - 1] !== tid) return false
+      if (stack.length === 0 || stack[stack.length - 1] !== tid) return null
       stack.pop()
     }
   }
-  return stack.length === 0
+  return stack.length === 0 ? buf : null
+}
+
+function scanIsolatedEdit(
+  before: string, after: string, pairing: 'quasar' | 'osu',
+  atStart: boolean, atEnd: boolean, boundaryUnchanged: boolean,
+): VNextTokenBuffer | null {
+  const oldTokens = scanIsolatedSlice(before, pairing, atStart, atEnd)
+  if (!oldTokens) return null
+  const tokens = scanIsolatedSlice(after, pairing, atStart, atEnd)
+  if (!tokens) return null
+  if (pairing === 'osu' && (OSU_NONLOCAL_TAG_RE.test(before) || OSU_NONLOCAL_TAG_RE.test(after)) &&
+      (!boundaryUnchanged || !hasIdenticalOsuTagSkeleton(oldTokens, tokens))) return null
+  return tokens
 }
 
 /**
@@ -556,10 +542,8 @@ function classifyOsuAttrSemantics(tag: string, rawAttr: string | undefined): str
   }
 }
 
-function hasIdenticalOsuTagSkeleton(oldSlice: string, newSlice: string): boolean {
-  const extract = (text: string): string[] | null => {
-    if (RAW_OR_GLOBAL_TAG_RE.test(text)) return null
-    const buf = scanVNextTokens(text, { pairing: 'osu' })
+function hasIdenticalOsuTagSkeleton(oldSlice: VNextTokenBuffer, newSlice: VNextTokenBuffer): boolean {
+  const extract = (buf: VNextTokenBuffer): string[] => {
     const sig: string[] = []
     for (let i = 0; i < buf.count; i++) {
       const k = buf.kinds[i]
@@ -577,7 +561,7 @@ function hasIdenticalOsuTagSkeleton(oldSlice: string, newSlice: string): boolean
   }
   const a = extract(oldSlice)
   const b = extract(newSlice)
-  if (!a || !b || a.length !== b.length) return false
+  if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false
   }
@@ -587,17 +571,23 @@ function hasIdenticalOsuTagSkeleton(oldSlice: string, newSlice: string): boolean
 function fullReparseRevision(
   prev: VNextDocumentRevision,
   nextSource: VNextSourceSnapshot,
-  nextTokenIndex: VNextTokenIndex,
-  tokenTelemetry: TokenSpliceTelemetry,
-  edit: Utf16Edit,
+  edits: readonly Utf16Edit[],
   overrideBranchId?: HistoryBranchId,
+  splice?: { index: VNextTokenIndex; telemetry: TokenSpliceTelemetry },
 ): VNextDocumentRevision {
   const fullText = nextSource.slice(0, nextSource.utf16Length)
+  const { pairing } = prev.dialectConfig
+  const tokens = scanVNextTokens(fullText, { pairing })
+  // Build the index before osu pairing can demote tokens in place.
+  const tokenIndex = splice?.index ?? VNextTokenIndex.fromBuffer(tokens, pairing, prev.syntax.config, fullText.length)
   const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
   const col = new VNextNativeCollector(fullText)
-  const rootPostRow = parseTextIntoCollector(fullText, prev.dialectConfig, true, col)
+  const rootPostRow = parseIntoCollector(tokens, prev.dialectConfig, true, col)
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
-  const root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
+  // Batch transactions retain the document root ID. Single-edit fallback
+  // historically allocates a fresh root along with its descendants.
+  const rootId = splice ? undefined : prev.syntax.root.occurrenceId
+  const root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true, rootId)
   const revId = revisionIdAllocator.allocate()
   const syntax = new VNextSyntaxSnapshot({
     revisionId: revId,
@@ -612,14 +602,21 @@ function fullReparseRevision(
     historyBranchId: overrideBranchId ?? prev.historyBranchId,
     source: nextSource,
     syntax,
-    tokenIndex: nextTokenIndex,
-    tokenTelemetry,
+    tokenIndex,
+    tokenTelemetry: splice?.telemetry ?? {
+      pagesRebuilt: tokenIndex.root.pageCount,
+      pagesReused: 0,
+      physicalTokensResummarized: tokenIndex.root.summary.tokenCount,
+      semanticTokensScanned: tokenIndex.root.summary.tokenCount,
+      contextsRecomputed: 1,
+      boundaryMonoidUnchanged: false,
+    },
     deltaFromParent: {
       baseRevisionId: prev.id,
       targetRevisionId: revId,
       editKind: 'full-reparse',
       repairScope: 'full-document',
-      utf16Edits: [edit],
+      utf16Edits: edits,
       replacedChunkIds: [prev.syntax.root.chunkId],
       insertedChunkIds: [root.chunkId],
       movedOccurrences: [],
@@ -669,7 +666,22 @@ export function applyEditToRevision(
     }
 
     const unsafeHere = inUnsafe || UNSAFE_PROSE_ANCESTORS.has(kindName)
-    const span = findSpanForEdit(container.body, bodyStart, edit.start, edit.end)
+    // Before a tag or line break, typing continues the prose on its left.
+    // Probe that leaf even when the tag starts a separate container.
+    const at = edit.start
+    const continuesText = at === edit.end && at > bodyStart &&
+      ((
+        /^[a-zA-Z0-9]+$/.test(edit.insertedText) &&
+        /[a-zA-Z0-9][\[\r\n]/.test(prev.source.slice(at - 1, at + 1))
+      ) || (
+        // Spaces and accented letters also extend prose before a closing tag.
+        // Keep line breaks and opening tags on the conservative path.
+        prev.source.reader.charCodeAt(at) === 91 && prev.source.reader.charCodeAt(at + 1) === 47 &&
+        /^[\p{L}\p{N} ]+$/u.test(edit.insertedText) &&
+        /[\p{L}\p{N} ]/u.test(prev.source.slice(at - 1, at))
+      ))
+    const probeStart = continuesText ? edit.start - 1 : edit.start
+    const span = findSpanForEdit(container.body, bodyStart, probeStart, edit.end)
 
     if (span.containerDescent) {
       const target = span.containerDescent.container
@@ -697,23 +709,18 @@ export function applyEditToRevision(
       // if THIS container itself is not root and its own full span is provably isolated!
       const oldContainerSlice = prev.source.slice(targetStart, targetStart + target.utf16Width)
       const newContainerSlice = nextSource.slice(targetStart, targetStart + target.utf16Width + delta)
-      const osuMonoidOk = prev.dialectConfig.pairing === 'osu'
-        ? (nonProseTokenSplice().telemetry.boundaryMonoidUnchanged && hasIdenticalOsuTagSkeleton(oldContainerSlice, newContainerSlice))
-        : false
-      if (
-        isSliceProvablyIsolated(oldContainerSlice, prev.dialectConfig.pairing, targetStart === 0, targetStart + target.utf16Width === prev.source.utf16Length, osuMonoidOk) &&
-        isSliceProvablyIsolated(newContainerSlice, prev.dialectConfig.pairing, targetStart === 0, targetStart + target.utf16Width + delta === nextSource.utf16Length, osuMonoidOk)
-      ) {
+      const tokens = scanIsolatedEdit(
+        oldContainerSlice, newContainerSlice, prev.dialectConfig.pairing,
+        targetStart === 0, targetStart + target.utf16Width === prev.source.utf16Length,
+        prev.dialectConfig.pairing === 'osu' && nonProseTokenSplice().telemetry.boundaryMonoidUnchanged,
+      )
+      if (tokens) {
         const col = new VNextNativeCollector(newContainerSlice, kinds)
         const parseStateOut = { stackDepthAtEnd: 0, endAutoClosed: null as readonly string[] | null }
-        const fragRoot = parseTextIntoCollector(newContainerSlice, prev.dialectConfig, kindName === 'document', col, parseStateOut)
+        const fragRoot = parseIntoCollector(tokens, prev.dialectConfig, kindName === 'document', col, parseStateOut)
         if (parseStateOut.stackDepthAtEnd === 0 && parseStateOut.endAutoClosed === null) {
           for (let i = kinds.length; i < col.kinds.length; i++) kinds.push(col.kinds[i])
-          const first = col.firstChild[fragRoot]
-          const count = col.childCounts[fragRoot]
-          const childRows = new Array<number>(count)
-          for (let i = 0; i < count; i++) childRows[i] = col.children[first + i]
-          const replacement = buildItemsFromCollector(col, childRows, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
+          const replacement = buildItemsFromCollector(col, fragRoot, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
           metrics.repairScope = 'escalated-container'
           const body = spliceBranchByOffset(
             container.body, bodyStart, targetStart, targetStart + target.utf16Width, replacement, prev.syntax.config.branchFactor, metrics,
@@ -747,6 +754,7 @@ export function applyEditToRevision(
         nextSource.reader,
         span.start,
         kinds,
+        probeStart - span.start,
       )
       if (fastChunk) {
         metrics.chunksCreated++
@@ -778,31 +786,45 @@ export function applyEditToRevision(
     const atStart = span.start === bodyStart
     const atEnd = span.end === bodyEnd
 
-    const osuLocalMonoidOk = prev.dialectConfig.pairing === 'osu'
-      ? (nonProseTokenSplice().telemetry.boundaryMonoidUnchanged && hasIdenticalOsuTagSkeleton(oldSliceText, newSliceText))
-      : false
+    const { pairing } = prev.dialectConfig
+    if (pairing === 'osu' && !nonProseTokenSplice().telemetry.boundaryMonoidUnchanged) return null
 
-    if (
-      (prev.dialectConfig.pairing === 'osu' && !nonProseTokenSplice().telemetry.boundaryMonoidUnchanged) ||
-      !isSliceProvablyIsolated(oldSliceText, prev.dialectConfig.pairing, atStart, atEnd, osuLocalMonoidOk) ||
-      !isSliceProvablyIsolated(newSliceText, prev.dialectConfig.pairing, atStart, atEnd, osuLocalMonoidOk)
-    ) {
-      return null
-    }
+    // An implicitly closed box can fill the final chunk of its parent.
+    // Inserting plain text or line breaks at a line boundary inside it cannot
+    // move its implicit close. Prove isolation of the body, excluding the
+    // unchanged opener, and verify the same open frame after parsing.
+    const chunk = span.singleChunk
+    const prevSlot = chunk && edit.start > span.start ? chunk.findSlotAtLocalOffset(edit.start - span.start - 1) : -1
+    const openBox = prev.dialectConfig.pairing === 'quasar' && !unsafeHere && atEnd &&
+      chunk?.rootCount === 1 && chunk.trailing(0) === 0 && chunk.leading(0) > 0 &&
+      RICH_TITLE_KINDS.has(kinds[chunk.kindId(0)]) &&
+      edit.start === edit.end && edit.start > span.start + chunk.leading(0) &&
+      prevSlot > 0 && chunk.parentDelta(prevSlot) === prevSlot &&
+      ['spacing', 'empty_line'].includes(kinds[chunk.kindId(prevSlot)]) &&
+      oldSliceText[edit.start - span.start - 1] === '\n' &&
+      /^(?:[a-zA-Z0-9]+|\n+)$/.test(edit.insertedText)
+    const tokens = openBox
+      ? scanIsolatedEdit(oldSliceText.slice(chunk.leading(0)), newSliceText.slice(chunk.leading(0)), pairing, true, true, false)
+      : scanIsolatedEdit(oldSliceText, newSliceText, pairing, atStart, atEnd, true)
+    if (!tokens) return null
 
     const col = new VNextNativeCollector(newSliceText, kinds)
     const parseStateOut = { stackDepthAtEnd: 0, endAutoClosed: null as readonly string[] | null }
-    const fragRoot = parseTextIntoCollector(newSliceText, prev.dialectConfig, kindName === 'document', col, parseStateOut)
-    if (parseStateOut.stackDepthAtEnd !== 0 || parseStateOut.endAutoClosed !== null) {
+    const fragRoot = parseIntoCollector(openBox ? newSliceText : tokens, prev.dialectConfig, kindName === 'document', col, parseStateOut)
+    if (parseStateOut.stackDepthAtEnd !== (openBox ? 1 : 0) || parseStateOut.endAutoClosed !== null) {
       return null
     }
     for (let i = kinds.length; i < col.kinds.length; i++) kinds.push(col.kinds[i])
 
-    const first = col.firstChild[fragRoot]
-    const count = col.childCounts[fragRoot]
-    const childRows = new Array<number>(count)
-    for (let i = 0; i < count; i++) childRows[i] = col.children[first + i]
-    const replacement = buildItemsFromCollector(col, childRows, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
+    if (openBox) {
+      const root = col.children[col.firstChild[fragRoot]]
+      if (col.childCounts[fragRoot] !== 1 || col.kindIds[root] !== chunk.kindId(0) ||
+          col.leading[root] !== chunk.leading(0) || col.trailing[root] !== 0) return null
+    }
+    const replacement = buildItemsFromCollector(col, fragRoot, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
+    if (span.singleChunk && replacement.length === 1 && replacement[0].kind === 'chunk') {
+      replacement[0] = replacement[0].reuseOpenerEditIds(span.singleChunk, edit.start - span.start, edit.end - span.start)
+    }
     const body = spliceBranchByOffset(
       container.body, bodyStart, span.start, span.end, replacement, prev.syntax.config.branchFactor, metrics,
     )
@@ -827,8 +849,7 @@ export function applyEditToRevision(
 
   const nextRoot = spliceContainer(prev.syntax.root, 0, false)
   if (!nextRoot) {
-    const tokSplice = nonProseTokenSplice()
-    return fullReparseRevision(prev, nextSource, tokSplice.index, tokSplice.telemetry, edit, overrideBranchId)
+    return fullReparseRevision(prev, nextSource, [edit], overrideBranchId, nonProseTokenSplice())
   }
 
   const tokSplice = metrics.repairScope === 'fast-prose'
@@ -885,80 +906,14 @@ export function applyBatchEditsToRevision(
   originalEdits: readonly Utf16Edit[],
   overrideBranchId?: HistoryBranchId,
 ): VNextDocumentRevision {
-  if (descendingEdits.length === 1) {
-    return applyEditToRevision(prev, descendingEdits[0], overrideBranchId)
-  }
+  if (descendingEdits.length === 1) return applyEditToRevision(prev, descendingEdits[0], overrideBranchId)
 
-  // Apply all N edits to SourceSnapshot in a single descending pass (no offset drift)
   let nextSource = prev.source
-  for (let i = 0; i < descendingEdits.length; i++) {
-    const e = descendingEdits[i]
-    nextSource = nextSource.replace(e.start, e.end, e.insertedText)
+  for (const edit of descendingEdits) {
+    nextSource = nextSource.replace(edit.start, edit.end, edit.insertedText)
   }
 
-  // Single consolidated parse + single TokenIndex build (1 pass instead of N!)
-  const fullText = nextSource.slice(0, nextSource.utf16Length)
-  const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
-  const col = new VNextNativeCollector(fullText)
-  const rootPostRow = parseTextIntoCollector(fullText, prev.dialectConfig, true, col)
-  const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
-  const first = col.firstChild[rootPostRow]
-  const count = col.childCounts[rootPostRow]
-  const childRows = new Array<number>(count)
-  for (let i = 0; i < count; i++) childRows[i] = col.children[first + i]
-  const items = buildItemsFromCollector(col, childRows, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true)
-  const body = buildVNextBranchTree(items, prev.syntax.config.branchFactor, metrics)
-  const root = new VNextContainerNode({
-    occurrenceId: prev.syntax.root.occurrenceId,
-    kindId: col.kindIds[rootPostRow],
-    leading: col.leading[rootPostRow],
-    trailing: col.trailing[rootPostRow],
-    selfFlags: col.flags[rootPostRow],
-    isBlock: false,
-    isLandmark: false,
-    body,
-  })
-  const revId = revisionIdAllocator.allocate()
-  const syntax = new VNextSyntaxSnapshot({
-    revisionId: revId,
-    root,
-    kinds: col.kinds,
-    config: prev.syntax.config,
-    nextOccurrenceId: occAlloc.peekNext as OccurrenceId,
-  })
-  const tokenIndex = VNextTokenIndex.build(fullText, prev.dialectConfig.pairing, prev.syntax.config)
-  const tokenTelemetry: TokenSpliceTelemetry = {
-    pagesRebuilt: tokenIndex.root.pageCount,
-    pagesReused: 0,
-    physicalTokensResummarized: tokenIndex.root.summary.tokenCount,
-    semanticTokensScanned: tokenIndex.root.summary.tokenCount,
-    contextsRecomputed: 1,
-    boundaryMonoidUnchanged: false,
-  }
-  return {
-    id: revId,
-    parentRevisionId: prev.id,
-    historyBranchId: overrideBranchId ?? prev.historyBranchId,
-    source: nextSource,
-    syntax,
-    tokenIndex,
-    tokenTelemetry,
-    deltaFromParent: {
-      baseRevisionId: prev.id,
-      targetRevisionId: revId,
-      editKind: 'full-reparse',
-      repairScope: 'full-document',
-      utf16Edits: originalEdits,
-      replacedChunkIds: [prev.syntax.root.chunkId],
-      insertedChunkIds: [root.chunkId],
-      movedOccurrences: [],
-      chunksCreated: metrics.chunksCreated,
-      branchesCreated: metrics.branchesCreated,
-      bytesAllocated: metrics.bytesAllocated,
-    },
-    dialectConfig: prev.dialectConfig,
-    occAllocator: occAlloc,
-  }
+  return fullReparseRevision(prev, nextSource, originalEdits, overrideBranchId)
 }
 
 /** Create a divergent history branch from any retained ancestor revision. */
@@ -1215,6 +1170,7 @@ export function createSyntheticRevision(
   const range = occAlloc.allocateRange(totalRows)
   let cursor = 0
   let off = 0
+  const sourceParts: string[] = []
 
   const emit = (node: SyntheticNodeInput, parentSlot: number, relOff: number): number => {
     const slot = cursor++
@@ -1230,9 +1186,11 @@ export function createSyntheticRevision(
     kindIds[slot] = intern(node.kind)
     if (node.text !== undefined) syntheticTexts.set(slot, node.text)
     if (node.attrText !== undefined) attrTexts.set(slot, node.attrText)
-    if (node.children) {
+    if (node.children?.length) {
       let cOff = relOff
       for (const ch of node.children) cOff += emit(ch, slot, cOff)
+    } else if (node.text) {
+      sourceParts.push(node.text)
     }
     return w
   }
@@ -1282,7 +1240,7 @@ export function createSyntheticRevision(
     id: revId,
     parentRevisionId: null,
     historyBranchId: branchId,
-    source: VNextSourceSnapshot.fromString(' '.repeat(totalWidth)),
+    source: VNextSourceSnapshot.fromString(sourceParts.join('')),
     syntax,
     tokenIndex: new VNextTokenIndex([], dialectConfig.pairing, layoutConfig),
     deltaFromParent: null,
@@ -1315,7 +1273,7 @@ export function profileParseBreakdown(
 
   const t1 = performance.now()
   const col = new VNextNativeCollector(sourceText)
-  const rootPostRow = parseTextIntoCollector(sourceText, dialectConfig, true, col)
+  const rootPostRow = parseIntoCollector(sourceText, dialectConfig, true, col)
   const parseCollectorMs = performance.now() - t1
 
   const t2 = performance.now()

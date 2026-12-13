@@ -25,6 +25,7 @@ export const VNEXT_TOK_TEXT = 0
 export const VNEXT_TOK_OPEN = 1
 export const VNEXT_TOK_CLOSE = 2
 export const VNEXT_TOK_NEWLINE = 3
+export const VNEXT_TOKEN_KINDS = ['text', 'open', 'close', 'newline'] as const
 
 /** Raw `[code]` body text or its lexer-isolated `[/code]` closer. */
 export const VNEXT_TOK_FLAG_RAW = 1
@@ -484,9 +485,18 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
   const initCap = length < 256 ? 64 : Math.min(Math.max(256, length >> 3), 1 << 20)
   const buf = new VNextTokenBuffer(source, initCap)
 
-  let lowerSource: string | null = null
+  const codeCloser = /\[\/code\]/gi
+  let noCodeCloserRemains = false
   let bracketMatch: Map<number, number> | null = null
-  let noCloseBracketRemains = false
+  // Lookups advance with pos. Malformed tags can share the same distant ']'.
+  let nextClose = -1
+  function firstClose(at: number): number {
+    if (nextClose < at) {
+      nextClose = source.indexOf(']', at)
+      if (nextClose === -1) nextClose = length
+    }
+    return nextClose === length ? -1 : nextClose
+  }
 
   let nextBracket = -1
   let nextLF = -1
@@ -504,12 +514,8 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       const memo = bracketMatch.get(from)
       if (memo !== undefined) return memo
     }
-    if (noCloseBracketRemains) return -1
-    const close = source.indexOf(']', from + 1)
-    if (close === -1) {
-      noCloseBracketRemains = true
-      return -1
-    }
+    const close = firstClose(from + 1)
+    if (close === -1) return -1
     if (nextBracket <= from) {
       nextBracket = source.indexOf('[', from + 1)
       if (nextBracket === -1) nextBracket = length
@@ -600,8 +606,7 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
 
       // ── Closing tag: [/tag] ──
       if (next === CHAR_SLASH) {
-        const closeBracket = noCloseBracketRemains ? -1 : source.indexOf(']', pos)
-        if (closeBracket === -1) noCloseBracketRemains = true
+        const closeBracket = firstClose(pos)
         if (closeBracket !== -1) {
           const nameStart = pos + 2
           const scanned = scanNameChars(source, nameStart, closeBracket)
@@ -635,7 +640,7 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       }
 
       // ── Opening tag: [tag] or [tag=attrs] ──
-      const flatClose = isOsu && osuFlatAttrStart(source, pos) ? source.indexOf(']', pos) : -1
+      const flatClose = isOsu && osuFlatAttrStart(source, pos) ? firstClose(pos) : -1
       const closeBracket = flatClose !== -1 ? flatClose : (customMatch ? customMatch(pos) : findMatchingBracket(pos))
       if (closeBracket === -1) {
         if (count === cap) ensureCap()
@@ -654,7 +659,7 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       const scanned = scanNameChars(source, nameStart, closeBracket)
       const nameLen = scanned & NAME_LENGTH_MASK
 
-      if (nameLen > 0 && !attributeMayNest(source, nameStart + nameLen, closeBracket)) {
+      if (nameLen > 0 && nameStart + nameLen < closeBracket && !attributeMayNest(source, nameStart + nameLen, closeBracket)) {
         let end = pos + 1
         while (end < length) {
           const c = source.charCodeAt(end)
@@ -706,9 +711,14 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
 
         // ── Raw block handling (`[code]`) ──
         if (tagId === VNEXT_TAG_CODE) {
-          const lower = (lowerSource ??= source.toLowerCase())
-          let closeIdx = lower.indexOf('[/code]', pos)
-          if (isOsu && closeIdx === pos) closeIdx = lower.indexOf('[/code]', pos + 1)
+          // Search the original string to preserve offsets across Unicode case
+          // expansions. osu requires at least one character of raw content.
+          let closeIdx = -1
+          if (!noCodeCloserRemains) {
+            codeCloser.lastIndex = isOsu ? pos + 1 : pos
+            if (codeCloser.test(source)) closeIdx = codeCloser.lastIndex - 7
+            else noCodeCloserRemains = true
+          }
           if (closeIdx !== -1) {
             if (closeIdx > pos) {
               if (count === cap) ensureCap()

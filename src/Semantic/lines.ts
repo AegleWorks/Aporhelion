@@ -27,9 +27,9 @@
  * away is a different line, and resolving its old id answers null.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { NodeId, NodeKind } from '../Types/core'
-import { isBlockKind } from '../BBCode/BBCodeToGreenNode'
+import { isBlockKind } from '../BBCode/tagKinds'
 
 /** Prefix of a line's id. Node ids never contain `:`. */
 export const LINE_ID_PREFIX = 'line:'
@@ -55,7 +55,7 @@ export function breaksLine(kind: string): boolean {
 /** A line inside `container`: its children `[from, to)` and their span. */
 export interface TextLine {
   readonly id: string
-  readonly container: RedNode
+  readonly container: VNextVisualNode
   readonly from: number
   readonly to: number
   readonly start: number
@@ -78,25 +78,9 @@ export function hasLines(kind: string): boolean {
  * note, the box, the text, the next boxes. Holding a block, it is laid out as
  * a container, and a caret in it belongs to a line like in any box.
  */
-const bearsLinesCache = new WeakMap<object, boolean>()
-
-export function bearsLines(node: RedNode): boolean {
+export function bearsLines(node: VNextVisualNode): boolean {
   if (LINE_CONTAINERS.has(node.kind)) return true
   if (isBlockKind(node.kind as NodeKind) || node.kind === 'document' || node.kind === 'paragraph') return false
-  if (node.green) {
-    const cached = bearsLinesCache.get(node.green)
-    if (cached !== undefined) return cached
-    const count = node.childCount
-    let found = false
-    for (let i = 0; i < count; i++) {
-      if (isBlockKind(node.green.childAt(i)!.kind as NodeKind)) {
-        found = true
-        break
-      }
-    }
-    bearsLinesCache.set(node.green, found)
-    return found
-  }
   const children = node.children
   for (let i = 0; i < children.length; i++) {
     if (isBlockKind(children[i].kind as NodeKind)) return true
@@ -109,11 +93,11 @@ export function isLineId(id: string): boolean {
 }
 
 /** The line of `container` that begins at child `from` (which must not break a line). */
-function lineAt(container: RedNode, from: number, children?: readonly RedNode[]): TextLine {
+function lineAt(container: VNextVisualNode, from: number, children?: readonly VNextVisualNode[]): TextLine {
   const count = children?.length ?? container.childCount
   let to = from
   while (to < count) {
-    const kid = children?.[to] ?? (container.green ? container.green.childAt(to) : container.childAt(to))
+    const kid = children?.[to] ?? container.childAt(to)
     if (!kid || breaksLine(kid.kind)) break
     to++
   }
@@ -130,7 +114,7 @@ function lineAt(container: RedNode, from: number, children?: readonly RedNode[])
 }
 
 /** Every line of `container`, in order. Empty when it has no lines. */
-export function linesOf(container: RedNode): TextLine[] {
+export function linesOf(container: VNextVisualNode): TextLine[] {
   if (!bearsLines(container)) return []
   const lines: TextLine[] = []
   const children = container.children
@@ -155,8 +139,8 @@ export function linesOf(container: RedNode): TextLine[] {
  * Climbs through inline ancestors, so a text leaf inside `[b]` inside a box
  * belongs to the box's line that holds the `[b]`.
  */
-export function lineOf(node: RedNode): TextLine | null {
-  let child: RedNode = node
+export function lineOf(node: VNextVisualNode): TextLine | null {
+  let child: VNextVisualNode = node
   let parent = node.parent
   while (parent !== null && !bearsLines(parent)) {
     if (breaksLine(parent.kind)) return null
@@ -166,7 +150,7 @@ export function lineOf(node: RedNode): TextLine | null {
   if (parent === null || breaksLine(child.kind)) return null
   let from = child.index ?? (child as unknown as { indexInParent?: number }).indexInParent ?? 0
   while (from > 0) {
-    const prevChild = parent.green ? parent.green.childAt(from - 1) : parent.childAt(from - 1)
+    const prevChild = parent.childAt(from - 1)
     if (!prevChild || breaksLine(prevChild.kind)) break
     from--
   }
@@ -177,7 +161,7 @@ export function lineOf(node: RedNode): TextLine | null {
  * The line a `line:` id names in `root`, or null when that id is not a line
  * id, its first node is gone, or that node no longer begins a line.
  */
-export function resolveLineId(root: RedNode, id: string): TextLine | null {
+export function resolveLineId(root: VNextVisualNode, id: string): TextLine | null {
   if (!isLineId(id)) return null
   const first = root.findById(id.slice(LINE_ID_PREFIX.length) as NodeId)
   const container = first?.parent

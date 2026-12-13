@@ -1,17 +1,7 @@
-/**
- * Quasar vNext — Phase 6B.2: Neutral Monaco Providers Bridge
- *
- * Provides Monaco-shaped color swatches, document symbols (outline), hover info,
- * and quick-fix code actions over `BBCodeDocumentModel` without scattering
- * `engineBackend` conditionals or coupling to `RedNode`/`GreenNode`/`FlatSyntaxArena`.
- */
-
-import type { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
-import type { Diagnostic, DiagnosticFix, FixOperation } from '../Types/diagnostics'
-import type { OccurrenceId } from './contracts'
-import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
-import type { VNextDiagnostic } from './VNextDiagnostics'
+import type { VNextSyntaxBackend } from './VNextSyntaxBackend'
+import type { BackendDiagnostic } from './backendContract'
+import type { SurgicalEdit } from '../Utils/textDiff'
+import type { DiagnosticFix, FixOperation } from '../Types/diagnostics'
 import { createDefaultVNextCodeFixRegistry } from './VNextFixes'
 import { VNextQueryViewsCache } from './VNextQueryViews'
 
@@ -44,8 +34,6 @@ export interface NeutralHoverInfo {
 
 const sharedMonacoViews = new VNextQueryViewsCache()
 const sharedVNextFixRegistry = createDefaultVNextCodeFixRegistry()
-const HEX_COLOR_TAG_RE = /\[color=(#[0-9a-fA-F]{6})\]/g
-
 function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
   const edits: SurgicalEdit[] = []
   for (const op of fix.operations as readonly FixOperation[]) {
@@ -68,82 +56,38 @@ function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
   return edits
 }
 
-export function provideNeutralDocumentColors(model: BBCodeDocumentModel): readonly NeutralColorSwatch[] {
-  if (model.vnextBackend) {
-    const views = sharedMonacoViews.extractAllViewsFused(model.vnextBackend.store.current)
-    return views.colors.map((c) => ({
-      start: c.start,
-      end: c.end,
-      color: c.color,
-    }))
-  }
-  const out: NeutralColorSwatch[] = []
-  const src = model.source
-  HEX_COLOR_TAG_RE.lastIndex = 0
-  let m: RegExpExecArray | null
-  while ((m = HEX_COLOR_TAG_RE.exec(src)) !== null) {
-    out.push({ start: m.index, end: m.index + m[0].length, color: m[1] })
-  }
-  return out
+export function provideNeutralDocumentColors(backend: VNextSyntaxBackend): readonly NeutralColorSwatch[] {
+  const colors: NeutralColorSwatch[] = []
+  sharedMonacoViews.forEachColor(backend.store.current, (color, start, end) => colors.push({ start, end, color }))
+  return colors
 }
 
-export function provideNeutralDocumentSymbols(model: BBCodeDocumentModel): readonly NeutralDocumentSymbol[] {
-  if (model.vnextBackend) {
-    const views = sharedMonacoViews.extractAllViewsFused(model.vnextBackend.store.current)
-    return views.outline.map((entry) => ({
-      name: entry.label || entry.kind,
-      kind: entry.kind,
-      start: entry.start,
-      end: entry.end,
-    }))
-  }
-  const out: NeutralDocumentSymbol[] = []
-  const root = model.redRoot
-  if (!root) return out
-  root.walk((node) => {
-    if (node.kind === 'heading' || node.kind === 'box' || node.kind === 'spoilerbox') {
-      out.push({
-        name: node.kind,
-        kind: node.kind,
-        start: node.range.start,
-        end: node.range.end,
-      })
-    }
-  })
-  return out
+export function provideNeutralDocumentSymbols(backend: VNextSyntaxBackend): readonly NeutralDocumentSymbol[] {
+  return sharedMonacoViews.extractAllViewsFused(backend.store.current).outline.map((entry) => ({
+    name: entry.label || entry.kind,
+    kind: entry.kind,
+    start: entry.start,
+    end: entry.end,
+  }))
 }
 
 export function provideNeutralCodeActions(
-  model: BBCodeDocumentModel,
-  diagnostics?: readonly Diagnostic[],
+  backend: VNextSyntaxBackend,
+  diagnostics: readonly BackendDiagnostic[] = backend.diagnostics(),
 ): readonly NeutralCodeAction[] {
-  const items = diagnostics ?? model.analyze().diagnostics.items
-  if (items.length === 0) return []
-  let rev: VNextDocumentRevision | undefined = model.vnextBackend?.store.current
+  const rev = backend.store.current
   const actions: NeutralCodeAction[] = []
-  for (const d of items) {
-    if (!d.range) continue
+  for (const d of diagnostics) {
     const provider = sharedVNextFixRegistry.get(d.code)
     if (provider) {
-      rev ??= createDocumentRevision(model.source)
-      const vnextDiag: VNextDiagnostic = {
-        code: d.code,
-        tier: 'local',
-        severity: d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info',
-        message: d.message,
-        occurrenceId: 0 as OccurrenceId,
-        start: d.range.start,
-        end: d.range.end,
-        data: d.data,
-      }
       try {
-        const utf16Edits = provider.computeEdits(vnextDiag, rev)
+        const utf16Edits = provider.computeEdits(d, rev)
         if (utf16Edits.length > 0) {
           actions.push({
-            title: typeof provider.title === 'function' ? provider.title(vnextDiag, rev) : provider.title,
+            title: typeof provider.title === 'function' ? provider.title(d, rev) : provider.title,
             code: d.code,
             isAutomatic: typeof provider.isAutomatic === 'function'
-              ? provider.isAutomatic(vnextDiag, rev)
+              ? provider.isAutomatic(d, rev)
               : provider.isAutomatic,
             edits: utf16Edits.map((e) => ({ start: e.start, end: e.end, text: e.insertedText })),
           })
@@ -168,24 +112,11 @@ export function provideNeutralCodeActions(
 }
 
 export function provideNeutralHover(
-  model: BBCodeDocumentModel,
+  backend: VNextSyntaxBackend,
   utf16Offset: number,
 ): NeutralHoverInfo | null {
-  if (model.vnextBackend) {
-    const view = model.vnextBackend.findAtOffset(utf16Offset)
-    if (!view) return null
-    return {
-      kind: view.kind,
-      start: view.start,
-      end: view.end,
-      attrText: view.attrText,
-    }
-  }
-  const node = model.redRoot?.findNodeAtOffset(utf16Offset) ?? null
-  if (!node) return null
-  return {
-    kind: node.kind,
-    start: node.range.start,
-    end: node.range.end,
-  }
+  const view = backend.findAtOffset(utf16Offset)
+  if (!view) return null
+  const { kind, start, end, attrText } = view
+  return { kind, start, end, attrText }
 }

@@ -1,5 +1,5 @@
 import type { DiagnosticFix, FixOperation } from '../Types/diagnostics'
-import type { SurgicalEdit } from '../Reconciler/SurgicalReconciler'
+import type { SurgicalEdit } from '../Utils/textDiff'
 
 /**
  * The text edits a diagnostic fix stands for.

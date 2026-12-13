@@ -20,7 +20,7 @@
  * than osu!'s userpage.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import { collapseSpaces, measure, OSU_BASE_PX, spaceWidth } from './OsuTextMeasurer'
 import {
   OSU_USERPAGE_WIDTH,
@@ -82,7 +82,7 @@ const INLINE_STYLE_KINDS = new Set(['bold', 'italic', 'underline', 'strikethroug
 const TRANSPARENT_KINDS = new Set(['paragraph'])
 const BREAK_KINDS = new Set(['spacing', 'empty_line'])
 
-function withNode(style: Style, node: RedNode): Style {
+function withNode(style: Style, node: VNextVisualNode): Style {
   const meta = (node.metadata ?? {}) as Record<string, unknown>
   switch (node.kind) {
     case 'bold': return { ...style, bold: true }
@@ -103,7 +103,7 @@ function withNode(style: Style, node: RedNode): Style {
   }
 }
 
-function plainText(node: RedNode): string {
+function plainText(node: VNextVisualNode): string {
   if (node.kind === 'text') return node.text
   if (BREAK_KINDS.has(node.kind)) return ' '
   return node.children.map(plainText).join('')
@@ -113,9 +113,9 @@ function plainText(node: RedNode): string {
  * A pane's content as paragraphs of styled pieces, split at hard breaks.
  * The profile tag's username is its visible text, so it is a piece too.
  */
-function paragraphsOf(nodes: readonly RedNode[], issues: CompositionIssue[]): Piece[][] {
+function paragraphsOf(nodes: readonly VNextVisualNode[], issues: CompositionIssue[]): Piece[][] {
   const paragraphs: Piece[][] = [[]]
-  const walk = (node: RedNode, style: Style): void => {
+  const walk = (node: VNextVisualNode, style: Style): void => {
     for (const child of node.children) {
       if (child.kind === 'text') {
         paragraphs[paragraphs.length - 1].push({ text: child.text, style })
@@ -132,7 +132,7 @@ function paragraphsOf(nodes: readonly RedNode[], issues: CompositionIssue[]): Pi
       }
     }
   }
-  for (const node of nodes) walk({ children: [node] } as unknown as RedNode, BASE)
+  for (const node of nodes) walk({ children: [node] } as unknown as VNextVisualNode, BASE)
   // The newline right after `[pane]` and right before `[/pane]` is layout, not content.
   while (paragraphs.length > 1 && paragraphs[0].every((p) => p.text.trim() === '')) paragraphs.shift()
   while (paragraphs.length > 1 && paragraphs[paragraphs.length - 1].every((p) => p.text.trim() === '')) paragraphs.pop()
@@ -272,19 +272,19 @@ function xFor(align: PaneAlign, x: number, width: number, lineWidth: number): nu
 }
 
 /** Compile one `[composition]` node to osu! BBCode. */
-export function compileCompositionText(node: RedNode): TextCompilation {
+export function compileCompositionText(node: VNextVisualNode): TextCompilation {
   const issues: CompositionIssue[] = []
   const meta = (node.metadata ?? {}) as Record<string, unknown>
   const spec = parseCompositionSpec(typeof meta.spec === 'string' ? meta.spec : undefined)
-  const paneNodes: RedNode[] = []
-  const stray: RedNode[] = []
+  const paneNodes: VNextVisualNode[] = []
+  const stray: VNextVisualNode[] = []
   for (const child of node.children) {
     if (child.kind === 'pane') paneNodes.push(child)
     else stray.push(child)
   }
   // Text is never lost: with no panes the whole body is one pane, and text
   // between panes is laid out at full width under the columns (and reported).
-  const bodies: (readonly RedNode[])[] = paneNodes.length > 0 ? paneNodes.map((p) => p.children) : [node.children]
+  const bodies: (readonly VNextVisualNode[])[] = paneNodes.length > 0 ? paneNodes.map((p) => p.children) : [node.children]
   const loose = paneNodes.length > 0 ? stray : []
   for (const child of loose) {
     if (!BREAK_KINDS.has(child.kind) && plainText(child).trim() !== '') issues.push({ code: 'stray-content', range: child.range })

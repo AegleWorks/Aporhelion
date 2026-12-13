@@ -36,3 +36,15 @@ export function commonPrefixSuffix(a: string, b: string): { prefix: number; suff
   }
   return { prefix, suffixStartA: endA, suffixStartB: endB }
 }
+
+export interface SurgicalEdit {
+  start: number
+  end: number
+  text: string
+}
+
+export function computeTextDelta(original: string, updated: string): SurgicalEdit[] {
+  if (original === updated) return []
+  const { prefix, suffixStartA, suffixStartB } = commonPrefixSuffix(original, updated)
+  return [{ start: prefix, end: suffixStartA, text: updated.slice(prefix, suffixStartB) }]
+}

@@ -23,7 +23,7 @@
  *   a zero-width space after its `[`.
  */
 
-import { MAX_NESTING_DEPTH } from '../BBCode/Parser'
+import { MAX_NESTING_DEPTH } from '../BBCode/tagKinds'
 import { LossBook, type MarkdownLoss } from './MarkdownLoss'
 
 export type { MarkdownLoss }

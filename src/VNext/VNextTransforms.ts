@@ -28,51 +28,14 @@ import { exportVNextBBCode } from './VNextExporter'
 
 const OPAQUE_KINDS = new Set(['code', 'inline_code', 'imagemap'])
 
-const MERGEABLE_KINDS = new Set([
-  'bold',
-  'italic',
-  'underline',
-  'strikethrough',
-  'color',
-  'font_size',
-  'center',
-  'centre',
-  'left',
-  'right',
-  'align',
+// Block wrappers carry layout even with identical attributes or empty bodies.
+const INLINE_FORMAT_KINDS = new Set([
+  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'font', 'sup', 'sub', 'mark',
 ])
 
+// Nested percentages compound. Superscript and subscript also stack.
 const REDUNDANT_NESTING_KINDS = new Set([
-  'bold',
-  'italic',
-  'underline',
-  'strikethrough',
-  'color',
-  'font_size',
-  'center',
-  'centre',
-  'left',
-  'right',
-  'align',
-])
-
-const DROPPABLE_EMPTY_KINDS = new Set([
-  'bold',
-  'italic',
-  'underline',
-  'strikethrough',
-  'color',
-  'font_size',
-  'spoiler',
-  'center',
-  'centre',
-  'left',
-  'right',
-  'align',
-  'heading',
-  'notice',
-  'url',
-  'email',
+  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font', 'mark',
 ])
 
 const REORDER_RANK: Readonly<Record<string, number>> = {
@@ -202,7 +165,7 @@ export const mergeAdjacentVNextRule: VNextOptimizationRule = {
           if (
             cur.utf16End === next.utf16Start &&
             cur.kindName === next.kindName &&
-            MERGEABLE_KINDS.has(cur.kindName) &&
+            INLINE_FORMAT_KINDS.has(cur.kindName) &&
             hasPairedDelimiters(cur) &&
             hasPairedDelimiters(next) &&
             normalizedAttrKey(rev, cur) === normalizedAttrKey(rev, next)
@@ -228,7 +191,7 @@ export const mergeAdjacentVNextRule: VNextOptimizationRule = {
 /** Rule 2: Drop redundant nested tags (same kind + same normalized attribute as an ancestor). */
 export const dropRedundantNestingVNextRule: VNextOptimizationRule = {
   id: 'drop-redundant-nesting',
-  label: 'Unwrap redundant nested tags',
+  label: 'Remove tags nested inside an identical tag',
   priority: 90,
   run(rev) {
     const out: VNextPlannedEdit[] = []
@@ -285,7 +248,7 @@ export const dropRedundantNestingVNextRule: VNextOptimizationRule = {
 /** Rule 3: Unwrap outer [color=...] whose entire visible content is overridden by inner [color=...]. */
 export const unwrapInvisibleColorVNextRule: VNextOptimizationRule = {
   id: 'unwrap-invisible-color',
-  label: 'Unwrap overridden color wrapper',
+  label: 'Unwrap colour tags around whitespace',
   priority: 80,
   run(rev) {
     const out: VNextPlannedEdit[] = []
@@ -351,14 +314,14 @@ export const unwrapInvisibleColorVNextRule: VNextOptimizationRule = {
 /** Rule 4: Remove empty formatting/wrapper tags (`[b][/b]`, `[color=#fff][/color]`, etc.). */
 export const dropEmptyTagsVNextRule: VNextOptimizationRule = {
   id: 'drop-empty-tags',
-  label: 'Remove empty tags',
+  label: 'Remove empty formatting tags',
   priority: 70,
   run(rev) {
     const out: VNextPlannedEdit[] = []
     const visit = (node: VNextNodeView): void => {
       if (OPAQUE_KINDS.has(node.kindName)) return
       if (
-        DROPPABLE_EMPTY_KINDS.has(node.kindName) &&
+        INLINE_FORMAT_KINDS.has(node.kindName) &&
         hasPairedDelimiters(node) &&
         node.innerStart === node.innerEnd
       ) {
@@ -382,7 +345,7 @@ export const dropEmptyTagsVNextRule: VNextOptimizationRule = {
 /** Rule 5: Shorten 6-digit repeatable hex colors (`#RRGGBB` -> `#RGB`) in `[color=...]`. */
 export const shortenHexVNextRule: VNextOptimizationRule = {
   id: 'shorten-hex',
-  label: 'Shorten 6-digit hex colors',
+  label: 'Shorten 6-digit hex colours',
   priority: 50,
   run(rev) {
     const out: VNextPlannedEdit[] = []

@@ -6,8 +6,8 @@
  * functions: nothing here renders or exports anything.
  */
 
-import type { RedNode } from '../../Syntax/RedNode'
-import type { BBCodeDialect } from '../../BBCode/BBCodeToGreenNode'
+import type { VNextVisualNode } from '../../VNext/VNextVisualNode'
+import type { BBCodeDialect } from '../../BBCode/tagKinds'
 
 /**
  * Self-contained tag-name → block-kind lookup for `discardedTagRule`,
@@ -184,7 +184,7 @@ export const CROSSABLE_DIV_KINDS: ReadonlySet<string> = new Set(['notice', 'cent
  * `discarded_box_close` that root normalization left as a paragraph's
  * first child instead of a direct root-level sibling (see Parser.ts).
  */
-export function firstNonWidthlessOpenChild(node: RedNode): RedNode {
+export function firstNonWidthlessOpenChild(node: VNextVisualNode): VNextVisualNode {
   let cur = node
   while (WIDTHLESS_OPEN.has(cur.kind) && cur.children.length > 0) {
     cur = cur.children[0]

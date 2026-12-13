@@ -15,7 +15,7 @@
  * mismo sitio.
  */
 
-import type { RedNode } from './RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { TokenResolverFn } from '../Tokens'
 
 /** #rgb / #rgba / #rrggbb / #rrggbbaa, una palabra clave CSS, o rgb()/hsl(). */
@@ -42,7 +42,7 @@ const BARE_HEX_RE = /^[0-9a-f]{3,8}$/i
  * editar una propiedad, y tiene que pesar más que el texto original del
  * documento, que todavía no se ha reescrito.
  */
-export function nodeAttrValue(node: RedNode, key?: string): string {
+export function nodeAttrValue(node: VNextVisualNode, key?: string): string {
   if (key) {
     const meta = node.metadata?.[key]
     if (typeof meta === 'string' && meta) return meta
@@ -201,9 +201,9 @@ export function sanitizeFontSize(raw: string, resolver?: TokenResolverFn): strin
  * `[size=9999]` no genere un padding absurdo antes de que el renderizador lo
  * tope.
  */
-export function maxFontSizeScale(node: RedNode, resolver?: TokenResolverFn): number {
+export function maxFontSizeScale(node: VNextVisualNode, resolver?: TokenResolverFn): number {
   let max = 1
-  const visit = (current: RedNode, inherited: number) => {
+  const visit = (current: VNextVisualNode, inherited: number) => {
     let scale = inherited
     if (current.kind === 'font_size') {
       const size = sanitizeFontSize(nodeAttrValue(current, 'size'), resolver)

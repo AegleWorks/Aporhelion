@@ -1,24 +1,7 @@
-/**
- * Quasar vNext — Phase 6C: Unified Cursor-Native Editing & Tooling Session
- *
- * Single authoritative revision coordinator shared across:
- *   - Code (Monaco)
- *   - Inline
- *   - Canvas (block editing, attributes, drag & drop)
- *   - Folio (caret/selection mapping, inline formatting)
- *   - Workspace & Tools (Outline, Sections, Text Studio, Restyle, Live Blocks)
- *
- * Guarantees:
- * - ZERO `CompatRedView` usage, ZERO `GreenNode`/`RedNode` materialization on vNext.
- * - ZERO scattered `engineBackend` conditionals in consumer code.
- * - Every mutation flows through UTF-16 `applyChange` / `applyChanges` on the single
- *   authoritative `BBCodeDocumentModel` (preserving undo/redo, RevisionDelta & Yjs sync).
- */
-
-import type { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import type { OccurrenceId, Utf16Offset } from './contracts'
-import { extractSourceAttrText, findAtOffset, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
+import { SourceText } from '../Source/SourceText'
+import type { VNextSyntaxBackend } from './VNextSyntaxBackend'
+import type { OccurrenceId, Utf16Edit, Utf16Offset } from './contracts'
+import { extractSourceAttrText, findAtOffset, findByOccurrenceId, walkPreorder, walkTopLevel } from './SyntaxCursor'
 import { VNextQueryViewsCache } from './VNextQueryViews'
 
 export type EditingMode = 'code' | 'inline' | 'canvas' | 'folio'
@@ -62,29 +45,23 @@ export interface EditingSessionEvent {
   readonly revisionKey: number
   readonly version: number
   readonly sourceLength: number
+  readonly origin: string
 }
 
 export class VNextEditingSession {
-  readonly model: BBCodeDocumentModel
+  private version = 0
   private readonly viewsCache = new VNextQueryViewsCache()
   private readonly listeners = new Set<(ev: EditingSessionEvent) => void>()
 
-  constructor(model: BBCodeDocumentModel) {
-    this.model = model
-  }
+  constructor(readonly backend: VNextSyntaxBackend) {}
 
-  /**
-   * Authoritative revision identity shared by Code, Inline, Canvas, and Folio.
-   * On vNext, returns the immutable `RevisionId`; on Aporhelion, returns `model.version`.
-   */
   get authoritativeRevisionId(): number {
-    return this.model.vnextBackend
-      ? (this.model.vnextBackend.current.revisionId as number)
-      : this.model.version
+    return this.backend.current.revisionId
   }
 
   get source(): string {
-    return this.model.source
+    const snapshot = this.backend.current
+    return snapshot.sliceSource(0, snapshot.utf16Length)
   }
 
   subscribe(listener: (ev: EditingSessionEvent) => void): () => void {
@@ -92,12 +69,13 @@ export class VNextEditingSession {
     return () => this.listeners.delete(listener)
   }
 
-  private notify(mode: EditingMode): void {
+  private notify(mode: EditingMode, origin = 'local'): void {
     const ev: EditingSessionEvent = {
       mode,
       revisionKey: this.authoritativeRevisionId,
-      version: this.model.version,
-      sourceLength: this.model.sourceLength,
+      version: ++this.version,
+      sourceLength: this.backend.current.utf16Length,
+      origin,
     }
     for (const l of this.listeners) l(ev)
   }
@@ -105,126 +83,51 @@ export class VNextEditingSession {
   // ── Cursor-Native Block & Node Queries (0 CompatRedView, 0 GreenNode/RedNode) ──
 
   listTopLevelBlocks(): readonly NeutralBlockInfo[] {
-    const vnext = this.model.vnextBackend
-    if (vnext) {
-      const rev = vnext.store.current
-      const kinds = rev.syntax.kinds
-      const out: NeutralBlockInfo[] = []
-      const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
-        if (item.kind === 'branch') {
-          let off = baseOff
-          for (let i = 0; i < item.children.length; i++) {
-            visit(item.children[i], off)
-            off += item.children[i].utf16Width
-          }
-          return
-        }
-        if (item.kind === 'container') {
-          const kind = kinds[item.kindId]
-          if (kind !== 'spacing' && kind !== 'empty_line') {
-            out.push({
-              index: out.length,
-              occurrenceId: item.occurrenceId,
-              kind,
-              start: baseOff,
-              end: baseOff + item.utf16Width,
-              innerStart: baseOff + item.leading,
-              innerEnd: baseOff + item.utf16Width - item.trailing,
-              attrText: item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading),
-            })
-          }
-          return
-        }
-        for (let slot = 0; slot < item.rowCount; slot++) {
-          if (item.parentDelta(slot) !== 0) continue
-          const kind = kinds[item.kindId(slot)]
-          if (kind === 'spacing' || kind === 'empty_line') continue
-          const s = baseOff + item.startDelta(slot)
-          const w = item.width(slot)
-          const l = item.leading(slot)
-          const t = item.trailing(slot)
-          out.push({
-            index: out.length,
-            occurrenceId: item.occurrenceId(slot),
-            kind,
-            start: s,
-            end: s + w,
-            innerStart: s + l,
-            innerEnd: s + w - t,
-            attrText: item.attrText(slot) ?? extractSourceAttrText(rev.source, s, l),
-          })
-        }
-      }
-      visit(rev.syntax.root.body, rev.syntax.root.leading)
-      return out
-    }
-
-    // Legacy Aporhelion fallback (kept inside session so consumers stay backend-agnostic)
-    const root = this.model.redRoot
-    if (!root) return []
+    const rev = this.backend.store.current
     const out: NeutralBlockInfo[] = []
-    for (let i = 0; i < root.childCount; i++) {
-      const child = root.childAt(i)
-      if (!child || child.kind === 'spacing' || child.kind === 'empty_line') continue
+    walkTopLevel(rev.syntax, (kind, occurrenceId, start, end, leading, trailing, attr) => {
+      if (kind === 'spacing' || kind === 'empty_line') return
       out.push({
-        index: out.length,
-        occurrenceId: (i + 1) as OccurrenceId,
-        kind: child.kind,
-        start: child.range.start,
-        end: child.range.end,
-        innerStart: child.range.start + child.green.leadingWidth,
-        innerEnd: child.range.end - child.green.trailingWidth,
-        attrText: undefined,
+        index: out.length, occurrenceId, kind, start, end,
+        innerStart: start + leading, innerEnd: end - trailing,
+        attrText: attr ?? extractSourceAttrText(rev.source, start, leading),
       })
-    }
+    })
     return out
   }
 
   queryNodesByKinds(targetKinds: ReadonlySet<string>): readonly NeutralNodeMatch[] {
-    const vnext = this.model.vnextBackend
-    if (vnext) {
-      const rev = vnext.store.current
-      const out: NeutralNodeMatch[] = []
-      walkPreorder(rev.syntax, (cursor) => {
-        if (targetKinds.has(cursor.kindName)) {
-          out.push({
-            occurrenceId: cursor.occurrenceId,
-            kind: cursor.kindName,
-            start: cursor.utf16Start,
-            end: cursor.utf16End,
-          })
-        }
-      })
-      return out
-    }
-    const root = this.model.redRoot
-    if (!root) return []
+    const rev = this.backend.store.current
     const out: NeutralNodeMatch[] = []
-    let seq = 1
-    root.walk((node) => {
-      if (targetKinds.has(node.kind)) {
+    walkPreorder(rev.syntax, (cursor) => {
+      if (targetKinds.has(cursor.kindName)) {
         out.push({
-          occurrenceId: seq++ as OccurrenceId,
-          kind: node.kind,
-          start: node.range.start,
-          end: node.range.end,
+          occurrenceId: cursor.occurrenceId,
+          kind: cursor.kindName,
+          start: cursor.utf16Start,
+          end: cursor.utf16End,
         })
       }
     })
     return out
   }
 
+  private applyEdit(start: Utf16Offset, end: Utf16Offset, insertedText: string): void {
+    const outcome = this.backend.applyEdit({ start, end, insertedText })
+    if (!outcome.ok) throw outcome.error
+  }
+
   // ── Surgical Operations (Code / Inline / Canvas / Folio) ──
 
   insertText(offset: Utf16Offset, text: string, mode: EditingMode = 'code', origin = 'local'): void {
-    this.model.applyChange({ start: offset, end: offset, text }, origin)
-    this.notify(mode)
+    this.applyEdit(offset, offset, text)
+    this.notify(mode, origin)
   }
 
   deleteRange(start: Utf16Offset, end: Utf16Offset, mode: EditingMode = 'code', origin = 'local'): void {
     if (end <= start) return
-    this.model.applyChange({ start, end, text: '' }, origin)
-    this.notify(mode)
+    this.applyEdit(start, end, '')
+    this.notify(mode, origin)
   }
 
   wrapSelection(
@@ -237,9 +140,9 @@ export class VNextEditingSession {
   ): void {
     const open = attrValue !== undefined ? `[${tagName}=${attrValue}]` : `[${tagName}]`
     const close = `[/${tagName}]`
-    const inner = this.model.source.slice(start, end)
-    this.model.applyChange({ start, end, text: `${open}${inner}${close}` }, origin)
-    this.notify(mode)
+    const inner = this.backend.store.current.source.slice(start, end)
+    this.applyEdit(start, end, `${open}${inner}${close}`)
+    this.notify(mode, origin)
   }
 
   toggleInlineFormat(
@@ -251,18 +154,18 @@ export class VNextEditingSession {
   ): void {
     const open = `[${tagName}]`
     const close = `[/${tagName}]`
-    const src = this.model.source
+    const src = this.backend.store.current.source
     const before = src.slice(Math.max(0, start - open.length), start)
     const after = src.slice(end, end + close.length)
     if (before.toLowerCase() === open && after.toLowerCase() === close) {
       // Unwrap existing format atomically
       const inner = src.slice(start, end)
-      this.model.applyChange({ start: start - open.length, end: end + close.length, text: inner }, origin)
+      this.applyEdit(start - open.length, end + close.length, inner)
     } else {
       this.wrapSelection(start, end, tagName, undefined, mode, origin)
       return
     }
-    this.notify(mode)
+    this.notify(mode, origin)
   }
 
   /**
@@ -275,9 +178,7 @@ export class VNextEditingSession {
     mode: EditingMode = 'canvas',
     origin = 'local',
   ): boolean {
-    const vnext = this.model.vnextBackend
-    if (!vnext) return false
-    const rev = vnext.store.current
+    const rev = this.backend.store.current
     const found = findByOccurrenceId(rev.syntax, occurrenceId)
     if (!found.cursor) return false
     const c = found.cursor
@@ -289,22 +190,17 @@ export class VNextEditingSession {
     const replacement = eqIdx > 0
       ? `${openTag.slice(0, eqIdx + 1)}${newAttrValue}]`
       : `${openTag.slice(0, closeBracket)}=${newAttrValue}]`
-    this.model.applyChange(
-      { start: c.utf16Start, end: c.utf16Start + c.leading, text: replacement },
-      origin,
-    )
-    this.notify(mode)
+    this.applyEdit(c.utf16Start, c.utf16Start + c.leading, replacement)
+    this.notify(mode, origin)
     return true
   }
 
   /** Delete a node by OccurrenceId in UTF-16 source coordinates. */
   deleteNode(occurrenceId: OccurrenceId, mode: EditingMode = 'canvas', origin = 'local'): boolean {
-    const vnext = this.model.vnextBackend
-    if (!vnext) return false
-    const found = findByOccurrenceId(vnext.store.current.syntax, occurrenceId)
+    const found = findByOccurrenceId(this.backend.store.current.syntax, occurrenceId)
     if (!found.cursor) return false
-    this.model.applyChange({ start: found.cursor.utf16Start, end: found.cursor.utf16End, text: '' }, origin)
-    this.notify(mode)
+    this.applyEdit(found.cursor.utf16Start, found.cursor.utf16End, '')
+    this.notify(mode, origin)
     return true
   }
 
@@ -321,15 +217,15 @@ export class VNextEditingSession {
     ) {
       return false
     }
-    const src = this.model.source
+    const src = this.source
     const slices = blocks.map((b) => src.slice(b.start, b.end))
     const [moved] = slices.splice(fromIndex, 1)
     slices.splice(toIndex, 0, moved)
     const reordered = slices.join('\n\n')
     const spanStart = blocks[0].start
     const spanEnd = blocks[blocks.length - 1].end
-    this.model.applyChange({ start: spanStart, end: spanEnd, text: reordered }, origin)
-    this.notify(mode)
+    this.applyEdit(spanStart, spanEnd, reordered)
+    this.notify(mode, origin)
     return true
   }
 
@@ -337,21 +233,10 @@ export class VNextEditingSession {
 
   extractPalette(): readonly PaletteEntry[] {
     const counts = new Map<string, number>()
-    const vnext = this.model.vnextBackend
-    if (vnext) {
-      const views = this.viewsCache.extractAllViewsFused(vnext.store.current)
-      for (const c of views.colors) {
-        const hex = c.color.toLowerCase()
-        counts.set(hex, (counts.get(hex) ?? 0) + 1)
-      }
-    } else {
-      const re = /\[color=(#[0-9a-fA-F]{6})\]/g
-      let m: RegExpExecArray | null
-      while ((m = re.exec(this.model.source)) !== null) {
-        const hex = m[1].toLowerCase()
-        counts.set(hex, (counts.get(hex) ?? 0) + 1)
-      }
-    }
+    this.viewsCache.forEachColor(this.backend.store.current, color => {
+      const hex = color.toLowerCase()
+      counts.set(hex, (counts.get(hex) ?? 0) + 1)
+    })
     return [...counts.entries()]
       .map(([color, count]) => ({ color, count }))
       .sort((a, b) => b.count - a.count || a.color.localeCompare(b.color))
@@ -362,95 +247,64 @@ export class VNextEditingSession {
    * in ONE atomic multi-edit transaction (`applyChanges`).
    */
   remapPalette(colorMap: Readonly<Record<string, string>>, mode: EditingMode = 'code', origin = 'local'): number {
-    const normalizedMap = new Map<string, string>()
-    for (const [k, v] of Object.entries(colorMap)) {
-      normalizedMap.set(k.toLowerCase(), v)
-    }
-    const edits: { start: number; end: number; text: string }[] = []
-    const src = this.model.source
-    const vnext = this.model.vnextBackend
-
-    if (vnext) {
-      const views = this.viewsCache.extractAllViewsFused(vnext.store.current)
-      for (const c of views.colors) {
-        const target = normalizedMap.get(c.color.toLowerCase())
-        if (!target) continue
-        const openSlice = src.slice(c.start, Math.min(c.end, c.start + 32))
-        const eqIdx = openSlice.indexOf('=')
-        const closeIdx = openSlice.indexOf(']')
-        if (eqIdx > 0 && closeIdx > eqIdx) {
-          edits.push({ start: c.start + eqIdx + 1, end: c.start + closeIdx, text: target })
-        }
+    const rev = this.backend.store.current
+    const normalizedMap = new Map(Object.entries(colorMap).map(([k, v]) => [k.toLowerCase(), v]))
+    const edits: Utf16Edit[] = []
+    this.viewsCache.forEachColor(rev, (color, start, end) => {
+      const target = normalizedMap.get(color.toLowerCase())
+      if (!target) return
+      const openSlice = rev.source.slice(start, Math.min(end, start + 32))
+      const eqIdx = openSlice.indexOf('=')
+      const closeIdx = openSlice.indexOf(']')
+      if (eqIdx > 0 && closeIdx > eqIdx) {
+        edits.push({ start: start + eqIdx + 1, end: start + closeIdx, insertedText: target })
       }
-    } else {
-      const re = /\[color=(#[0-9a-fA-F]{6})\]/g
-      let m: RegExpExecArray | null
-      while ((m = re.exec(src)) !== null) {
-        const target = normalizedMap.get(m[1].toLowerCase())
-        if (!target) continue
-        edits.push({ start: m.index + 7, end: m.index + 7 + m[1].length, text: target })
-      }
-    }
-
+    })
     if (edits.length === 0) return 0
-    const applied = this.model.applyChanges(edits, this.model.version, origin)
-    if (!applied) return 0
-    this.notify(mode)
+    const outcome = this.backend.applyEdits(edits)
+    if (!outcome.ok) return 0
+    this.notify(mode, origin)
     return edits.length
   }
 
   // ── Folio & Inline Caret / Selection Mapping ──
 
   resolveCaretContext(utf16Offset: Utf16Offset): CaretContext {
-    const clamped = Math.max(0, Math.min(utf16Offset, this.model.sourceLength))
-    const pos = this.model.positionAt(clamped)
-    const blocks = this.listTopLevelBlocks()
-    let enclosingBlockIndex = -1
+    const clamped = Math.max(0, Math.min(utf16Offset, this.backend.current.utf16Length))
+    const rev = this.backend.store.current
+    const pos = new SourceText(rev.source.reader).positionAt(clamped)
+    let index = 0
     let enclosingBlockOccId: OccurrenceId | null = null
-    for (const b of blocks) {
-      if (clamped >= b.start && clamped <= b.end) {
-        enclosingBlockIndex = b.index
-        enclosingBlockOccId = b.occurrenceId
-        break
+    walkTopLevel(rev.syntax, (kind, id, start, end) => {
+      if (start > clamped) return false
+      if (kind === 'spacing' || kind === 'empty_line') return
+      if (clamped <= end) {
+        enclosingBlockOccId = id
+        return false
       }
-    }
-
-    const vnext = this.model.vnextBackend
-    if (vnext) {
-      const rev = vnext.store.current
-      const cursor = findAtOffset(rev.syntax, clamped)
-      return {
-        offset: clamped,
-        line: pos.line,
-        character: pos.character,
-        nodeKind: cursor?.kindName ?? null,
-        occurrenceId: cursor?.occurrenceId ?? null,
-        enclosingBlockIndex,
-        enclosingBlockOccId,
-        attrText: cursor?.attrText(rev.source),
-      }
-    }
-    const node = this.model.redRoot?.findNodeAtOffset(clamped) ?? null
+      index++
+    })
+    const cursor = findAtOffset(rev.syntax, clamped)
     return {
       offset: clamped,
       line: pos.line,
       character: pos.character,
-      nodeKind: node?.kind ?? null,
-      occurrenceId: null,
-      enclosingBlockIndex,
+      nodeKind: cursor?.kindName ?? null,
+      occurrenceId: cursor?.occurrenceId ?? null,
+      enclosingBlockIndex: enclosingBlockOccId === null ? -1 : index,
       enclosingBlockOccId,
-      attrText: undefined,
+      attrText: cursor?.attrText(rev.source),
     }
   }
 
   undo(mode: EditingMode = 'code'): boolean {
-    const ok = this.model.undo()
+    const ok = this.backend.undo() !== null
     if (ok) this.notify(mode)
     return ok
   }
 
   redo(mode: EditingMode = 'code'): boolean {
-    const ok = this.model.redo()
+    const ok = this.backend.redo() !== null
     if (ok) this.notify(mode)
     return ok
   }

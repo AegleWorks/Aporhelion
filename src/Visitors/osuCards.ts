@@ -46,6 +46,11 @@ const COVER_IMG = `${FILL}object-fit:cover;display:block;margin:0;border-radius:
 
 export type Escape = (text: string) => string
 
+export function dividerHTML(id: string, label: string, esc: Escape): string {
+  if (!label) return `<div${id} class="bb-divider" style="margin:14px 0;border-top:1px solid #55434E;"></div>`
+  return `<div${id} class="bb-divider" style="${FONT}display:flex;align-items:center;gap:10px;margin:14px 0;"><span style="font-size:14px;font-weight:800;color:#fff;white-space:nowrap;">${esc(label)}</span><span style="flex:1;border-top:1px solid #55434E;"></span></div>`
+}
+
 /** An `http(s)` URL, or `''`: the only thing an `<img src>` here may hold. */
 export function cardImageUrl(raw: string): string {
   const url = raw.trim()

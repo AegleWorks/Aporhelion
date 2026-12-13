@@ -15,7 +15,7 @@
 
 import type { BackendRevisionDelta } from './backendContract'
 import type { DialectConfig, Utf16Edit } from './contracts'
-import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
+import type { VNextDocumentRevision } from './DocumentRevision'
 import { findVNextNodeView } from './VNextCommands'
 import {
   clearVNextPatchState,
@@ -25,6 +25,7 @@ import {
 import {
   domPointOfSourceOffsetVNext,
   readElementOccurrenceId,
+  revealVNextLine,
   sourceOffsetOfDomPointVNext,
 } from './VNextCanvasPositions'
 import { VNextDocumentStore } from './VNextDocumentStore'
@@ -36,7 +37,7 @@ import {
   type VNextHistoryOptions,
   type VNextSelection,
 } from './VNextEditPlan'
-import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { renderVNextCanvasBlock, type VNextRenderOptions } from './VNextRenderer'
 import {
   computeUtf16Delta,
   reconcileVNextDomToEditPlan,
@@ -298,12 +299,7 @@ export class VNextCanvasDocument {
         this.patch(rev, { forceRebuild: true, delta: null })
         return
       }
-      const slice = rev.source.slice(node.utf16Start, node.utf16End)
-      const subRev = createDocumentRevision(slice, rev.dialectConfig)
-      const html = renderVNextDocumentHtml(subRev.syntax, subRev.source, {
-        ...this.options.renderOptions,
-        emitOccurrenceIds: true,
-      })
+      const html = renderVNextCanvasBlock(rev, node.occurrenceId, this.options.renderOptions)
       if (el.hasAttribute('data-vnext-block')) {
         el.innerHTML = html
       } else {
@@ -343,7 +339,10 @@ export class VNextCanvasDocument {
     const sel = win?.getSelection?.()
     if (!rev || !doc || !sel) return false
 
-    const startPt = domPointOfSourceOffsetVNext(rev, this.container, selection.start)
+    let startPt = domPointOfSourceOffsetVNext(rev, this.container, selection.start)
+    if (startPt && selection.start === selection.end) {
+      startPt = revealVNextLine(rev, startPt, selection.start) ?? startPt
+    }
     const endPt =
       selection.end === selection.start
         ? startPt

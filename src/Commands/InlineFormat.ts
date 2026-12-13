@@ -26,10 +26,10 @@
  * the nesting right with no special case.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { NodeKind } from '../Types/core'
-import type { TextChange } from '../Incremental/ChangeTracker'
-import { isBlockKind, tagToNodeKind } from '../BBCode/BBCodeToGreenNode'
+import type { TextChange } from '../Edits/TextChange'
+import { isBlockKind, tagToNodeKind } from '../BBCode/tagKinds'
 import { transformRange } from '../Collab/positions'
 
 export type ToggleFormat = 'bold' | 'italic' | 'underline' | 'strikethrough' | 'inlineCode'
@@ -97,14 +97,12 @@ function formatBitOfKind(kind: string): number {
  * decide between ON and OFF, so the button never lies about what a click does.
  *
  * Single-pass bitmask walk with binary child jumps and early exit:
- * - Jumps directly to the first child intersecting `from` via `GreenNode.findChildAtRelOffset`
- *   without flattening persistent `RedSumTree`s.
  * - Exits immediately the moment `remainingMask` drops to 0 (typically on the
  *   first plain text leaf — O(log N) even on a 5M-char select-all).
  * - Skips entire subtrees whose inherited format mask already satisfies every
  *   remaining candidate bit once at least one run has been observed.
  */
-export function inlineFormatsAt(root: RedNode | null, start: number, end = start): ToggleFormat[] {
+export function inlineFormatsAt(root: VNextVisualNode | null, start: number, end = start): ToggleFormat[] {
   if (!root) return []
   const from = Math.min(start, end)
   const to = Math.max(start, end)
@@ -113,123 +111,43 @@ export function inlineFormatsAt(root: RedNode | null, start: number, end = start
   let remainingMask = ALL_FORMATS_MASK
   let hasRun = false
 
-  // Fast path: walk immutable GreenNodes directly — zero RedNode allocation,
-  // zero RedSumTree flattening, zero lazy-shift materialization.
-  if (root.green) {
-    const visitGreen = (
-      g: RedNode['green'],
-      nodeStart: number,
-      inheritedMask: number,
-    ): void => {
-      if (remainingMask === 0) return
-      const nodeEnd = nodeStart + g.width
-      if (nodeEnd <= from || nodeStart >= to) return
+  const visit = (node: VNextVisualNode, inheritedMask: number): void => {
+    if (remainingMask === 0) return
+    const r = node.range
+    if (r.end <= from || r.start >= to) return
 
-      const kind = g.kind
-      const nextMask = inheritedMask | formatBitOfKind(kind)
-      if (hasRun && (remainingMask & ~nextMask) === 0) return
+    const kind = node.kind
+    const nextMask = inheritedMask | formatBitOfKind(kind)
+    if (hasRun && (remainingMask & ~nextMask) === 0) return
 
-      if (kind === 'text') {
-        const s = from > nodeStart ? from : nodeStart
-        const e = to < nodeEnd ? to : nodeEnd
-        if (e > s) {
-          hasRun = true
-          remainingMask &= nextMask
-        }
-        return
-      }
-      if (isLineBreak(kind)) return
-
-      const childCount = g.childCount
-      if (childCount === 0) return
-
-      if (!hasRun && kind !== 'document' && !isBlockKind(kind as NodeKind) && nodeStart >= from && nodeEnd <= to) {
+    if (kind === 'text') {
+      const s = from > r.start ? from : r.start
+      const e = to < r.end ? to : r.end
+      if (e > s) {
         hasRun = true
-        if ((remainingMask & ~nextMask) === 0) return
+        remainingMask &= nextMask
       }
+      return
+    }
+    if (isLineBreak(kind)) return
 
-      const innerStart = nodeStart + g.leadingWidth
-      const innerEnd = nodeEnd - g.trailingWidth
-      if (innerEnd <= from || innerStart >= to) return
+    const children = node.children
+    if (children.length === 0) return
 
-      const rel = from > innerStart ? from - innerStart : 0
-      const hit = g.findChildAtRelOffset(rel)
-      let i = hit.index
-      let pos = innerStart + hit.offset
-      while (i < childCount) {
-        const w = g.childAt(i)!.width
-        if (pos + w > from) break
-        pos += w
-        i++
-      }
-      for (; i < childCount && remainingMask !== 0; i++) {
-        const gChild = g.childAt(i)!
-        if (pos >= to) break
-        const cEnd = pos + gChild.width
-        if (cEnd > from) {
-          const cKind = gChild.kind
-          if (!isLineBreak(cKind)) {
-            const cMask = nextMask | formatBitOfKind(cKind)
-            if (hasRun && (remainingMask & ~cMask) === 0) {
-              pos = cEnd
-              continue
-            }
-            if (cKind === 'text') {
-              const s = from > pos ? from : pos
-              const e = to < cEnd ? to : cEnd
-              if (e > s) {
-                hasRun = true
-                remainingMask &= nextMask
-              }
-            } else {
-              visitGreen(gChild, pos, nextMask)
-            }
-          }
-        }
-        pos = cEnd
-      }
+    if (!hasRun && kind !== 'document' && !isBlockKind(kind as NodeKind) && r.start >= from && r.end <= to) {
+      hasRun = true
+      if ((remainingMask & ~nextMask) === 0) return
     }
 
-    visitGreen(root.green, root.range.start, 0)
-  } else {
-    const visit = (node: RedNode, inheritedMask: number): void => {
-      if (remainingMask === 0) return
-      const r = node.range
-      if (r.end <= from || r.start >= to) return
-
-      const kind = node.kind
-      const nextMask = inheritedMask | formatBitOfKind(kind)
-      if (hasRun && (remainingMask & ~nextMask) === 0) return
-
-      if (kind === 'text') {
-        const s = from > r.start ? from : r.start
-        const e = to < r.end ? to : r.end
-        if (e > s) {
-          hasRun = true
-          remainingMask &= nextMask
-        }
-        return
-      }
-      if (isLineBreak(kind)) return
-
-      const children = node.children
-      if (children.length === 0) return
-
-      if (!hasRun && kind !== 'document' && !isBlockKind(kind as NodeKind) && r.start >= from && r.end <= to) {
-        hasRun = true
-        if ((remainingMask & ~nextMask) === 0) return
-      }
-
-      for (let i = 0; i < children.length && remainingMask !== 0; i++) {
-        const child = children[i]
-        if (child.range.end <= from) continue
-        if (child.range.start >= to) break
-        visit(child, nextMask)
-      }
+    for (let i = 0; i < children.length && remainingMask !== 0; i++) {
+      const child = children[i]
+      if (child.range.end <= from) continue
+      if (child.range.start >= to) break
+      visit(child, nextMask)
     }
-
-    visit(root, 0)
   }
+
+  visit(root, 0)
 
   if (!hasRun || remainingMask === 0) return []
 
@@ -255,7 +173,7 @@ export function inlineFormatsAt(root: RedNode | null, start: number, end = start
  * comes from wrappers inside it, which `toggleInlineFormat` already strips.
  */
 export function inlineFormatHostAt(
-  root: RedNode | null,
+  root: VNextVisualNode | null,
   start: number,
   end = start,
   format: ToggleFormat,
@@ -265,7 +183,7 @@ export function inlineFormatHostAt(
   const to = Math.max(start, end)
   if (to <= from) return null
   const kind = KIND[format]
-  for (let node: RedNode | null = root.findNodeAtOffset(from); node && node.parent; node = node.parent) {
+  for (let node: VNextVisualNode | null = root.findNodeAtOffset(from); node && node.parent; node = node.parent) {
     if (node.kind === kind && node.innerStart <= from && to <= node.innerEnd) {
       return { start: node.innerStart, end: node.innerEnd }
     }
@@ -280,11 +198,11 @@ function isLineBreak(kind: string): boolean {
 
 /** A stretch of inline content under one parent; `[start, end)` in the source. */
 interface Run {
-  parent: RedNode
+  parent: VNextVisualNode
   start: number
   end: number
   /** Inline elements lying wholly inside the run (not text leaves). */
-  whole: RedNode[]
+  whole: VNextVisualNode[]
 }
 
 /**
@@ -295,7 +213,7 @@ interface Run {
  * the range, a line break or a block ends the run; the cut one is descended
  * into, so its part of the selection forms runs of its own, one level down.
  */
-function runsIn(node: RedNode, start: number, end: number, out: Run[]): void {
+function runsIn(node: VNextVisualNode, start: number, end: number, out: Run[]): void {
   let run: Run | null = null
   const close = () => {
     if (run && run.end > run.start) out.push(run)
@@ -334,15 +252,15 @@ function runsIn(node: RedNode, start: number, end: number, out: Run[]): void {
 }
 
 /** `node` and its ancestors, nearest first, stopping before the root. */
-function nearest(node: RedNode, kind: string): RedNode | null {
-  for (let n: RedNode | null = node; n && n.parent; n = n.parent) {
+function nearest(node: VNextVisualNode, kind: string): VNextVisualNode | null {
+  for (let n: VNextVisualNode | null = node; n && n.parent; n = n.parent) {
     if (n.kind === kind) return n
   }
   return null
 }
 
 /** Every node of `kind` in `node`'s subtree, `node` included. */
-function allOfKind(node: RedNode, kind: string, out: RedNode[]): void {
+function allOfKind(node: VNextVisualNode, kind: string, out: VNextVisualNode[]): void {
   if (node.kind === kind) out.push(node)
   for (const child of node.children) allOfKind(child, kind, out)
 }
@@ -350,7 +268,7 @@ function allOfKind(node: RedNode, kind: string, out: RedNode[]): void {
 /** Whether every character of the run's text sits inside a `kind` node. */
 function textCovered(run: Run, kind: string): boolean {
   let covered = true
-  const visit = (node: RedNode, inside: boolean): void => {
+  const visit = (node: VNextVisualNode, inside: boolean): void => {
     if (!covered || node.range.end <= run.start || node.range.start >= run.end) return
     const next = inside || node.kind === kind
     if (node.kind === 'text') {
@@ -382,7 +300,7 @@ function covered(run: Run, kind: string): boolean {
  * and Bold there means "what I type next", which is the caller's to handle —
  * turning the word behind the caret bold would surprise them.
  */
-function wordAt(root: RedNode, source: string, offset: number): SourceSelection | null {
+function wordAt(root: VNextVisualNode, source: string, offset: number): SourceSelection | null {
   const isWord = (ch: string) => /[\p{L}\p{N}_'’-]/u.test(ch)
   const leaf = root.findNodeAtOffset(offset)
   const prev = offset > 0 ? root.findNodeAtOffset(offset - 1) : null
@@ -414,13 +332,13 @@ function normalise(changes: TextChange[]): TextChange[] {
 }
 
 /** Removes the tags of `node`, keeping its content. */
-function strip(node: RedNode, out: TextChange[]): void {
+function strip(node: VNextVisualNode, out: TextChange[]): void {
   out.push({ start: node.range.start, end: node.innerStart, text: '' })
   out.push({ start: node.innerEnd, end: node.range.end, text: '' })
 }
 
 /** Wraps every run of `[start, end)` inside `scope` in `open`…`close`. */
-function wrapRuns(scope: RedNode, start: number, end: number, open: string, close: string, out: TextChange[]): void {
+function wrapRuns(scope: VNextVisualNode, start: number, end: number, open: string, close: string, out: TextChange[]): void {
   if (end <= start) return
   const runs: Run[] = []
   runsIn(scope, start, end, runs)
@@ -450,7 +368,7 @@ function selectionOf(requested: SourceSelection, runs: Run[], changes: TextChang
  * editors do; anywhere else it answers null and the caller decides.
  */
 export function toggleInlineFormat(
-  root: RedNode,
+  root: VNextVisualNode,
   source: string,
   selection: SourceSelection,
   format: ToggleFormat,
@@ -470,7 +388,7 @@ export function toggleInlineFormat(
       if (covered(run, KIND[format])) continue
       // Same-format elements inside the run would nest in the new wrapper.
       for (const w of run.whole) {
-        const inner: RedNode[] = []
+        const inner: VNextVisualNode[] = []
         allOfKind(w, KIND[format], inner)
         for (const n of inner) strip(n, changes)
       }
@@ -483,7 +401,7 @@ export function toggleInlineFormat(
 
   // OFF: strip each enclosing tag once, and wrap back what the selection leaves
   // formatted inside it, spelled as the author spelled that tag.
-  const enclosing = new Map<RedNode, Run[]>()
+  const enclosing = new Map<VNextVisualNode, Run[]>()
   for (const run of runs) {
     const host = nearest(run.parent, KIND[format])
     if (host) {
@@ -491,7 +409,7 @@ export function toggleInlineFormat(
       if (list) list.push(run)
       else enclosing.set(host, [run])
     }
-    for (const w of run.whole) {        const inner: RedNode[] = []
+    for (const w of run.whole) {        const inner: VNextVisualNode[] = []
         allOfKind(w, KIND[format], inner)
         for (const n of inner) strip(n, changes)
     }
@@ -525,7 +443,7 @@ export function toggleInlineFormat(
  * (`size`, `font`, `color`): `wrapInTag(…, 'size', '150')` opens `[size=150]`.
  */
 export function wrapInTag(
-  root: RedNode,
+  root: VNextVisualNode,
   source: string,
   selection: SourceSelection,
   tag: string,
@@ -561,7 +479,7 @@ export function wrapInTag(
  * it in the new color, and a nested tag would win over the new one.
  */
 export function applyColor(
-  root: RedNode,
+  root: VNextVisualNode,
   source: string,
   selection: SourceSelection,
   color: string,
@@ -595,7 +513,7 @@ export function applyColor(
       continue
     }
     for (const w of run.whole) {
-      const inner: RedNode[] = []
+      const inner: VNextVisualNode[] = []
       allOfKind(w, 'color', inner)
       for (const n of inner) strip(n, changes)
     }

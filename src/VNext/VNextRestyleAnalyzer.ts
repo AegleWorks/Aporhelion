@@ -6,14 +6,13 @@
  * and emits canonical `RemapAction[]` (`recolor`, `resymbol`, `regradient`, `reseparator`).
  */
 
-import type { VNextDocumentRevision } from './DocumentRevision'
+import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, walkPreorder } from './SyntaxCursor'
-import { VNextDocumentStore } from './VNextDocumentStore'
+import { GRADIENT_HEAD, locateGradientStops } from '../Utils/gradientAttribute'
 import {
   canonicalVNextStopHex,
   planVNextPaletteRemap,
   scanVNextSymbolText,
-  type VNextGradientTagStop,
   type VNextPalette,
   type VNextPaletteRemapOptions,
   type VNextRemapAction,
@@ -24,7 +23,6 @@ const OPAQUE_KINDS = new Set(['code', 'image'])
 const BOX_KINDS = new Set(['box', 'boxw', 'spoilerbox'])
 const BOX_ACCENT_RE = /:(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3})$/
 const HEX_COLOR_RE = /^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$/
-const STOP_RE = /#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b/g
 
 function collectFindings(rev: VNextDocumentRevision, baseOffset: number, sink: VNextRestyleFindings): void {
   let opaqueUntil = -1
@@ -58,34 +56,23 @@ function collectFindings(rev: VNextDocumentRevision, baseOffset: number, sink: V
 
     if (kind === 'gradient' && leading > 0) {
       const opener = rev.source.slice(cursor.utf16Start, cursor.utf16Start + leading)
-      const eq = opener.indexOf('=')
-      if (eq !== -1 && eq < opener.length - 1) {
-        const attrStart = start + eq + 1
-        const attrEnd = start + leading - 1
-        const attr = opener.slice(eq + 1, opener.length - 1)
-        const rawStops: Array<{ hex: string; start: number; end: number }> = []
-        STOP_RE.lastIndex = 0
-        let m: RegExpExecArray | null
-        while ((m = STOP_RE.exec(attr)) !== null) {
-          rawStops.push({
-            hex: canonicalVNextStopHex(m[0]),
-            start: attrStart + m.index,
-            end: attrStart + m.index + m[0].length,
-          })
-        }
-        if (rawStops.length >= 2) {
-          const stops: VNextGradientTagStop[] = rawStops.map((s, idx) => ({
-            ...s,
-            position: idx / (rawStops.length - 1),
-          }))
-          sink.gradientTags.push({
-            attribute: attr,
-            attributeStart: attrStart,
-            attributeEnd: attrEnd,
-            stops,
-            confidence: 1,
-          })
-        }
+      const head = GRADIENT_HEAD.exec(opener)
+      if (!head || !opener.endsWith(']')) return
+      const attribute = opener.slice(head[0].length, -1)
+      const attributeStart = start + head[0].length
+      const stops = locateGradientStops(attribute).map((stop) => ({
+        ...stop,
+        start: attributeStart + stop.start,
+        end: attributeStart + stop.end,
+      }))
+      if (stops.length > 0) {
+        sink.gradientTags.push({
+          attribute,
+          attributeStart,
+          attributeEnd: attributeStart + attribute.length,
+          stops,
+          confidence: 1,
+        })
       }
       return
     }
@@ -117,12 +104,7 @@ function collectFindings(rev: VNextDocumentRevision, baseOffset: number, sink: V
           if (titleRaw.indexOf('[') === -1) {
             scanVNextSymbolText(titleRaw, titleStart, sink.symbols, sink.separators)
           } else {
-            const titleStore = VNextDocumentStore.open(titleRaw, rev.dialectConfig)
-            try {
-              collectFindings(titleStore.current, titleStart, sink)
-            } finally {
-              titleStore.dispose()
-            }
+            collectFindings(createDocumentRevision(titleRaw, rev.dialectConfig), titleStart, sink)
           }
         }
       }

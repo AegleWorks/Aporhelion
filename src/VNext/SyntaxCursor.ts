@@ -175,9 +175,38 @@ export function findByOccurrenceId(
   return { cursor: search(snapshot.root, 0), nodesVisited }
 }
 
+/** Direct document children in source order. Return false to stop. */
+export function walkTopLevel(
+  { root, kinds }: VNextSyntaxSnapshot,
+  visitor: (kind: string, id: OccurrenceId, start: number, end: number,
+    leading: number, trailing: number, attr: string | undefined) => unknown,
+): void {
+  const visit = (item: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk, base: number): boolean => {
+    if (item.kind === 'container') {
+      return visitor(kinds[item.kindId], item.occurrenceId, base, base + item.utf16Width,
+        item.leading, item.trailing, item.attrText) !== false
+    }
+    if (item.kind === 'chunk') {
+      for (let i = 0; i < item.rootCount; i++) {
+        const slot = item.rootSlot(i)
+        const start = base + item.startDelta(slot)
+        if (visitor(kinds[item.kindId(slot)], item.occurrenceId(slot), start, start + item.width(slot),
+          item.leading(slot), item.trailing(slot), item.attrText(slot)) === false) return false
+      }
+    } else {
+      for (const child of item.children) {
+        if (!visit(child, base)) return false
+        base += child.utf16Width
+      }
+    }
+    return true
+  }
+  visit(root.body, root.leading)
+}
+
 /**
  * Amortized O(1)-per-node preorder walk without allocating GreenNode/RedNode trees.
- * Calls `visitor(kindName, occId, start, end, leading, trailing, attrText, titleSubtree)` for each node.
+ * Return false to stop. An offset includes both sides of a shared caret boundary.
  */
 export function walkPreorder(
   snapshot: VNextSyntaxSnapshot,
@@ -191,29 +220,33 @@ export function walkPreorder(
     readonly attrText: string | undefined
     readonly syntheticText: string | undefined
     readonly titleSubtree: VNextSyntaxSnapshot | undefined
-  }) => void,
+  }) => unknown,
   source?: SourceSnapshot,
+  offset?: Utf16Offset,
 ): void {
   const kinds = snapshot.kinds
-  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): boolean => {
+    if (offset !== undefined && (offset < baseOff || offset > baseOff + item.utf16Width)) return true
     if (item.kind === 'chunk') {
       for (let slot = 0; slot < item.rowCount; slot++) {
         const s = baseOff + item.startDelta(slot)
+        const end = s + item.width(slot)
+        if (offset !== undefined && (offset < s || offset > end)) continue
         const l = item.leading(slot)
-        visitor({
+        if (visitor({
           kindName: kinds[item.kindId(slot)],
           occurrenceId: item.occurrenceId(slot),
           utf16Start: s,
-          utf16End: s + item.width(slot),
+          utf16End: end,
           leading: l,
           trailing: item.trailing(slot),
           attrText: item.attrText(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
           syntheticText: item.syntheticText(slot),
           titleSubtree: item.titleSubtree(slot),
-        })
+        }) === false) return false
       }
     } else if (item.kind === 'container') {
-      visitor({
+      if (visitor({
         kindName: kinds[item.kindId],
         occurrenceId: item.occurrenceId,
         utf16Start: baseOff,
@@ -223,16 +256,17 @@ export function walkPreorder(
         attrText: item.attrText ?? (source ? extractSourceAttrText(source, baseOff, item.leading) : undefined),
         syntheticText: item.syntheticText,
         titleSubtree: item.titleSubtree,
-      })
-      visit(item.body, baseOff + item.leading)
+      }) === false) return false
+      return visit(item.body, baseOff + item.leading)
     } else {
       let off = baseOff
       for (let i = 0; i < item.children.length; i++) {
         const c = item.children[i]
-        visit(c, off)
+        if (!visit(c, off)) return false
         off += c.utf16Width
       }
     }
+    return true
   }
   visit(snapshot.root, 0)
 }
@@ -584,8 +618,7 @@ export function queryFormatsAtRange(
     fmtFrom = cur.innerStart
     fmtTo = cur.innerEnd
   }
-  const fmtProbe = fmtFrom === docLen && docLen > 0 ? docLen - 1 : fmtFrom
-  const fmtAncestors = findAncestorsAtOffset(snapshot, fmtProbe)
+  const fmtAncestors = findAncestorsAtOffset(snapshot, fmtFrom)
   const formatSet = new Set<VNextToggleFormat>()
   for (let i = 0; i < fmtAncestors.length; i++) {
     const a = fmtAncestors[i]
@@ -599,8 +632,7 @@ export function queryFormatsAtRange(
   //    only `[i]`) so clicking `[i]` inside `[centre][b][i]texto[/i][/b][/centre]`
   //    recognizes that `[centre]` directly owns this node, without falsely claiming
   //    ownership when `[centre]` wraps sibling content.
-  const alignProbe = from === docLen && docLen > 0 ? docLen - 1 : from
-  const alignAncestors = findAncestorsAtOffset(snapshot, alignProbe)
+  const alignAncestors = from === fmtFrom ? fmtAncestors : findAncestorsAtOffset(snapshot, from)
   let alignment: VNextAlignment | null = null
   let curStart = from
   let curEnd = to

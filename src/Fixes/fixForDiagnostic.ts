@@ -11,7 +11,7 @@
 import type { Diagnostic, DiagnosticFix } from '../Types/diagnostics'
 import { getCodeFix, getCodeFixMeta, isAutomaticFix } from './CodeFixRegistry'
 import { ensureValidatorFixes } from './validatorFixes'
-import { ensureLinterFixes } from '../Linter/Linter'
+import { ensureLinterFixes } from './linterFixes'
 
 /**
  * Resolve the fix for `diagnostic`, or `null` when there is none.

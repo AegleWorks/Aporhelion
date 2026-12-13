@@ -1,12 +1,47 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { optimizeBBCode, optimizeBBCodeFully } from '../Edits/Optimizer'
-import { classifyOverlap } from '../Edits/EditPlan'
-import { applyEditsToSource } from '../Edits/applyEdits'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import type { GreenNode } from '../Syntax/GreenNode'
-import { attributeValue, normalizeColorValue } from '../Edits/Rules/tagValue'
+import { createDocumentRevision } from '../VNext/DocumentRevision'
+import { applyUtf16EditsToString, classifyUtf16Overlap } from '../VNext/VNextEditPlan'
+import { optimizeRevision, optimizeRevisionFully } from '../VNext/VNextTransforms'
+import { getVNextRootView, type VNextNodeView } from '../VNext/VNextCommands'
+
+const QUOTES = new Set(['"', "'"])
+
+/**
+ * The attribute value a tag node carries, unquoted and trimmed.
+ *
+ * A node's `text` holds the raw attribute segment of its opening delimiter —
+ * `=#FF0000`, `= "#FF0000"`, or `''` for a bare tag.
+ */
+function attributeValue(node: { text: string }): string {
+  const text = node.text || ''
+  const eq = text.indexOf('=')
+  let value = (eq >= 0 ? text.slice(eq + 1) : text).trim()
+
+  if (value.length >= 2 && QUOTES.has(value[0]) && value[value.length - 1] === value[0]) {
+    value = value.slice(1, -1).trim()
+  }
+  return value
+}
+
+const HEX6 = /^#[0-9a-fA-F]{6}$/
+const HEX3 = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/
+
+/**
+ * Canonical form of a colour value, for equality only.
+ *
+ * Never written back to the document — `#F00` and `#FF0000` normalise to the
+ * same string so the two tags can merge, but whichever one the author wrote is
+ * the one that survives.
+ */
+function normalizeColorValue(raw: string): string {
+  const short = HEX3.exec(raw)
+  if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toUpperCase()
+  if (HEX6.test(raw)) return raw.toUpperCase()
+  // Keywords (`red`, `Transparent`) are case-insensitive in CSS.
+  return raw.toLowerCase()
+}
 
 /**
  * The optimizer against real userpages.
@@ -37,7 +72,8 @@ function corpus(): Array<{ name: string; source: string }> {
 
 const CORPUS = corpus()
 
-// ── Shared style model (see EditRules.test.ts for the reasoning) ───
+// Evaluate the styles independently of the optimizer.
+const optimizeDialect = { dialect: 'lyne', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1 } as const
 
 const STRUCTURAL = new Set(['document', 'paragraph', 'group', 'text', 'spacing', 'empty_line'])
 const FLAG_KINDS = new Set(['bold', 'italic', 'underline', 'strikethrough', 'mark'])
@@ -64,31 +100,31 @@ function computeStyle(stack: readonly { kind: string; value: string }[]): string
 }
 
 function styleProfile(source: string): Array<{ char: string; styles: string }> {
-  const model = new BBCodeDocumentModel({ source, dialect: 'lyne', autoAnalyze: false })
-  const root = model.greenRoot
+  const revision = createDocumentRevision(source, optimizeDialect)
+  const root = getVNextRootView(revision.syntax)
   const out: Array<{ char: string; styles: string }> = []
   if (!root) return out
 
   const stack: { kind: string; value: string }[] = []
-  const walk = (node: GreenNode): void => {
-    if (node.kind === 'text') {
+  const walk = (node: VNextNodeView): void => {
+    if (node.kindName === 'text') {
       const styles = computeStyle(stack)
-      for (const char of node.text ?? '') out.push({ char, styles })
+      for (const char of revision.source.slice(node.innerStart, node.innerEnd)) out.push({ char, styles })
       return
     }
-    if (node.kind === 'spacing' || node.kind === 'empty_line') {
+    if (node.kindName === 'spacing' || node.kindName === 'empty_line') {
       out.push({ char: '\n', styles: '' })
       return
     }
-    const tracked = !STRUCTURAL.has(node.kind)
+    const tracked = !STRUCTURAL.has(node.kindName)
     if (tracked) {
-      const raw = attributeValue(node)
+      const raw = attributeValue({ text: node.attrText(revision.source) ?? '' })
       stack.push({
-        kind: node.kind,
-        value: node.kind === 'color' ? normalizeColorValue(raw) : raw.toLowerCase(),
+        kind: node.kindName,
+        value: node.kindName === 'color' ? normalizeColorValue(raw) : raw.toLowerCase(),
       })
     }
-    for (const child of node.children as readonly GreenNode[]) walk(child)
+    for (const child of node.children()) walk(child)
     if (tracked) stack.pop()
   }
   walk(root)
@@ -108,7 +144,7 @@ describe.skipIf(CORPUS.length === 0)('optimizer against real userpages', () => {
 
   for (const { name, source } of CORPUS) {
     describe(name, () => {
-      const result = optimizeBBCode(source)
+      const result = optimizeRevision(createDocumentRevision(source, optimizeDialect))
 
       it('never grows the document', () => {
         expect(result.output.length).toBeLessThanOrEqual(source.length)
@@ -128,28 +164,28 @@ describe.skipIf(CORPUS.length === 0)('optimizer against real userpages', () => {
         const edits = result.edits
         for (let i = 0; i < edits.length; i++) {
           for (let j = i + 1; j < edits.length; j++) {
-            expect(classifyOverlap(edits[i], edits[j])).toBe('disjoint')
+            expect(classifyUtf16Overlap(edits[i], edits[j])).toBe('disjoint')
           }
         }
       })
 
       it('emits no straddling conflicts', () => {
-        expect(result.plan.rejected.filter(r => r.reason === 'straddle')).toEqual([])
+        expect(result.resolution.rejected.filter(r => r.reason === 'straddle')).toEqual([])
       })
 
       it('emits no invalid ranges', () => {
-        expect(result.plan.rejected.filter(r => r.reason === 'invalid-range')).toEqual([])
+        expect(result.resolution.rejected.filter(r => r.reason === 'invalid-range')).toEqual([])
       })
 
       it('introduces no unparseable tags', () => {
         const discarded = (text: string): number => {
-          const model = new BBCodeDocumentModel({ source: text, dialect: 'lyne', autoAnalyze: false })
+          const revision = createDocumentRevision(text, optimizeDialect)
           let count = 0
-          const walk = (node: GreenNode): void => {
-            if (node.kind === 'discarded_tag') count++
-            for (const child of node.children as readonly GreenNode[]) walk(child)
+          const walk = (node: VNextNodeView): void => {
+            if (node.kindName === 'discarded_tag') count++
+            for (const child of node.children()) walk(child)
           }
-          if (model.greenRoot) walk(model.greenRoot)
+          walk(getVNextRootView(revision.syntax))
           return count
         }
         expect(discarded(result.output)).toBeLessThanOrEqual(discarded(source))
@@ -158,21 +194,21 @@ describe.skipIf(CORPUS.length === 0)('optimizer against real userpages', () => {
       it('converges in one pass', () => {
         // The maximality claim: rules produce their normal form directly, so
         // optimizing the output again must find nothing left to do.
-        expect(optimizeBBCode(result.output).output).toBe(result.output)
+        expect(optimizeRevision(result.revision).output).toBe(result.output)
       })
 
       it('agrees with a plain replay of its own edits', () => {
         // The two appliers must not be able to disagree. Monaco resolves the
         // batch against its model; this is the other half, replayed by hand.
-        expect(applyEditsToSource(source, result.edits)).toBe(result.output)
+        expect(applyUtf16EditsToString(source, result.edits)).toBe(result.output)
       })
 
       it('the fixpoint composes to the same batch-replay agreement', () => {
         // What the in-place minifier actually applies: every pass
-        // optimizeBBCodeFully ran, composed into one edit list against this
+        // optimizeRevisionFully ran, composed into one edit list against this
         // same `source`, must replay to that exact fixpoint output.
-        const fully = optimizeBBCodeFully(source)
-        expect(applyEditsToSource(source, fully.edits)).toBe(fully.output)
+        const fully = optimizeRevisionFully(result.baseRevision)
+        expect(applyUtf16EditsToString(source, fully.edits)).toBe(fully.output)
       })
     })
   }
@@ -183,7 +219,7 @@ describe.skipIf(CORPUS.length === 0)('optimizer against real userpages', () => {
     const perRule = new Map<string, number>()
 
     for (const { source } of CORPUS) {
-      const result = optimizeBBCode(source)
+      const result = optimizeRevision(createDocumentRevision(source, optimizeDialect))
       before += source.length
       after += result.output.length
       for (const stat of result.stats) {

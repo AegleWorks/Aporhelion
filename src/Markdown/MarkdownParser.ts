@@ -1,5 +1,5 @@
 import { MarkdownToken, MarkdownFenceToken, MarkdownContainerToken, scanMarkdown } from './MarkdownLexer';
-import { MAX_NESTING_DEPTH } from '../BBCode/Parser';
+import { MAX_NESTING_DEPTH } from '../BBCode/tagKinds';
 import {
   MarkdownNode,
   MarkdownDocument,

@@ -13,7 +13,7 @@
  * concurrent edits is the CRDT's job, not ours.
  */
 
-import type { TextChange } from '../Incremental/ChangeTracker'
+import type { TextChange } from '../Edits/TextChange'
 
 /**
  * Which side a position sticks to when an edit happens exactly at it.

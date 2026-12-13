@@ -32,7 +32,6 @@ import {
   type Utf16Offset,
   type VNextLayoutConfig,
 } from './contracts'
-import type { CompatRedNodeView } from './CompatRedView'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import {
   findAncestorsAtOffset,
@@ -488,11 +487,6 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     this.emit('config_changed', { revisionId: rev.id, config: rev.dialectConfig })
     this.emit('revision_changed', { previous: prev, current: handle, delta: null })
     return handle
-  }
-
-  /** Strictly read-only, Object.freeze'd projection for transitional consumers. */
-  compatRedRoot(): CompatRedNodeView {
-    return this.store.compatReadOnlyView()
   }
 
   saveArchive(): Uint8Array {

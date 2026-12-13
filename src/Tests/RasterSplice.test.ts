@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { BBCodeDocumentModel } from '../BBCode/BBCodeDocumentModel'
-import { collectRasterNodes, hashRasterNode, rasterImageBBCode, spliceRasterImages } from '../Raster/rasterTags'
+import { createDocumentRevision } from '../VNext/DocumentRevision'
+import { collectVNextRasterNodes, hashVNextRasterNode, vNextRasterImageBBCode, spliceVNextRasterImages } from '../VNext/VNextOutputs'
 
 const URL = 'https://hxovc.s-ul.eu/8maTVUz6'
-const IMG = rasterImageBBCode(URL)
+const IMG = vNextRasterImageBBCode(URL)
 
 /** Splice every raster node of `source` with the same URL. */
 function splice(source: string): string {
-  const root = new BBCodeDocumentModel({ source, autoAnalyze: false }).redRoot
-  return spliceRasterImages(source, root, () => URL)
+  return spliceVNextRasterImages(createDocumentRevision(source), () => URL).output
 }
 
 describe('spliceRasterImages', () => {
@@ -34,10 +33,10 @@ describe('spliceRasterImages', () => {
 
   it('splices every card back to front and leaves the ones without a URL as written', () => {
     const source = '[progress=10][/progress]\n[progress=20][/progress]\nend'
-    const root = new BBCodeDocumentModel({ source, autoAnalyze: false }).redRoot
-    const [first] = collectRasterNodes(root)
-    const firstHash = hashRasterNode(first, source)
-    const out = spliceRasterImages(source, root, (hash) => (hash === firstHash ? URL : undefined))
+    const revision = createDocumentRevision(source)
+    const [first] = collectVNextRasterNodes(revision)
+    const firstHash = hashVNextRasterNode(revision, first)
+    const out = spliceVNextRasterImages(revision, (hash) => (hash === firstHash ? URL : undefined)).output
     expect(out).toBe(`${IMG}\n\n[progress=20][/progress]\nend`)
   })
 })

@@ -34,32 +34,32 @@
  * is left orphaned), then the content goes where that leaves the caret.
  */
 
-import type { RedNode } from '../Syntax/RedNode'
+import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { NodeKind } from '../Types/core'
-import type { TextChange } from '../Incremental/ChangeTracker'
+import type { TextChange } from '../Edits/TextChange'
 import type { FormatEdit, SourceSelection } from './InlineFormat'
-import { isBlockKind } from '../BBCode/BBCodeToGreenNode'
+import { isBlockKind } from '../BBCode/tagKinds'
 import { collapses, collapsesBefore, deleteSelection, inRaw, insertLineBreak, NBSP } from './StructuralEdits'
 
 /** Parses a source the way the document is parsed (its dialect, its pairing). */
-export type ParseSource = (source: string) => RedNode
+export type ParseSource = (source: string) => VNextVisualNode
 
 /** Block kinds that are only layout: content made of these alone is inline. */
 const LAYOUT: ReadonlySet<string> = new Set(['document', 'paragraph', 'spacing', 'empty_line'])
 
 /** Whether `content`, once parsed, holds a block — a box, a notice, a list… */
 export function isBlockContent(content: string, parse: ParseSource): boolean {
-  const walk = (n: RedNode): boolean =>
+  const walk = (n: VNextVisualNode): boolean =>
     (!LAYOUT.has(n.kind) && isBlockKind(n.kind as NodeKind)) || n.children.some(walk)
   return walk(parse(content))
 }
 
-function hasTags(n: RedNode): boolean {
+function hasTags(n: VNextVisualNode): boolean {
   return n.parent !== null && n.range.start < n.innerStart
 }
 
 /** The deepest node around `at`, preferring the one that contains it over the one it ends. */
-function nodeAround(root: RedNode, at: number): RedNode {
+function nodeAround(root: VNextVisualNode, at: number): VNextVisualNode {
   return root.findNodeAtOffset(at) ?? root
 }
 
@@ -67,9 +67,9 @@ function nodeAround(root: RedNode, at: number): RedNode {
  * Where block content lands for a caret at `at`, by the table above. Null
  * means "at the caret".
  */
-function blockTarget(root: RedNode, source: string, at: number): { at: number; before: string; after: string } | null {
+function blockTarget(root: VNextVisualNode, source: string, at: number): { at: number; before: string; after: string } | null {
   // A box heading: the caret sits inside the opener, `[box=Mi Ca|ja]`.
-  for (let n: RedNode | null = nodeAround(root, at); n; n = n.parent) {
+  for (let n: VNextVisualNode | null = nodeAround(root, at); n; n = n.parent) {
     if (!hasTags(n) || at <= n.range.start || at >= n.innerStart) continue
     // Into the first line of its content, after the author's `[box=…]⏎`.
     const edge = source[n.innerStart] === '\n' ? 1 : 0
@@ -78,8 +78,8 @@ function blockTarget(root: RedNode, source: string, at: number): { at: number; b
   }
 
   // Outside every inline tag and every one-line block, to the end of the line.
-  let escape: RedNode | null = null
-  for (let n: RedNode | null = nodeAround(root, at); n && n.parent; n = n.parent) {
+  let escape: VNextVisualNode | null = null
+  for (let n: VNextVisualNode | null = nodeAround(root, at); n && n.parent; n = n.parent) {
     if (!hasTags(n) || at < n.innerStart || at > n.innerEnd) continue
     if (n.kind === 'heading') {
       escape = n
@@ -121,7 +121,7 @@ function difference(a: string, b: string): TextChange {
  * and pairing decide what a block is and where a tag ends.
  */
 export function insertContent(
-  root: RedNode,
+  root: VNextVisualNode,
   source: string,
   selection: SourceSelection,
   content: string,
@@ -174,7 +174,7 @@ function applied(source: string, changes: readonly TextChange[]): string {
  * collapses them: the caret would sit past one, unseen, and what is typed next
  * would land there. The text editor shows every space and needs none of this.
  */
-function keepingEdgeSpaces(root: RedNode, source: string, edit: FormatEdit | null): FormatEdit | null {
+function keepingEdgeSpaces(root: VNextVisualNode, source: string, edit: FormatEdit | null): FormatEdit | null {
   const change = edit?.changes.length === 1 ? edit.changes[0] : null
   if (!edit || !change || change.text !== '\n' || change.start !== change.end || inRaw(root, change.start)) return edit
   const before = source[change.start - 1] === ' '
@@ -188,7 +188,7 @@ function keepingEdgeSpaces(root: RedNode, source: string, edit: FormatEdit | nul
  * Enter on the canvas: the selection goes (keeping the tags it cuts) and the line
  * breaks where that leaves the caret, as one change.
  */
-export function replaceWithLineBreak(root: RedNode, source: string, selection: SourceSelection, parse: ParseSource): FormatEdit | null {
+export function replaceWithLineBreak(root: VNextVisualNode, source: string, selection: SourceSelection, parse: ParseSource): FormatEdit | null {
   if (selection.start === selection.end) return keepingEdgeSpaces(root, source, insertLineBreak(root, source, selection))
   const del = deleteSelection(root, source, selection)
   if (!del) return null
@@ -208,7 +208,7 @@ export function replaceWithLineBreak(root: RedNode, source: string, selection: S
  * and it goes back to a plain one when the next character makes it a plain gap
  * between two words. Inside raw content spaces are literal.
  */
-export function insertTypedText(root: RedNode, source: string, selection: SourceSelection, text: string, parse: ParseSource): FormatEdit | null {
+export function insertTypedText(root: VNextVisualNode, source: string, selection: SourceSelection, text: string, parse: ParseSource): FormatEdit | null {
   if (selection.start !== selection.end) return insertContent(root, source, selection, text, parse)
   const at = selection.start
   const caret = at + text.length

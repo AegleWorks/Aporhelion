@@ -19,7 +19,7 @@
  * dialect and by the effect kernel, and must stay dialect-agnostic.
  */
 
-import type { BBCodeDialect } from '../BBCode/BBCodeToGreenNode'
+import type { BBCodeDialect } from '../BBCode/tagKinds'
 
 export const FONT_SIZE_LIMIT: {
   enabled: boolean

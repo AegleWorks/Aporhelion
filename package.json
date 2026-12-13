@@ -44,16 +44,13 @@
     "./Visuals/lyne.css": "./dist/Visuals/lyne.css",
     "./Visuals/osu.css": "./dist/Visuals/osu.css",
     "./dist/Visuals/*": "./dist/Visuals/*",
-    "./src/*": "./src/*",
+    "./src/Visuals/*": "./src/Visuals/*",
     "./package.json": "./package.json"
   },
   "scripts": {
     "build": "tsup && tsc -p tsconfig.build.json && node scripts/copy-css.mjs",
     "prepublishOnly": "npm run verify && npm run build",
     "test": "vitest run",
-    "bench": "node scripts/bench/run.mjs",
-    "bench:browser": "node scripts/browser-bench/build.mjs && node scripts/browser-bench/driver.mjs",
-    "test:validate": "QUASAR_VALIDATE_TREES=1 vitest run --exclude src/Tests/IncrementalBudget.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "verify": "npm run typecheck && npm run test"
   },
@@ -62,10 +59,7 @@
   },
   "files": [
     "dist",
-    "src",
-    "!src/Tests",
-    "!src/**/__tests__",
-    "!src/**/*.test.ts"
+    "src/Visuals/*.css"
   ],
   "devDependencies": {
     "@types/node": "^22",

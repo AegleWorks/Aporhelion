@@ -15,12 +15,12 @@ import {
   type Utf16Edit,
   type VNextLayoutConfig,
 } from './contracts'
-import { createCompatRedView, type CompatRedNodeView } from './CompatRedView'
 import {
   applyBatchEditsToRevision,
   applyEditToRevision,
   branchFromRevision,
   createDocumentRevision,
+  rebaseArchivedRevision,
   type VNextDocumentRevision,
 } from './DocumentRevision'
 import { executeAtomicTransaction } from './invariants'
@@ -108,7 +108,7 @@ export class VNextDocumentStore {
   }
 
   static reopen(binaryArchive: Uint8Array): VNextDocumentStore {
-    return new VNextDocumentStore(deserializeVNextRevision(binaryArchive))
+    return new VNextDocumentStore(rebaseArchivedRevision(deserializeVNextRevision(binaryArchive)))
   }
 
   get current(): VNextDocumentRevision { return this._current }
@@ -326,11 +326,6 @@ export class VNextDocumentStore {
 
   saveBinary(): Uint8Array {
     return serializeVNextRevision(this._current)
-  }
-
-  /** Strictly read-only projection over currentRevision (never a second source of truth). */
-  compatReadOnlyView(): CompatRedNodeView {
-    return createCompatRedView(this._current.syntax, this._current.source)
   }
 
   telemetry(): VNextStoreTelemetry {
