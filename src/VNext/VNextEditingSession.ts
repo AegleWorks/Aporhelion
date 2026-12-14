@@ -100,15 +100,13 @@ export class VNextEditingSession {
     const rev = this.backend.store.current
     const out: NeutralNodeMatch[] = []
     walkPreorder(rev.syntax, (cursor) => {
-      if (targetKinds.has(cursor.kindName)) {
-        out.push({
-          occurrenceId: cursor.occurrenceId,
-          kind: cursor.kindName,
-          start: cursor.utf16Start,
-          end: cursor.utf16End,
-        })
-      }
-    })
+      out.push({
+        occurrenceId: cursor.occurrenceId,
+        kind: cursor.kindName,
+        start: cursor.utf16Start,
+        end: cursor.utf16End,
+      })
+    }, undefined, undefined, { kinds: targetKinds, parsed: rev.tokenIndex.root.pageCount > 0 })
     return out
   }
 

@@ -15,7 +15,6 @@
 import { parseImgAttr, sanitizeColor, sanitizeFontSize, sanitizeFontFamily } from '../Syntax/nodeAttr'
 import { osuPurifiedHref } from '../Osu/osuUrl'
 import { OSU_LINK_RE, mayLinkifyOsuText } from '../Visitors/OsuLinkProjection'
-import { OsuInlineMarkup } from '../Visitors/OsuInlineMarkup'
 import { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from '../Semantic/osu/newlineRules'
 import {
   CODE_LEAF_PREFIX,
@@ -32,14 +31,27 @@ import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import type { VNextDedicatedQueries } from './SemanticOverlays'
-import { extractSourceAttrText, findAtOffset } from './SyntaxCursor'
+import { extractSourceAttrText, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
 import {
   VNextChildBranch,
   VNextContainerNode,
   VNextSyntaxChunk,
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
+import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_FLAG_HAS_LANDMARK } from './VNextParser'
 import type { VNextExternalResolvers } from './VNextPlugins'
+
+interface ChunkHtmlCacheEntry {
+  readonly key: number
+  readonly html: string
+  readonly trailingBreak: string
+  readonly pureInline: boolean
+  readonly eatOut: number
+  readonly eatFromGhostOut: boolean
+  readonly ghostSwallowedOut: boolean
+}
+
+const CHUNK_HTML_CACHE = new WeakMap<VNextSyntaxChunk, ChunkHtmlCacheEntry>()
 
 export const VNEXT_RENDERER_COVERAGE = Object.freeze({
   implemented: [
@@ -93,10 +105,49 @@ const OSU_NONREOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
 const EFFECT_KINDS: ReadonlySet<string> = new Set(['gradient', 'grow', 'sinewave', 'rainbow'])
 const ENTITY_KINDS: ReadonlySet<string> = new Set(['profile', 'guild', 'map'])
 
+// Precomputed O(1) integer kindId bitmask tables (eliminates ~8 Set.has(k) + NEWLINE_RULES[k] per node)
+const KF_WIDTHLESS_OPEN = 1 << 0
+const KF_WIDTHLESS_CLOSE = 1 << 1
+const KF_INNER_EDGE_TRIM = 1 << 2
+const KF_AUTOLINK_SUPPRESS = 1 << 3
+const KF_OSU_CUT_BLOCK = 1 << 4
+const KF_OSU_REOPEN_INLINE = 1 << 5
+const KF_OSU_NONREOPEN_INLINE = 1 << 6
+const KF_BEFORE_CLOSE = 1 << 7
+
+const BUILTIN_KIND_COUNT = VNEXT_BUILTIN_KIND_NAMES.length
+const BUILTIN_KIND_FLAGS = new Uint8Array(BUILTIN_KIND_COUNT)
+const BUILTIN_AFTER_OPEN = new Uint8Array(BUILTIN_KIND_COUNT) // 255 = Infinity
+const BUILTIN_AFTER_CLOSE = new Uint8Array(BUILTIN_KIND_COUNT)
+for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
+  const k = VNEXT_BUILTIN_KIND_NAMES[i]
+  let f = 0
+  if (WIDTHLESS_OPEN.has(k)) f |= KF_WIDTHLESS_OPEN
+  if (WIDTHLESS_CLOSE.has(k)) f |= KF_WIDTHLESS_CLOSE
+  if (BLOCK_INNER_EDGE_TRIM_KINDS.has(k)) f |= KF_INNER_EDGE_TRIM
+  if (AUTOLINK_SUPPRESS_KINDS.has(k)) f |= KF_AUTOLINK_SUPPRESS
+  if (OSU_CUT_BLOCK_KINDS.has(k)) f |= KF_OSU_CUT_BLOCK
+  if (OSU_REOPEN_INLINE_KINDS.has(k)) f |= KF_OSU_REOPEN_INLINE
+  if (OSU_NONREOPEN_INLINE_KINDS.has(k)) f |= KF_OSU_NONREOPEN_INLINE
+  const r = NEWLINE_RULES[k]
+  if (r?.beforeClose === 'all' || r?.beforeClose === 'whitespace' || k === 'list_item') f |= KF_BEFORE_CLOSE
+  BUILTIN_KIND_FLAGS[i] = f
+  BUILTIN_AFTER_OPEN[i] = r ? (r.afterOpen === 'all' || r.afterOpen === 'whitespace' ? 255 : r.afterOpen === 'one' ? 1 : 0) : 0
+  BUILTIN_AFTER_CLOSE[i] = r ? r.afterClose : (BLOCK_NEWLINE_EATER_KINDS.has(k) ? 1 : 0)
+}
+
 function escapeHtml(str: string): string {
-  let out = ''
-  let last = 0
-  for (let i = 0; i < str.length; i++) {
+  const len = str.length
+  let i = 0
+  // Fast scan: 99% of text leaves have no HTML special chars -> zero allocation, zero RegExp!
+  for (; i < len; i++) {
+    const c = str.charCodeAt(i)
+    if (c === 38 || c === 60 || c === 62 || c === 34 || c === 39) break
+  }
+  if (i === len) return str
+  let out = i > 0 ? str.slice(0, i) : ''
+  let last = i
+  for (; i < len; i++) {
     const c = str.charCodeAt(i)
     let rep: string | null = null
     if (c === 38 /* & */) rep = '&amp;'
@@ -110,7 +161,7 @@ function escapeHtml(str: string): string {
       last = i + 1
     }
   }
-  return last === 0 ? str : (last < str.length ? out + str.slice(last) : out)
+  return last < len ? out + str.slice(last) : out
 }
 
 function stripAttrEq(raw: string | undefined): string {
@@ -122,6 +173,28 @@ function unquoteAttribute(value: string): string {
   const text = value.trim()
   const quote = text[0]
   return text.length > 1 && (quote === '"' || quote === "'") && text.endsWith(quote) ? text.slice(1, -1) : text
+}
+
+/** Single-slice attribute value reader (avoids extractSourceAttrText + stripAttrEq double-slice). */
+function readAttrValue(
+  source: SourceSnapshot,
+  start: Utf16Offset,
+  leading: Utf16Length,
+  storedAttr: string | undefined,
+): string {
+  if (storedAttr !== undefined) return storedAttr.startsWith('=') ? storedAttr.slice(1) : storedAttr
+  if (leading < 4) return ''
+  const reader = source.reader
+  const end = start + leading - 1
+  if (reader.charCodeAt(end) !== 93 /* ] */) return ''
+  // Locate '=' directly without allocating the full `[tag=value]` slice
+  const limit = Math.min(end, start + 24)
+  for (let i = start + 2; i < limit; i++) {
+    if (reader.charCodeAt(i) === 61 /* = */) return reader.slice(i + 1, end)
+  }
+  const openTag = reader.slice(start, end)
+  const eq = openTag.indexOf('=')
+  return eq >= 2 ? openTag.slice(eq + 1) : ''
 }
 
 function safeHref(rawUrl: string): string | null {
@@ -459,13 +532,70 @@ export function renderVNextDocumentHtml(
   const isOsu = theme === 'osu'
   const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
   const plugins = options.pluginRegistry
+  const hasOsuTitleClaims = Boolean(options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu')
+  const canUseChunkCache =
+    !options.windowRange &&
+    !tokenResolver &&
+    (!plugins || plugins.version === 1) &&
+    !options.mentionResolver &&
+    !options.timestampResolver &&
+    !options.mediaProxy &&
+    !options.entityLinkResolver
+  const baseRenderKey =
+    ((isOsu ? 0 : isLyne ? 1 : 2) << 3) |
+    (emitIds ? 4 : 0) |
+    (emitNodeIds ? 2 : 0) |
+    (folioMode ? 1 : 0) |
+    (options.allowBlobImages === true ? 1024 : 0) |
+    (options.boxTitleLineBreaks === false ? 2048 : 0)
   const activeClaimedTags = new Map<OccurrenceId, string>()
   let eatNewlinesRemaining = 0
   let eatFromGhost = false
   let ghostSwallowedRun = false
   let suppressAutolinkDepth = 0
   let youtubeEmbeds = 0
-  const inlineMarkup = isOsu ? new OsuInlineMarkup() : null
+  let minMutatedOutIdx = Infinity
+  let imBlockCutCount = 0
+  // Direct-emit osu! inline-markup stack (replaces OsuInlineMarkup.inline + capture() without slice/join/closures)
+  const imOpenings: string[] = []
+  const imClosings: string[] = []
+  const imMayReopen: boolean[] = []
+  let imClosed = 0
+  const imEnterInline = (open: string, close: string, reopen: boolean): number => {
+    const d = imOpenings.length
+    imOpenings.push(open)
+    imClosings.push(close)
+    imMayReopen.push(reopen)
+    return d
+  }
+  const imExitInline = (d: number, reopen: boolean): boolean => {
+    const needsClose = reopen || d >= imClosed
+    imOpenings.length = d
+    imClosings.length = d
+    imMayReopen.length = d
+    if (d < imClosed) imClosed = d
+    return needsClose
+  }
+  const imEnterBlock = (): string => {
+    imBlockCutCount++
+    const count = imOpenings.length
+    let closers = ''
+    for (let i = count - 1; i >= 0; i--) {
+      if (i < imClosed && !imMayReopen[i]) continue
+      closers += imClosings[i]
+    }
+    imClosed = count
+    let reopens = ''
+    let reopenClosers = ''
+    for (let i = 0; i < count; i++) {
+      if (!imMayReopen[i]) continue
+      reopens += imOpenings[i]
+      reopenClosers = imClosings[i] + reopenClosers
+    }
+    if (closers) out.push(closers)
+    if (reopens) out.push(reopens)
+    return reopenClosers + reopens
+  }
 
   const afterOpenBudget = (kind: string): number => {
     const r = NEWLINE_RULES[kind]
@@ -490,6 +620,7 @@ export function renderVNextDocumentHtml(
       if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>')) || piece.startsWith('<div class="bb-empty-line"')) {
         const id = piece.match(/ data-occ-id="\d+"/)?.[0] ?? ''
         out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden${id}></span>`
+        if (idx < minMutatedOutIdx) minMutatedOutIdx = idx
         idx--
       } else if (piece.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
         idx--
@@ -500,18 +631,10 @@ export function renderVNextDocumentHtml(
     if (trimOneOsuEdge && out.length > startIdx) {
       const last = out[out.length - 1]
       if (last.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+        if (out.length - 1 < minMutatedOutIdx) minMutatedOutIdx = out.length - 1
         out.pop()
       }
     }
-  }
-
-  const capture = (fn: () => void): string => {
-    const startLen = out.length
-    fn()
-    if (out.length === startLen) return ''
-    const joined = out.slice(startLen).join('')
-    out.length = startLen
-    return joined
   }
 
   const renderTextWithResolvers = (rawText: string): string => {
@@ -629,8 +752,8 @@ export function renderVNextDocumentHtml(
       case 'italic': return [`<em${inlineIdAttr}>`, '</em>']
       case 'underline': return [`<u${inlineIdAttr}>`, '</u>']
       case 'strikethrough': return [`<s${inlineIdAttr}>`, '</s>']
-      case 'spoiler': return [`<span class="bbcode-spoiler"${inlineIdAttr}>`, '</span>']
-      case 'inline_code': return [`<code class="bbcode-inline-code"${inlineIdAttr}>`, '</code>']
+      case 'spoiler': return [`<span class="spoiler"${inlineIdAttr}>`, '</span>']
+      case 'inline_code': return [`<code class="inline"${inlineIdAttr}>`, '</code>']
       case 'code':
         return [`<pre class="${isLyne ? 'lyne-code' : 'bbcode-code'}"${idAttr}><code>`, '</code></pre>']
       case 'quote': {
@@ -644,7 +767,7 @@ export function renderVNextDocumentHtml(
       case 'notice':
         return isOsu
           ? [`<div${idAttr} class="well">`, '</div>']
-          : [`<div class="${isLyne ? 'lyne-notice' : 'bbcode-notice'}"${idAttr}>`, '</div>']
+          : [`<div class="${isLyne ? 'lyne-notice notice' : 'notice'}"${idAttr}>`, '</div>']
       case 'center': return [isOsu ? `<div class="bbcode__align-centre"${idAttr}>` : `<div style="text-align:center;"${idAttr}>`, '</div>']
       case 'left': return [isOsu ? `<div class="bbcode__align-left"${idAttr}>` : `<div style="text-align:left;"${idAttr}>`, '</div>']
       case 'right': return [isOsu ? `<div class="bbcode__align-right"${idAttr}>` : `<div style="text-align:right;"${idAttr}>`, '</div>']
@@ -667,19 +790,19 @@ export function renderVNextDocumentHtml(
       case 'imagemap': return [`<div class="bbcode-imagemap"${idAttr}>`, '</div>']
       case 'paragraph': return [`<span class="bb-paragraph"${idAttr}>`, '</span>']
       case 'color': {
-        const raw = unquoteAttribute(stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)))
+        const raw = unquoteAttribute(readAttrValue(source, start, leading, storedAttr))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
         const safe = sanitizeColor(resolved)
         return safe ? [`<span${inlineIdAttr} style="color:${safe};">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
       case 'font_size': {
-        const raw = unquoteAttribute(stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)))
+        const raw = unquoteAttribute(readAttrValue(source, start, leading, storedAttr))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
         const safe = sanitizeFontSize(resolved)
         return safe ? [`<span${inlineIdAttr} style="font-size:${isLyne ? safe : Math.min(200, Number(safe))}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
       case 'url': {
-        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
+        const raw = readAttrValue(source, start, leading, storedAttr)
         const candidate = raw || (innerFallbackText?.trim() ?? '')
         const safe = safeHref(candidate)
         const href = isOsu && safe ? osuPurifiedHref(candidate.trim()) : safe
@@ -717,9 +840,10 @@ export function renderVNextDocumentHtml(
           const claims = options.dedicatedQueries.computeBoxTitleClaims(options.revision, occId)
           for (const [claimedOcc, tagSpelling] of claims) activeClaimedTags.set(claimedOcc, tagSpelling)
         }
-        const rawWithEq = (storedAttr ?? extractSourceAttrText(source, start, leading)) ?? ''
-        const hasExplicitEq = rawWithEq.startsWith('=')
-        const rawAttr = stripAttrEq(rawWithEq)
+        const rawAttr = readAttrValue(source, start, leading, storedAttr)
+        const hasExplicitEq = storedAttr !== undefined
+          ? storedAttr.startsWith('=')
+          : (rawAttr.length > 0 || (leading >= 5 && source.reader.charCodeAt(start + leading - 2) === 61 /* = */))
         const defaultLabel = isOsu ? 'SPOILER' : 'Spoiler'
         const displayTitle = hasExplicitEq ? (isOsu ? rawAttr : unquoteAttribute(rawAttr)) : (rawAttr || defaultLabel)
         const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
@@ -734,8 +858,8 @@ export function renderVNextDocumentHtml(
             ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${escapeHtml(displayTitle)}</span>`
             : escapeHtml(displayTitle)
         const titleHtml = options.boxTitleLineBreaks === false
-          ? rawTitleHtml.replace(/<br\s*\/?>/g, '\n')
-          : rawTitleHtml.replace(/\r\n?|\n/g, '<br>')
+          ? (rawTitleHtml.indexOf('<br') !== -1 ? rawTitleHtml.replace(/<br\s*\/?>/g, '\n') : rawTitleHtml)
+          : (rawTitleHtml.indexOf('\n') !== -1 || rawTitleHtml.indexOf('\r') !== -1 ? rawTitleHtml.replace(/\r\n?|\n/g, '<br>') : rawTitleHtml)
         const bodyNodeAttr = options.emitNodeIds === true && !folioMode ? ` data-node-id="${occId}:body"` : ''
         if (isOsu) {
           return [
@@ -1059,7 +1183,13 @@ export function renderVNextDocumentHtml(
         eatFromGhost = false
         ghostSwallowedRun = false
         const html = renderMap(s + l, s + w - t, occId)
-        out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
+        if (isOsu && imOpenings.length > 0) {
+          const tail = imEnterBlock()
+          out.push(html)
+          if (tail) out.push(tail)
+        } else {
+          out.push(html)
+        }
         eatNewlinesRemaining = afterCloseBudget('imagemap')
         return
       }
@@ -1178,64 +1308,72 @@ export function renderVNextDocumentHtml(
         return
       }
 
+      const kid = chunk.kindId(slot)
+      const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
       if (k === 'list_item' && !isLyne) {
         convertTrailingBreaksToSwallowed(0, false)
       }
-      if (!WIDTHLESS_OPEN.has(k)) {
+      if ((kf & KF_WIDTHLESS_OPEN) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_OPEN.has(k))) {
         eatNewlinesRemaining = 0
         eatFromGhost = false
         ghostSwallowedRun = false
       }
       const hasMedia = k === 'url' ? chunkSubtreeHasMedia(chunk, slot, sz, kinds) : false
-      const innerFallback = (k === 'url' || k === 'profile') ? source.slice(s + l, s + w - t) : undefined
-      const [o, cl] = openAndClose(k, occId, s, l, chunk.attrText(slot), chunk.titleSubtree(slot), hasMedia, innerFallback)
-      const renderChildrenAndClose = () => {
-        const trimInner = isOsu && BLOCK_INNER_EDGE_TRIM_KINDS.has(k)
-        const bodyStartIdx = out.length
-        if (!isLyne) {
-          const openBudget = afterOpenBudget(k)
-          if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
-        }
-        const suppressesAutolink = AUTOLINK_SUPPRESS_KINDS.has(k)
-        if (suppressesAutolink) suppressAutolinkDepth++
-        let child = slot + 1
-        const end = slot + sz
-        while (child < end) {
-          emit(child)
-          child += chunk.subtreeSize(child)
-        }
-        if (suppressesAutolink) suppressAutolinkDepth--
-        const rule = NEWLINE_RULES[k]
-        if (!isLyne && (rule?.beforeClose === 'all' || rule?.beforeClose === 'whitespace' || k === 'list_item')) {
-          if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-            out.splice(bodyStartIdx, 1)
-          }
-          convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
-        } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-          out.splice(bodyStartIdx, 1)
-        }
-      }
+      const storedAttr = chunk.attrText(slot)
+      const innerFallback = (k === 'url' || k === 'profile') &&
+        !(storedAttr && storedAttr.length > 1) &&
+        !(l > 5 && source.reader.charCodeAt(s + (k === 'url' ? 4 : 8)) === 61)
+        ? source.slice(s + l, s + w - t) : undefined
+      const [o, cl] = openAndClose(k, occId, s, l, storedAttr, chunk.titleSubtree(slot), hasMedia, innerFallback)
 
-      const cutsOuterInline = inlineMarkup !== null && inlineMarkup.depth > 0 && OSU_CUT_BLOCK_KINDS.has(k)
-      const isReopenInline = inlineMarkup !== null && OSU_REOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
-      const isNonReopenInline = inlineMarkup !== null && OSU_NONREOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+      const cutsOuterInline = isOsu && imOpenings.length > 0 && ((kf & KF_OSU_CUT_BLOCK) !== 0 || (kid >= BUILTIN_KIND_COUNT && OSU_CUT_BLOCK_KINDS.has(k)))
+      const isReopenInline = isOsu && (kf & KF_OSU_REOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
+      const isNonReopenInline = isOsu && (kf & KF_OSU_NONREOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
 
+      let blockTail = ''
+      let inlineDepth = -1
       if (cutsOuterInline) {
-        out.push(inlineMarkup.block(() => {
-          if (isNonReopenInline) {
-            return inlineMarkup.inline(o, cl, false, () => capture(renderChildrenAndClose))
-          }
-          return o + capture(renderChildrenAndClose) + cl
-        }))
+        blockTail = imEnterBlock()
+        if (isNonReopenInline) inlineDepth = imEnterInline(o, cl, false)
       } else if (isReopenInline || isNonReopenInline) {
-        out.push(inlineMarkup.inline(o, cl, isReopenInline, () => capture(renderChildrenAndClose)))
-      } else {
-        if (o) out.push(o)
-        renderChildrenAndClose()
-        if (cl) out.push(cl)
+        inlineDepth = imEnterInline(o, cl, isReopenInline)
       }
-      if (!WIDTHLESS_CLOSE.has(k)) {
-        eatNewlinesRemaining = afterCloseBudget(k)
+      if (o) out.push(o)
+
+      const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
+      const bodyStartIdx = out.length
+      if (!isLyne) {
+        const openBudget = kid < BUILTIN_KIND_COUNT
+          ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
+          : afterOpenBudget(k)
+        if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+      }
+      const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
+      if (suppressesAutolink) suppressAutolinkDepth++
+      let child = slot + 1
+      const end = slot + sz
+      while (child < end) {
+        emit(child)
+        child += chunk.subtreeSize(child)
+      }
+      if (suppressesAutolink) suppressAutolinkDepth--
+      if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
+        if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+          out[bodyStartIdx] = ''
+        }
+        convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
+      } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+        out[bodyStartIdx] = ''
+      }
+
+      if (inlineDepth >= 0) {
+        if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
+      } else if (cl) {
+        out.push(cl)
+      }
+      if (blockTail) out.push(blockTail)
+      if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(k))) {
+        eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(k)
         eatFromGhost = false
         ghostSwallowedRun = false
       }
@@ -1243,6 +1381,34 @@ export function renderVNextDocumentHtml(
     if (singleSlot !== undefined) {
       emit(singleSlot)
       return
+    }
+    const cacheEligible =
+      canUseChunkCache &&
+      suppressAutolinkDepth === 0 &&
+      activeClaimedTags.size === 0 &&
+      (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
+    let stateKey = -1
+    let chunkStartIdx = -1
+    let prevMinMutated = Infinity
+    const ytBefore = youtubeEmbeds
+    const imDepthBefore = imOpenings.length
+    const imClosedBefore = imClosed
+    const imCutBefore = imBlockCutCount
+    if (cacheEligible) {
+      const eatIn = eatNewlinesRemaining === Infinity ? 3 : (eatNewlinesRemaining > 2 ? 2 : eatNewlinesRemaining)
+      stateKey = baseRenderKey | (eatIn << 6) | (eatFromGhost ? 256 : 0) | (ghostSwallowedRun ? 512 : 0)
+      const hit = CHUNK_HTML_CACHE.get(chunk)
+      if (hit !== undefined && hit.key === stateKey && (hit.pureInline || imDepthBefore === 0)) {
+        if (hit.html) out.push(hit.html)
+        if (hit.trailingBreak) out.push(hit.trailingBreak)
+        eatNewlinesRemaining = hit.eatOut
+        eatFromGhost = hit.eatFromGhostOut
+        ghostSwallowedRun = hit.ghostSwallowedOut
+        return
+      }
+      chunkStartIdx = out.length
+      prevMinMutated = minMutatedOutIdx
+      minMutatedOutIdx = chunkStartIdx
     }
     const win = options.windowRange
     for (let r = 0; r < chunk.rootCount; r++) {
@@ -1253,6 +1419,42 @@ export function renderVNextDocumentHtml(
         if (re <= win.start || rs >= win.end) continue
       }
       emit(slot)
+    }
+    if (cacheEligible) {
+      const mutatedBefore = minMutatedOutIdx < chunkStartIdx
+      if (prevMinMutated < minMutatedOutIdx) minMutatedOutIdx = prevMinMutated
+      const pureInline = imBlockCutCount === imCutBefore && imOpenings.length === imDepthBefore && imClosed === imClosedBefore
+      if (
+        !mutatedBefore &&
+        (pureInline || imDepthBefore === 0) &&
+        imOpenings.length === imDepthBefore &&
+        suppressAutolinkDepth === 0 &&
+        youtubeEmbeds === ytBefore &&
+        activeClaimedTags.size === 0
+      ) {
+        let trailingBreak = ''
+        if (out.length > chunkStartIdx) {
+          const last = out[out.length - 1]
+          if (last === '<br>' || (last.startsWith('<br ') && last.endsWith('>')) || last.startsWith('<div class="bb-empty-line"')) {
+            trailingBreak = out.pop()!
+          }
+        }
+        const html = out.length === chunkStartIdx
+          ? ''
+          : (out.length === chunkStartIdx + 1 ? out[chunkStartIdx] : out.slice(chunkStartIdx).join(''))
+        out.length = chunkStartIdx
+        if (html) out.push(html)
+        if (trailingBreak) out.push(trailingBreak)
+        CHUNK_HTML_CACHE.set(chunk, {
+          key: stateKey,
+          html,
+          trailingBreak,
+          pureInline,
+          eatOut: eatNewlinesRemaining,
+          eatFromGhostOut: eatFromGhost,
+          ghostSwallowedOut: ghostSwallowedRun,
+        })
+      }
     }
   }
 
@@ -1266,63 +1468,76 @@ export function renderVNextDocumentHtml(
         eatFromGhost = false
         ghostSwallowedRun = false
         const html = renderMap(baseOff + item.leading, baseOff + item.utf16Width - item.trailing, item.occurrenceId)
-        out.push(inlineMarkup && inlineMarkup.depth > 0 ? inlineMarkup.block(() => html) : html)
+        if (isOsu && imOpenings.length > 0) {
+          const tail = imEnterBlock()
+          out.push(html)
+          if (tail) out.push(tail)
+        } else {
+          out.push(html)
+        }
         eatNewlinesRemaining = afterCloseBudget('imagemap')
         return
       }
+      const kid = item.kindId
+      const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
       if (k === 'list_item' && !isLyne) {
         convertTrailingBreaksToSwallowed(0, false)
       }
-      if (!WIDTHLESS_OPEN.has(k)) {
+      if ((kf & KF_WIDTHLESS_OPEN) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_OPEN.has(k))) {
         eatNewlinesRemaining = 0
         eatFromGhost = false
         ghostSwallowedRun = false
       }
       const hasMedia = k === 'url' ? branchHasMedia(item.body, kinds) : false
-      const innerFallback = (k === 'url' || k === 'profile') ? source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing) : undefined
+      const innerFallback = (k === 'url' || k === 'profile') &&
+        !(item.attrText && item.attrText.length > 1) &&
+        !(item.leading > 5 && source.reader.charCodeAt(baseOff + (k === 'url' ? 4 : 8)) === 61)
+        ? source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing) : undefined
       const [o, cl] = openAndClose(k, item.occurrenceId, baseOff, item.leading, item.attrText, item.titleSubtree, hasMedia, innerFallback)
-      const renderBodyAndClose = () => {
-        const trimInner = isOsu && BLOCK_INNER_EDGE_TRIM_KINDS.has(k)
-        const bodyStartIdx = out.length
-        if (!isLyne) {
-          const openBudget = afterOpenBudget(k)
-          if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
-        }
-        const suppressesAutolink = AUTOLINK_SUPPRESS_KINDS.has(k)
-        if (suppressesAutolink) suppressAutolinkDepth++
-        visit(item.body, baseOff + item.leading)
-        if (suppressesAutolink) suppressAutolinkDepth--
-        const rule = NEWLINE_RULES[k]
-        if (!isLyne && (rule?.beforeClose === 'all' || rule?.beforeClose === 'whitespace' || k === 'list_item')) {
-          if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-            out.splice(bodyStartIdx, 1)
-          }
-          convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
-        } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-          out.splice(bodyStartIdx, 1)
-        }
-      }
 
-      const cutsOuterInline = inlineMarkup !== null && inlineMarkup.depth > 0 && OSU_CUT_BLOCK_KINDS.has(k)
-      const isReopenInline = inlineMarkup !== null && OSU_REOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
-      const isNonReopenInline = inlineMarkup !== null && OSU_NONREOPEN_INLINE_KINDS.has(k) && o.length > 0 && cl.length > 0
+      const cutsOuterInline = isOsu && imOpenings.length > 0 && ((kf & KF_OSU_CUT_BLOCK) !== 0 || (kid >= BUILTIN_KIND_COUNT && OSU_CUT_BLOCK_KINDS.has(k)))
+      const isReopenInline = isOsu && (kf & KF_OSU_REOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
+      const isNonReopenInline = isOsu && (kf & KF_OSU_NONREOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
 
+      let blockTail = ''
+      let inlineDepth = -1
       if (cutsOuterInline) {
-        out.push(inlineMarkup.block(() => {
-          if (isNonReopenInline) {
-            return inlineMarkup.inline(o, cl, false, () => capture(renderBodyAndClose))
-          }
-          return o + capture(renderBodyAndClose) + cl
-        }))
+        blockTail = imEnterBlock()
+        if (isNonReopenInline) inlineDepth = imEnterInline(o, cl, false)
       } else if (isReopenInline || isNonReopenInline) {
-        out.push(inlineMarkup.inline(o, cl, isReopenInline, () => capture(renderBodyAndClose)))
-      } else {
-        if (o) out.push(o)
-        renderBodyAndClose()
-        if (cl) out.push(cl)
+        inlineDepth = imEnterInline(o, cl, isReopenInline)
       }
-      if (!WIDTHLESS_CLOSE.has(k)) {
-        eatNewlinesRemaining = afterCloseBudget(k)
+      if (o) out.push(o)
+
+      const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
+      const bodyStartIdx = out.length
+      if (!isLyne) {
+        const openBudget = kid < BUILTIN_KIND_COUNT
+          ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
+          : afterOpenBudget(k)
+        if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+      }
+      const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
+      if (suppressesAutolink) suppressAutolinkDepth++
+      visit(item.body, baseOff + item.leading)
+      if (suppressesAutolink) suppressAutolinkDepth--
+      if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
+        if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+          out[bodyStartIdx] = ''
+        }
+        convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
+      } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+        out[bodyStartIdx] = ''
+      }
+
+      if (inlineDepth >= 0) {
+        if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
+      } else if (cl) {
+        out.push(cl)
+      }
+      if (blockTail) out.push(blockTail)
+      if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(k))) {
+        eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(k)
         eatFromGhost = false
         ghostSwallowedRun = false
       }
@@ -1334,6 +1549,11 @@ export function renderVNextDocumentHtml(
         const cEnd = off + c.utf16Width
         if (!win || (cEnd > win.start && off < win.end)) {
           visit(c, off)
+        } else if (cEnd === win.start && c.kind === 'container') {
+          const kid = c.kindId
+          eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
+          eatFromGhost = false
+          ghostSwallowedRun = false
         }
         off = cEnd
       }
@@ -1341,40 +1561,13 @@ export function renderVNextDocumentHtml(
   }
 
   if (options.onlyOccurrenceId !== undefined) {
-    const targetOcc = options.onlyOccurrenceId
-    const visitTarget = (
-      item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
-      baseOff: Utf16Offset,
-    ): boolean => {
-      if (targetOcc < item.occMin || targetOcc > item.occMax) return false
-      if (item.kind === 'chunk') {
-        const slot = item.findSlotByOccurrenceId(targetOcc)
-        if (slot < 0) return false
-        renderChunk(item, baseOff, slot)
-        return true
-      }
-      if (item.kind === 'container') {
-        if (item.occurrenceId === targetOcc) {
-          visit(item, baseOff)
-          return true
-        }
-        return visitTarget(item.body, baseOff + item.leading)
-      }
-      let off = baseOff
-      for (let i = 0; i < item.children.length; i++) {
-        const c = item.children[i]
-        if (targetOcc >= c.occMin && targetOcc <= c.occMax) {
-          if (visitTarget(c, off)) return true
-        }
-        off += c.utf16Width
-      }
-      return false
-    }
-    visitTarget(snapshot.root, 0)
-    return out.join('')
+    const { cursor } = findByOccurrenceId(snapshot, options.onlyOccurrenceId)
+    if (cursor?.target.kind === 'chunk') {
+      renderChunk(cursor.target, cursor.utf16Start - cursor.target.startDelta(cursor.slot), cursor.slot)
+    } else if (cursor) visit(cursor.target, cursor.utf16Start)
+  } else {
+    visit(snapshot.root, 0)
   }
-
-  visit(snapshot.root, 0)
   return out.join('')
 }
 

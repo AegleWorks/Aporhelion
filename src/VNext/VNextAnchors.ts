@@ -15,7 +15,6 @@
  */
 
 import { EditedText, type SourceReader } from '../Source/EditedText'
-import { commonPrefixSuffix } from '../Utils/textDiff'
 import type {
   OccurrenceId,
   RevisionId,
@@ -77,27 +76,10 @@ export function mapVNextOffset(
  * or insertions as far LEFT as possible so deleting `[box=Uno]a[/box]\n` before
  * `[box=Dos]` never corrupts the following box's anchor.
  */
-export function diffUtf16Text(before: string, after: string): Utf16Edit | null {
-  if (before === after) return null
-  const scan = commonPrefixSuffix(before, after)
-  let start = scan.prefix
-  let oldEnd = scan.suffixStartA
-  let newEnd = scan.suffixStartB
-  if (newEnd === start) {
-    while (start > 0 && before.charCodeAt(start - 1) === before.charCodeAt(oldEnd - 1)) {
-      start--
-      oldEnd--
-    }
-    return { start, end: oldEnd, insertedText: '' }
-  }
-  if (oldEnd === start) {
-    while (start > 0 && after.charCodeAt(start - 1) === after.charCodeAt(newEnd - 1)) {
-      start--
-      newEnd--
-    }
-    return { start, end: start, insertedText: after.slice(start, newEnd) }
-  }
-  return { start, end: oldEnd, insertedText: after.slice(start, newEnd) }
+export function diffUtf16Text(before: SourceReader, after: SourceReader): Utf16Edit | null {
+  const { prefix: start, suffixStartA: end, suffixStartB: newEnd } = EditedText.commonPrefixSuffix(before, after, true)
+  if (start === before.length && start === after.length) return null
+  return { start, end, insertedText: after.slice(start, newEnd) }
 }
 
 const growsAtStart = (s: VNextStickiness): boolean => s === 'always-grows' || s === 'grows-before'
@@ -130,9 +112,7 @@ function generateAnchorId(): string {
 
 /**
  * Revision-aware set of UTF-16 anchors.
- * `syncToRevision(nextRev)` maps every anchor via `nextRev.deltaFromParent.utf16Edits`
- * in O(edits) when `nextRev.parentRevisionId` matches the tracked revision, and
- * falls back seamlessly to `diffUtf16Text` on undo/redo/branch checkouts.
+ * Uses the edit batch for direct descendants and diffs the text on history checkouts.
  */
 export class VNextAnchorSet {
   private _reader: SourceReader
@@ -224,25 +204,53 @@ export class VNextAnchorSet {
     resultingReader?: SourceReader,
     nextRevisionId?: RevisionId | null,
   ): boolean {
-    if (edits.length === 0) {
+    if (edits.length === 0 || (this.anchors.size === 0 && resultingReader !== undefined)) {
       if (resultingReader !== undefined) this._reader = resultingReader
       if (nextRevisionId !== undefined) this._revisionId = nextRevisionId
       return false
     }
+    const ordered = edits.length > 1 ? [...edits].sort((a, b) => b.start - a.start || b.end - a.end) : edits
     if (this.anchors.size === 0) {
-      if (resultingReader !== undefined) {
-        this._reader = resultingReader
-      } else {
-        const desc = edits.length > 1 ? [...edits].sort((a, b) => b.start - a.start || b.end - a.end) : edits
-        for (const e of desc) {
-          this._reader = EditedText.replace(this._reader, e.start, e.end, e.insertedText)
-        }
-      }
+      for (const e of ordered) this._reader = EditedText.replace(this._reader, e.start, e.end, e.insertedText)
       if (nextRevisionId !== undefined) this._revisionId = nextRevisionId
       return false
     }
 
-    const ordered = edits.length > 1 ? [...edits].sort((a, b) => b.start - a.start || b.end - a.end) : edits
+    if (resultingReader !== undefined && ordered.length > 1) {
+      let limit = this._reader.length
+      let length = limit
+      for (const { start, end, insertedText } of ordered) {
+        if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > limit) {
+          limit = -1
+          break
+        }
+        limit = start
+        length += insertedText.length - (end - start)
+      }
+      if (limit >= 0 && length === resultingReader.length) {
+        this._reader = resultingReader
+        if (nextRevisionId !== undefined) this._revisionId = nextRevisionId
+        let changed = false
+        for (const [id, anchor] of this.anchors) {
+          // Edits strictly to the right cannot affect this anchor.
+          let lo = 0
+          let hi = ordered.length
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1
+            if (ordered[mid].start > anchor.end) lo = mid + 1
+            else hi = mid
+          }
+          let mapped = anchor
+          for (let i = lo; i < ordered.length; i++) mapped = mapVNextAnchor(mapped, ordered[i])
+          if (mapped !== anchor) {
+            this.anchors.set(id, mapped)
+            changed = true
+          }
+        }
+        return changed
+      }
+    }
+
     let changed = false
     for (let i = 0; i < ordered.length; i++) {
       const isLast = i === ordered.length - 1
@@ -330,7 +338,7 @@ export class VNextAnchorSet {
       this._revisionId = null
       return false
     }
-    const edit = diffUtf16Text(this._reader.toString(), nextReader.toString())
+    const edit = diffUtf16Text(this._reader, nextReader)
     this._reader = nextReader
     this._revisionId = null
     return edit ? this.mapAll(edit) : false
@@ -481,7 +489,7 @@ function commonPrefixLen(a: string, b: string): number {
   return n
 }
 
-function scoreSelectorContext(selector: VNextAnchorSelector, text: string, at: number): number {
+function scoreSelectorContext(selector: VNextAnchorSelector, text: SourceReader, at: number): number {
   const { prefix, suffix } = selector
   if (prefix.length === 0 && suffix.length === 0) return 1
   const before = text.slice(Math.max(0, at - prefix.length), at)
@@ -508,16 +516,20 @@ function scoreSelectorContext(selector: VNextAnchorSelector, text: string, at: n
  */
 export function fromVNextSelector(
   selector: VNextAnchorSelector,
-  target: VNextDocumentRevision | string,
+  target: VNextDocumentRevision | SourceReader,
 ): VNextReanchored {
-  const text = typeof target === 'string' ? target : target.source.slice(0, target.source.utf16Length)
-  const { exact } = selector
+  const { exact, start } = selector
   if (exact.length === 0) return { kind: 'orphan' }
 
-  if (text.startsWith(exact, selector.start) && scoreSelectorContext(selector, text, selector.start) >= VNEXT_MIN_CONTEXT_SCORE) {
-    return { kind: 'exact', start: selector.start, end: selector.start + exact.length }
+  const source = typeof target === 'object' && 'source' in target ? target.source.reader : target
+  const reader = start >= 0 && Number.isInteger(start) ? source : source.toString()
+  const end = start + exact.length
+  const matches = typeof reader === 'string' ? reader.startsWith(exact, start) : reader.slice(start, end) === exact
+  if (matches && scoreSelectorContext(selector, reader, start) >= VNEXT_MIN_CONTEXT_SCORE) {
+    return { kind: 'exact', start, end }
   }
 
+  const text = reader.toString()
   let best = -1
   let bestScore = 0
   let bestRank = -Infinity
@@ -530,12 +542,15 @@ export function fromVNextSelector(
     if (score < VNEXT_MIN_CONTEXT_SCORE) continue
     plausible++
     const distance = Math.abs(at - selector.start)
-    const rank = score - VNEXT_DISTANCE_WEIGHT * (distance / (distance + VNEXT_DISTANCE_SCALE))
+    const penalty = VNEXT_DISTANCE_WEIGHT * (distance / (distance + VNEXT_DISTANCE_SCALE))
+    const rank = score - penalty
     if (rank > bestRank) {
       best = at
       bestScore = score
       bestRank = rank
     }
+    // Further-right candidates can only lose rank once even a perfect context is too far away.
+    if (plausible > 1 && start >= 0 && at >= start && 1 - penalty <= bestRank) break
   }
 
   if (best === -1) return { kind: 'orphan' }
@@ -547,10 +562,9 @@ export function restoreVNextAnchors(
   set: VNextAnchorSet,
   selectors: readonly VNextAnchorSelector[],
 ): VNextAnchorSelector[] {
-  const text = set.text
   const orphans: VNextAnchorSelector[] = []
   for (const selector of selectors) {
-    const found = fromVNextSelector(selector, text)
+    const found = fromVNextSelector(selector, set.sourceReader)
     if (found.kind === 'orphan' || set.get(selector.id)) {
       orphans.push(selector)
       continue

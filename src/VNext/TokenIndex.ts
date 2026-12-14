@@ -151,88 +151,6 @@ export function tokenMonoidsEqual(a: TokenMonoid, b: TokenMonoid): boolean {
   )
 }
 
-/** Minimal token shape accepted by `summarizeTokenSlice` for backward-compatible callers/tests. */
-export interface TokenSliceEntry {
-  readonly kind: 'open' | 'close' | 'text' | 'newline'
-  readonly tag?: string
-  readonly start: number
-  readonly end: number
-}
-
-export function summarizeTokenSlice(tokens: readonly TokenSliceEntry[], explicitUtf16Width?: number): TokenMonoid {
-  let utf16Width = 0
-  let bracketNet = 0
-  let bracketMinPrefix = 0
-  let quoteOpens = 0
-  let quoteCloses = 0
-  let listOpens = 0
-  let listCloses = 0
-  let codeOpens = 0
-  let codeCloses = 0
-  let imagemapOpens = 0
-  let imagemapCloses = 0
-  let outIf0 = 0
-  let outIf1 = ALL_FAMILIES_MASK
-  let closesIf1 = 0
-  let survives1 = ALL_FAMILIES_MASK
-  let hasNewline = false
-
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]
-    utf16Width += t.end - t.start
-    if (t.kind === 'open') {
-      bracketNet++
-      const tag = (t.tag ?? '').toLowerCase()
-      const bit = OSU_TAG_BIT[tag] ?? 0
-      if (bit) { outIf0 |= bit; outIf1 |= bit }
-      if (tag === 'quote') quoteOpens++
-      else if (tag === 'list') listOpens++
-      else if (tag === 'code') codeOpens++
-      else if (tag === 'imagemap') imagemapOpens++
-    } else if (t.kind === 'close') {
-      bracketNet--
-      if (bracketNet < bracketMinPrefix) bracketMinPrefix = bracketNet
-      const tag = (t.tag ?? '').toLowerCase()
-      const bit = OSU_TAG_BIT[tag] ?? 0
-      if (bit) {
-        outIf0 &= ~bit
-        outIf1 &= ~bit
-        closesIf1 |= survives1 & bit
-        survives1 &= ~bit
-      }
-      if (tag === 'quote') quoteCloses++
-      else if (tag === 'list') listCloses++
-      else if (tag === 'code') codeCloses++
-      else if (tag === 'imagemap') imagemapCloses++
-    } else if (t.kind === 'newline') {
-      hasNewline = true
-      outIf0 &= ~NON_DOTALL_MASK
-      outIf1 &= ~NON_DOTALL_MASK
-      survives1 &= ~NON_DOTALL_MASK
-    }
-  }
-
-  return {
-    utf16Width: explicitUtf16Width ?? utf16Width,
-    tokenCount: tokens.length,
-    bracketNet,
-    bracketMinPrefix,
-    quoteOpens,
-    quoteCloses,
-    listOpens,
-    listCloses,
-    codeOpens,
-    codeCloses,
-    imagemapOpens,
-    imagemapCloses,
-    outIf0: outIf0 & ALL_FAMILIES_MASK,
-    outIf1: outIf1 & ALL_FAMILIES_MASK,
-    closesIf1: closesIf1 & ALL_FAMILIES_MASK,
-    survives1: survives1 & ALL_FAMILIES_MASK,
-    hasNewline,
-  }
-}
-
 /**
  * Zero-allocation monoid summarization directly over `VNextTokenBuffer` typed arrays.
  * Uses integer `tagIds` + `VNEXT_TAG_OSU_BIT` (no `.toLowerCase()`, no object reads).
@@ -335,10 +253,6 @@ export class VNextTokenPage {
     this.summary = summary
   }
 
-  static fromTokens(tokens: readonly TokenSliceEntry[], explicitUtf16Width?: number): VNextTokenPage {
-    return new VNextTokenPage(summarizeTokenSlice(tokens, explicitUtf16Width))
-  }
-
   static fromBuffer(buf: VNextTokenBuffer, fromIdx: number, toIdx: number, explicitUtf16Width?: number): VNextTokenPage {
     return new VNextTokenPage(summarizeTokenBuffer(buf, fromIdx, toIdx, explicitUtf16Width))
   }
@@ -375,24 +289,164 @@ export class VNextTokenBranch {
   }
 }
 
-// A prose edit changes one page width. Share all branches off its path.
-function replaceTokenPage(branch: VNextTokenBranch, index: number, page: VNextTokenPage): VNextTokenBranch {
-  const children = branch.children.slice()
-  for (let i = 0; i < children.length; i++) {
-    const child = children[i]
-    const count = child.kind === 'tpage' ? 1 : child.pageCount
-    if (index < count) {
-      children[i] = child.kind === 'tpage' ? page : replaceTokenPage(child, index, page)
-      return new VNextTokenBranch(branch.height, children)
-    }
-    index -= count
+function collectTokenPages(node: VNextTokenBranch | VNextTokenPage, out: VNextTokenPage[] = []): VNextTokenPage[] {
+  if (node.kind === 'tpage') { out.push(node); return out }
+  for (let i = 0; i < node.children.length; i++) collectTokenPages(node.children[i], out)
+  return out
+}
+
+interface TokenSpanHit {
+  firstPage: number
+  lastPage: number
+  spanStart: number
+  spanEnd: number
+  oldMonoid: TokenMonoid
+  singlePage: VNextTokenPage | null
+}
+
+/** O(log P) descent over `VNextTokenBranch` by UTF-16 offset. */
+function findTokenSpanByOffset(
+  root: VNextTokenBranch,
+  editStart: Utf16Offset,
+  editEnd: Utf16Offset,
+): TokenSpanHit {
+  const totalPages = root.pageCount
+  const hit: TokenSpanHit = {
+    firstPage: -1,
+    lastPage: -1,
+    spanStart: 0,
+    spanEnd: 0,
+    oldMonoid: EMPTY_TOKEN_MONOID,
+    singlePage: null,
   }
-  throw new RangeError('Token page outside branch')
+  const isPoint = editStart === editEnd
+
+  const visit = (node: VNextTokenBranch | VNextTokenPage, baseOff: number, basePage: number): void => {
+    if (node.kind === 'tpage') {
+      const pEnd = baseOff + node.summary.utf16Width
+      if (hit.firstPage === -1) {
+        hit.firstPage = basePage
+        hit.spanStart = baseOff
+        hit.singlePage = node
+      } else {
+        hit.singlePage = null
+      }
+      hit.lastPage = basePage
+      hit.spanEnd = pEnd
+      hit.oldMonoid = combineTokenMonoids(hit.oldMonoid, node.summary)
+      return
+    }
+    let off = baseOff
+    let page = basePage
+    const kids = node.children
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i]
+      const cEnd = off + c.summary.utf16Width
+      const cPages = c.kind === 'tpage' ? 1 : c.pageCount
+      const overlaps = isPoint
+        ? (editStart >= off && (editStart < cEnd || (page + cPages === totalPages && editStart === cEnd)))
+        : (cEnd > editStart && off < editEnd)
+      if (overlaps) {
+        visit(c, off, page)
+        if (editEnd <= cEnd) break
+      }
+      off = cEnd
+      page += cPages
+    }
+  }
+
+  if (totalPages > 0) visit(root, 0, 0)
+  if (hit.firstPage === -1 && totalPages > 0) {
+    // Clamp to final page (e.g. edit past trailing width)
+    let cur: VNextTokenBranch | VNextTokenPage = root
+    while (cur.kind === 'tbranch') cur = cur.children[cur.children.length - 1]
+    const totalW = root.summary.utf16Width
+    hit.firstPage = totalPages - 1
+    hit.lastPage = totalPages - 1
+    hit.spanStart = Math.max(0, totalW - cur.summary.utf16Width)
+    hit.spanEnd = totalW
+    hit.oldMonoid = cur.summary
+    hit.singlePage = cur
+  }
+  return hit
+}
+
+/** O(log P) persistent CoW splice of page index range `[firstPage, lastPage]` in `VNextTokenBranch`. */
+function spliceTokenBranch(
+  branch: VNextTokenBranch,
+  firstPage: number,
+  lastPage: number,
+  replacement: readonly VNextTokenPage[],
+  branchFactor: number,
+): VNextTokenBranch {
+  if (branch.height === 0) {
+    const kids = branch.children as readonly VNextTokenPage[]
+    if (firstPage === lastPage && replacement.length === 1) {
+      const next = kids.slice()
+      next[firstPage] = replacement[0]
+      return new VNextTokenBranch(0, next)
+    }
+    const next: VNextTokenPage[] = []
+    for (let i = 0; i < firstPage; i++) next.push(kids[i])
+    for (let i = 0; i < replacement.length; i++) next.push(replacement[i])
+    for (let i = lastPage + 1; i < kids.length; i++) next.push(kids[i])
+    return buildTokenBranch(next, branchFactor)
+  }
+
+  const kids = branch.children as readonly VNextTokenBranch[]
+  // Fast path: single-page 1-for-1 replacement (zero rebalancing, pure O(log P) path copy)
+  if (firstPage === lastPage && replacement.length === 1) {
+    let idx = firstPage
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i]
+      if (idx < c.pageCount) {
+        const next = kids.slice()
+        next[i] = spliceTokenBranch(c, idx, idx, replacement, branchFactor)
+        return new VNextTokenBranch(branch.height, next)
+      }
+      idx -= c.pageCount
+    }
+  }
+
+  // Multi-page or length-changing splice: splice affected children only, preserve untouched subtrees
+  const nextNodes: (VNextTokenBranch | VNextTokenPage)[] = []
+  let base = 0
+  let inserted = false
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i]
+    const cEnd = base + c.pageCount - 1
+    if (cEnd < firstPage || base > lastPage) {
+      nextNodes.push(c)
+    } else {
+      const localFirst = Math.max(0, firstPage - base)
+      const localLast = Math.min(c.pageCount - 1, lastPage - base)
+      const rep = inserted ? [] : replacement
+      inserted = true
+      const updated = spliceTokenBranch(c, localFirst, localLast, rep, branchFactor)
+      if (updated.pageCount > 0) {
+        if (updated.height === c.height) nextNodes.push(updated)
+        else {
+          // Height changed locally (overflow split or underflow): flatten only this local subtree's children
+          if (updated.height < c.height) nextNodes.push(updated)
+          else for (let k = 0; k < updated.children.length; k++) nextNodes.push(updated.children[k])
+        }
+      }
+    }
+    base += c.pageCount
+  }
+  if (nextNodes.length === 0) return new VNextTokenBranch(0, [])
+  if (nextNodes.length <= branchFactor && nextNodes.every((n) => n.kind === 'tbranch' && n.height === branch.height - 1)) {
+    return new VNextTokenBranch(branch.height, nextNodes)
+  }
+  // Normalize only the affected level if heights diverged
+  const leaves: VNextTokenPage[] = []
+  for (let i = 0; i < nextNodes.length; i++) collectTokenPages(nextNodes[i], leaves)
+  return buildTokenBranch(leaves, branchFactor)
 }
 
 function buildTokenBranch(pages: readonly VNextTokenPage[], branchFactor: number): VNextTokenBranch {
-  if (pages.length === 0) return new VNextTokenBranch(0, [new VNextTokenPage(EMPTY_TOKEN_MONOID)])
-  let level: (VNextTokenPage | VNextTokenBranch)[] = [...pages]
+  if (pages.length === 0) return new VNextTokenBranch(0, [])
+  let level: (VNextTokenPage | VNextTokenBranch)[] = pages.slice()
   let height = 0
   while (level.length > branchFactor || height === 0) {
     const next: VNextTokenBranch[] = []
@@ -480,7 +534,6 @@ function rawContextsEqual(
 
 export class VNextTokenIndex {
   readonly root: VNextTokenBranch
-  readonly pages: readonly VNextTokenPage[]
   readonly pairing: 'quasar' | 'osu'
   readonly config: VNextLayoutConfig
 
@@ -490,10 +543,22 @@ export class VNextTokenIndex {
     config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
     root?: VNextTokenBranch,
   ) {
-    this.pages = pages
     this.pairing = pairing
     this.config = config
     this.root = root ?? buildTokenBranch(pages, config.branchFactor)
+  }
+
+  /** Lazy leaf projection derived from `root` (zero duplicated storage). */
+  get pages(): readonly VNextTokenPage[] {
+    return collectTokenPages(this.root)
+  }
+
+  static fromRoot(
+    root: VNextTokenBranch,
+    pairing: 'quasar' | 'osu',
+    config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
+  ): VNextTokenIndex {
+    return new VNextTokenIndex([], pairing, config, root)
   }
 
   static build(
@@ -525,23 +590,6 @@ export class VNextTokenIndex {
     return new VNextTokenIndex(pages, pairing, config)
   }
 
-  /** Backward-compatible constructor from a token slice. */
-  static fromTokens(
-    tokens: readonly TokenSliceEntry[],
-    pairing: 'quasar' | 'osu',
-    config: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
-    fallbackEmptyWidth = 0,
-  ): VNextTokenIndex {
-    const pages: VNextTokenPage[] = []
-    for (let i = 0; i < tokens.length; i += config.tokensPerPage) {
-      pages.push(VNextTokenPage.fromTokens(tokens.slice(i, i + config.tokensPerPage)))
-    }
-    if (pages.length === 0) {
-      pages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: fallbackEmptyWidth }))
-    }
-    return new VNextTokenIndex(pages, pairing, config)
-  }
-
   /** O(log P) prefix + suffix monoidal context around pageIdx. */
   boundaryContextForPage(
     pageIdx: number,
@@ -564,7 +612,7 @@ export class VNextTokenIndex {
         cur = cEnd
       }
     }
-    if (this.pages.length > 1) walk(this.root, 0)
+    if (this.root.pageCount > 1) walk(this.root, 0)
 
     return interner.intern({
       configVersion,
@@ -601,51 +649,42 @@ export class VNextTokenIndex {
     delta: number,
     isSafeProse: boolean,
   ): { index: VNextTokenIndex; telemetry: TokenSpliceTelemetry } {
-    // Locate overlapping page range [firstPage, lastPage]
-    let off = 0
-    let firstPage = -1
-    let lastPage = -1
-    let spanStart = 0
-    let spanEnd = 0
-    let oldMonoid = EMPTY_TOKEN_MONOID
-
-    for (let i = 0; i < this.pages.length; i++) {
-      const p = this.pages[i]
-      const pEnd = off + p.summary.utf16Width
-      const overlaps = editStart === editEnd
-        ? (editStart >= off && (editStart < pEnd || (i === this.pages.length - 1 && editStart === pEnd)))
-        : (pEnd > editStart && off < editEnd)
-      if (overlaps) {
-        if (firstPage === -1) { firstPage = i; spanStart = off }
-        lastPage = i
-        spanEnd = pEnd
-        oldMonoid = combineTokenMonoids(oldMonoid, p.summary)
-        if (editEnd <= pEnd) break
-      }
-      off = pEnd
-    }
-
-    if (firstPage === -1) {
-      firstPage = this.pages.length - 1
-      lastPage = firstPage
-      spanStart = Math.max(0, off - this.pages[firstPage].summary.utf16Width)
-      spanEnd = off
-      oldMonoid = this.pages[firstPage].summary
-    }
-
-    // Phase 7A: O(1) differential summary update — 0 semantic tokens AND 0 physical tokens re-summarized!
-    if (isSafeProse && firstPage === lastPage) {
-      const targetPage = this.pages[firstPage]
-      const nextPages = this.pages.slice()
-      nextPages[firstPage] = targetPage.withAdjustedWidth(delta)
-      const root = replaceTokenPage(this.root, firstPage, nextPages[firstPage])
+    const totalPages = this.root.pageCount
+    if (totalPages === 0) {
+      const page = new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: newSource.length })
       return {
-        index: new VNextTokenIndex(nextPages, this.pairing, this.config, root),
+        index: new VNextTokenIndex([page], this.pairing, this.config),
         telemetry: {
           semanticTokensScanned: 0,
           physicalTokensResummarized: 0,
           pagesRebuilt: 1,
-          pagesReused: this.pages.length - 1,
+          pagesReused: 0,
+          contextsRecomputed: 0,
+          boundaryMonoidUnchanged: true,
+        },
+      }
+    }
+
+    // O(log P) descent over persistent `this.root` (zero linear page scan, zero array copy!)
+    const { firstPage, lastPage, spanStart, spanEnd, oldMonoid, singlePage } =
+      findTokenSpanByOffset(this.root, editStart, editEnd)
+
+    // Phase 7A: O(log P) differential summary update — 0 semantic tokens AND 0 physical tokens re-summarized!
+    if (isSafeProse && singlePage !== null) {
+      const root = spliceTokenBranch(
+        this.root,
+        firstPage,
+        firstPage,
+        [singlePage.withAdjustedWidth(delta)],
+        this.config.branchFactor,
+      )
+      return {
+        index: VNextTokenIndex.fromRoot(root, this.pairing, this.config),
+        telemetry: {
+          semanticTokensScanned: 0,
+          physicalTokensResummarized: 0,
+          pagesRebuilt: 1,
+          pagesReused: totalPages - 1,
           contextsRecomputed: 0,
           boundaryMonoidUnchanged: true,
         },
@@ -669,20 +708,16 @@ export class VNextTokenIndex {
       replacementPages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: sliceText.length }))
     }
 
-    const nextPages = [
-      ...this.pages.slice(0, firstPage),
-      ...replacementPages,
-      ...this.pages.slice(lastPage + 1),
-    ]
     const boundaryMonoidUnchanged = tokenMonoidsEqual(oldMonoid, newMonoid)
+    const root = spliceTokenBranch(this.root, firstPage, lastPage, replacementPages, this.config.branchFactor)
     return {
-      index: new VNextTokenIndex(nextPages, this.pairing, this.config),
+      index: VNextTokenIndex.fromRoot(root, this.pairing, this.config),
       telemetry: {
         semanticTokensScanned: total,
         physicalTokensResummarized: total,
         pagesRebuilt: replacementPages.length,
-        pagesReused: this.pages.length - (lastPage - firstPage + 1),
-        contextsRecomputed: boundaryMonoidUnchanged ? 1 : nextPages.length,
+        pagesReused: totalPages - (lastPage - firstPage + 1),
+        contextsRecomputed: boundaryMonoidUnchanged ? 1 : root.pageCount,
         boundaryMonoidUnchanged,
       },
     }

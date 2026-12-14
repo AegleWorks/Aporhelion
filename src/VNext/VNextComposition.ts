@@ -172,9 +172,10 @@ function paragraphsOf(
     }
   }
   walkList(nodes, BASE_STYLE)
-  while (paragraphs.length > 1 && paragraphs[0].every((p) => p.text.trim() === '')) paragraphs.shift()
-  while (paragraphs.length > 1 && paragraphs[paragraphs.length - 1].every((p) => p.text.trim() === '')) paragraphs.pop()
-  return paragraphs
+  let first = 0
+  while (first < paragraphs.length - 1 && paragraphs[first].every((p) => p.text.trim() === '')) first++
+  while (first < paragraphs.length - 1 && paragraphs[paragraphs.length - 1].every((p) => p.text.trim() === '')) paragraphs.pop()
+  return first === 0 ? paragraphs : paragraphs.slice(first)
 }
 
 function sameStyle(a: Style, b: Style): boolean {
@@ -191,14 +192,13 @@ function sameStyle(a: Style, b: Style): boolean {
   )
 }
 
-function widthOf(pieces: readonly Piece[], unmeasured: Set<string>): number {
-  let w = 0
+function widthOf(pieces: readonly Piece[], unmeasured: Set<string>, width = 0): number {
   for (const p of pieces) {
     const m = measure(p.text, { px: p.style.px, bold: p.style.bold, italic: p.style.italic })
     for (const ch of m.unmapped) unmeasured.add(ch)
-    w += m.width
+    width += m.width
   }
-  return w
+  return width
 }
 
 function wordsOf(paragraph: readonly Piece[]): { word: Piece[]; space: Piece | null }[] {
@@ -246,35 +246,32 @@ function wrapParagraphs(paragraphs: Piece[][], max: number, unmeasured: Set<stri
   const lines: PaneLine[] = []
   for (const paragraph of paragraphs) {
     let line: Piece[] = []
+    let width = 0
     let pendingSpace: Piece | null = null
     const flush = () => {
-      lines.push({ pieces: line, width: widthOf(line, unmeasured) })
+      lines.push({ pieces: line, width })
       line = []
+      width = 0
       pendingSpace = null
     }
     for (const { word, space } of wordsOf(paragraph)) {
-      const candidate = line.length > 0 && pendingSpace ? [...line, pendingSpace, ...word] : [...line, ...word]
-      if (widthOf(candidate, unmeasured) <= max || line.length === 0) {
-        if (line.length === 0 && widthOf(word, unmeasured) > max) {
-          const broken = breakWord(word, max, unmeasured)
-          for (let i = 0; i < broken.length - 1; i++) {
-            lines.push({ pieces: broken[i], width: widthOf(broken[i], unmeasured) })
-          }
-          line = broken[broken.length - 1]
-        } else {
-          line = candidate
-        }
-      } else {
+      const separator = line.length > 0 ? pendingSpace : null
+      let nextWidth = widthOf(word, unmeasured, separator ? widthOf([separator], unmeasured, width) : width)
+      if (line.length > 0 && nextWidth > max) {
         flush()
-        if (widthOf(word, unmeasured) > max) {
-          const broken = breakWord(word, max, unmeasured)
-          for (let i = 0; i < broken.length - 1; i++) {
-            lines.push({ pieces: broken[i], width: widthOf(broken[i], unmeasured) })
-          }
-          line = broken[broken.length - 1]
-        } else {
-          line = [...word]
+        nextWidth = widthOf(word, unmeasured)
+      }
+      if (nextWidth > max) {
+        const broken = breakWord(word, max, unmeasured)
+        for (let i = 0; i < broken.length - 1; i++) {
+          lines.push({ pieces: broken[i], width: widthOf(broken[i], unmeasured) })
         }
+        line = broken[broken.length - 1]
+        width = widthOf(line, unmeasured)
+      } else {
+        if (line.length > 0 && separator) line.push(separator)
+        for (const piece of word) line.push(piece)
+        width = nextWidth
       }
       pendingSpace = space
     }

@@ -3,7 +3,8 @@ import { createDocumentRevision } from './DocumentRevision'
 import { assertRevisionInvariants, captureRevisionGuard, checkRevisionIsolation, collectAllOccurrenceIds } from './invariants'
 import { findAtOffset, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
 import { VNextDocumentStore } from './VNextDocumentStore'
-import { deserializeVNextRevision, PersistenceCorruptionError } from './VNextPersistence'
+import { deserializeVNextRevision, PersistenceCorruptionError, VNextDifferentialChunkStore } from './VNextPersistence'
+import { VNextSyntaxBackend } from './VNextSyntaxBackend'
 
 function preorderSignature(rev: ReturnType<typeof createDocumentRevision>): string[] {
   const out: string[] = []
@@ -12,6 +13,105 @@ function preorderSignature(rev: ReturnType<typeof createDocumentRevision>): stri
 }
 
 describe('Phase 3 — Vertical Slice: Conservative Repair, Persistence & Combined Cost', () => {
+  it('converges across crossed tags and reuses the syntax and pairing through undo and redo', () => {
+    const line = '[b][i]xyz[/b][/i]\n'
+    const source = line.repeat(1000)
+    const backend = VNextSyntaxBackend.open(source)
+    const location = 500 * line.length
+    const range = { start: location + 3, end: location + 4 }
+    const initial = backend.tagBalanceDiagnostics(range)
+    const result = backend.applyEdit({ start: location + 4, end: location + 5, insertedText: 'u' })
+    if (!result.ok) throw result.error
+    expect(result.delta?.repairScope).toBe('local-chunk')
+    expect(preorderSignature(backend.store.current))
+      .toEqual(preorderSignature(createDocumentRevision(source.slice(0, location + 4) + 'u' + source.slice(location + 5))))
+    const changed = backend.tagBalanceDiagnostics(range)
+    expect(changed[0].code).toBe('unclosed-tag')
+    backend.undo()
+    expect(backend.tagBalanceDiagnostics(range)).toEqual(initial)
+    backend.redo()
+    expect(backend.tagBalanceDiagnostics(range)).toEqual(changed)
+    assertRevisionInvariants(backend.store.current)
+  })
+
+  it('preserves pending closes when a later tag can observe the changed state', () => {
+    const line = '[b][i]xyz[/b][/i]\n'
+    const source = line.repeat(50) + '[/u]\n' + line.repeat(50)
+    const at = 25 * line.length + 4
+    const backend = VNextSyntaxBackend.open(source)
+    expect(backend.applyEdit({ start: at, end: at + 1, insertedText: 'u' }).ok).toBe(true)
+    expect(preorderSignature(backend.store.current)).toEqual(preorderSignature(createDocumentRevision(
+      source.slice(0, at) + 'u' + source.slice(at + 1),
+    )))
+  })
+
+  it('repairs a balanced paragraph without reparsing the crossed lines around it', () => {
+    const crossed = '[b][i]xyz[/b][/i]\n'.repeat(500)
+    const paragraph = '[b]uno[/b]\n'
+    const source = crossed + paragraph + crossed
+    const backend = VNextSyntaxBackend.open(source)
+    const diagnostics = backend.tagBalanceDiagnostics({ start: 0, end: source.length })
+    const at = crossed.length + 1
+    const outcome = backend.applyEdit({ start: at, end: at + 1, insertedText: 'B' })
+    if (!outcome.ok) throw outcome.error
+    expect(outcome.delta?.repairScope).toBe('local-chunk')
+    expect(backend.store.current.deltaFromParent?.tagBalanceUnchanged).toBe(true)
+    expect(preorderSignature(backend.store.current))
+      .toEqual(preorderSignature(createDocumentRevision(crossed + '[B]uno[/b]\n' + crossed)))
+    expect(backend.tagBalanceDiagnostics({ start: 0, end: source.length })).toEqual(diagnostics)
+    assertRevisionInvariants(backend.store.current)
+  })
+
+  it('keeps the full fallback when changing a crossed tag or its global osu! pairing', () => {
+    const source = '[b][i]xyz[/b][/i]\n'.repeat(100)
+    for (const pairing of ['quasar', 'osu'] as const) {
+      const dialectConfig = { dialect: 'osu' as const, pairing, strictMode: false, tagRegistryVersion: 1 }
+      const backend = VNextSyntaxBackend.open(source, dialectConfig)
+      const edit = { start: 4, end: 5, insertedText: 'u' }
+      const outcome = backend.applyEdit(edit)
+      if (!outcome.ok) throw outcome.error
+      expect(outcome.delta?.repairScope).toBe('full-document')
+      expect(preorderSignature(backend.store.current)).toEqual(preorderSignature(createDocumentRevision(
+        source.slice(0, edit.start) + edit.insertedText + source.slice(edit.end), dialectConfig,
+      )))
+    }
+  })
+
+  it('keeps batch ordering at a shared UTF-16 offset and undoes the result atomically', () => {
+    const source = 'a😀z' + 'q'.repeat(4096)
+    const backend = VNextSyntaxBackend.open(source)
+    const outcome = backend.applyEdits([
+      { start: 1, end: 1, insertedText: '[b]' },
+      { start: 1, end: 1, insertedText: '!' },
+      { start: 1, end: 3, insertedText: '🥳' },
+      { start: 3, end: 3, insertedText: '[/b]' },
+    ])
+    expect(outcome.ok).toBe(true)
+    const expected = 'a[b]!🥳[/b]' + source.slice(3)
+    expect(backend.current.sliceSource(0, expected.length)).toBe(expected)
+    assertRevisionInvariants(backend.store.current)
+    expect(backend.undo()?.sliceSource(0, source.length)).toBe(source)
+  })
+
+  it('reopens differential snapshots with stable occurrence IDs and a fresh undo history', () => {
+    const backend = VNextSyntaxBackend.open('[box=Title]hello[/box]')
+    expect(backend.applyEdits([
+      { start: 11, end: 11, insertedText: '[b]' },
+      { start: 16, end: 16, insertedText: '[/b]' },
+    ]).ok).toBe(true)
+    const saved = backend.store.current
+    const archive = new VNextDifferentialChunkStore()
+    archive.saveDifferential('doc', saved)
+    const source = saved.source.slice(0, saved.source.utf16Length)
+    const reopened = VNextSyntaxBackend.reopenDifferential(archive, 'doc', source)
+    expect(collectAllOccurrenceIds(reopened.store.current.syntax)).toEqual(collectAllOccurrenceIds(saved.syntax))
+    expect(reopened.current.revisionId).not.toBe(saved.id)
+    expect(reopened.canUndo).toBe(false)
+    expect(reopened.renderHtml()).toBe(backend.renderHtml())
+    expect(reopened.applyEdit({ start: 14, end: 14, insertedText: '¡' }).ok).toBe(true)
+    expect(reopened.undo()?.sliceSource(0, source.length)).toBe(source)
+  })
+
   it.each(['quasar', 'osu'] as const)('matches a fresh parse after a %s batch and undoes it atomically', pairing => {
     const dialect = { dialect: 'miliastry' as const, pairing, strictMode: false, tagRegistryVersion: 1 }
     const store = VNextDocumentStore.open('abc', dialect)

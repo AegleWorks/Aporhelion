@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import { VNextDiagnosticsOverlay } from './VNextDiagnostics'
 import { VNextDocumentStore } from './VNextDocumentStore'
+import { VNextSyntaxBackend } from './VNextSyntaxBackend'
+import { TagBalanceIndex } from './TagBalanceDiagnostics'
 import {
   applyEditPlanToRevision,
   applyUtf16EditsToString,
@@ -342,6 +344,91 @@ describe('VNextTransforms (Optimizer, Repair, Formatter)', () => {
 // ─── 4. VNextFixes (Code Fixes, Batch Fixer, Refactorings & Lightbulb Host) ─
 
 describe('VNextFixes & VNextLightbulbHost over VNextDiagnostics', () => {
+  it('shares tag pairings through fast-prose edits and projects positions from the current tree', () => {
+    const probe = '[b][i]abc[/b][/i]\n'
+    const backend = VNextSyntaxBackend.open(probe.repeat(200))
+    const build = vi.spyOn(TagBalanceIndex, 'fromRevision')
+    const all = () => ({ start: 0, end: backend.current.utf16Length })
+    const initial = backend.tagBalanceDiagnostics(all())
+    const first = 20 * probe.length + 7
+    const distant = 120 * probe.length + 7
+    try {
+      for (const edit of [
+        { start: first, end: first + 1, insertedText: 'ñ' },
+        { start: first, end: first, insertedText: 'x' },
+        { start: first + 1, end: first + 1, insertedText: 'y' },
+        { start: first, end: first + 2, insertedText: '' },
+        { start: first, end: first, insertedText: 'a' },
+        { start: distant, end: distant, insertedText: 'z' },
+        { start: distant + 1, end: distant + 2, insertedText: '' },
+      ]) {
+        const result = backend.applyEdit(edit)
+        if (!result.ok) throw result.error
+        expect(result.delta?.repairScope).toBe('fast-prose')
+        const expected = new VNextDiagnosticsOverlay().analyze(backend.store.current).diagnostics
+          .filter(d => d.code === 'crossed-tags' || d.code === 'unclosed-tag')
+        expect(backend.tagBalanceDiagnostics(all())).toEqual(expected)
+        expect(backend.tagBalanceDiagnostics({ start: distant, end: distant + 20 }))
+          .toEqual(expected.filter(d => d.start < distant + 20 && d.end > distant))
+        expect(expected.map(d => d.occurrenceId)).toEqual(initial.map(d => d.occurrenceId))
+      }
+      expect(build).toHaveBeenCalledTimes(1)
+      expect(backend.applyEdit({ start: 0, end: 3, insertedText: '[u]' }).ok).toBe(true)
+      backend.tagBalanceDiagnostics(all())
+      expect(build).toHaveBeenCalledTimes(2)
+    } finally {
+      build.mockRestore()
+    }
+  })
+
+  it('queries exact tag diagnostics by opener range across chunks and revisions', () => {
+    const crossing = '[u][i][b][i]a[/b][/i]z[/u][/i]'
+    const source = crossing + '\n[b]solo\n' + 'text\n'.repeat(1000)
+    const backend = VNextSyntaxBackend.open(source)
+    const overlay = new VNextDiagnosticsOverlay()
+    const compareRanges = () => {
+      const expected = overlay.analyze(backend.store.current).diagnostics
+        .filter(d => d.code === 'crossed-tags' || d.code === 'unclosed-tag')
+      for (let start = 0; start < crossing.length + 10; start++) {
+        const end = start + 2
+        expect(backend.tagBalanceDiagnostics({ start, end }))
+          .toEqual(expected.filter(d => d.start < end && d.end > start))
+      }
+      expect(backend.store.diagnostics().diagnostics.filter(d => d.code === 'crossed-tags' || d.code === 'unclosed-tag'))
+        .toEqual(expected)
+    }
+    compareRanges()
+    const read = vi.spyOn(backend.store.current.source, 'slice')
+    expect(backend.tagBalanceDiagnostics({ start: 3, end: 4 })[0].related?.[0].start).toBe(26)
+    expect(backend.tagBalanceDiagnostics({ start: 6, end: 6 })).toEqual([])
+    expect(read).not.toHaveBeenCalled()
+    read.mockRestore()
+    expect(backend.applyEdit({ start: 0, end: 0, insertedText: 'x' }).ok).toBe(true)
+    compareRanges()
+    backend.undo()
+    compareRanges()
+  })
+
+  it('pairs nested crossed openers in preorder even when their ends go backwards', () => {
+    const rev = makeRev('[u][i][b][i]a[/b][/i]z[/u][/i]', 'miliastry')
+    const { diagnostics } = new VNextDiagnosticsOverlay().analyze(rev)
+    expect(diagnostics.filter(d => d.code === 'crossed-tags').map(d => [d.start, d.related?.[0]?.start]))
+      .toEqual([[3, 26], [9, 17]])
+  })
+
+  it('reads a shared full source only when an action preview is opened', () => {
+    const rev = makeRev('[b]a[/b][b]b[/b]' + 'x'.repeat(4096), 'miliastry')
+    const read = vi.spyOn(rev.source, 'slice')
+    const actions = new VNextLightbulbHost().query({ revision: rev, offset: 3, diagnostics: [] })
+    const fullReads = () => read.mock.calls.filter(([a, b]) => a === 0 && b === rev.source.utf16Length)
+    expect(fullReads()).toHaveLength(0)
+    const combine = actions.find(a => a.title === 'Combine adjacent bold sections')!
+    const unwrap = actions.find(a => a.title === 'Unwrap enclosing BBCode tag')!
+    expect(combine.preview.startsWith('[b]ab[/b]')).toBe(true)
+    expect(unwrap.preview.startsWith('a[b]b[/b]')).toBe(true)
+    expect(fullReads()).toHaveLength(1)
+  })
+
   it('applies all automatic fixes across real VNextDiagnosticsOverlay findings in one batch', () => {
     const rev = makeRev('[strike]old[/strike] [b][/b] [color=#$accent]tok[/color] [size=999]big[/size] [b][b]dup[/b][/b]', 'miliastry')
     const overlay = new VNextDiagnosticsOverlay()

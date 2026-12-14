@@ -268,6 +268,10 @@ export interface RevisionDelta {
   readonly targetRevisionId: RevisionId
   readonly editKind: RevisionEditKind
   readonly repairScope?: RepairScope
+  /** The repaired region contributed no openers or discarded closers to tag-balance diagnostics. */
+  readonly tagBalanceUnchanged?: true
+  /** Equal-width parser splice bounded by root-level restart fences. */
+  readonly tagBalanceWindow?: Utf16Span & { readonly noClosers: readonly string[] }
   readonly utf16Edits: readonly Utf16Edit[]
   readonly replacedChunkIds: readonly ChunkId[]
   readonly insertedChunkIds: readonly ChunkId[]

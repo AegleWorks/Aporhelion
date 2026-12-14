@@ -233,6 +233,9 @@ describe('Quasar vNext — native bidirectional BBCode ↔ HTML node mapping', (
     const imagemaps = backend.findNodesByKind(new Set(['imagemap']))
     expect(imagemaps).toHaveLength(1)
     expect(source.slice(imagemaps[0].start, imagemaps[0].end)).toMatch(/^\[imagemap\][\s\S]*\[\/imagemap\]$/)
+    expect(backend.findNodesByKind(new Set(['imagemap', 'box'])).map((node) => node.kind)).toEqual(['box', 'imagemap'])
+    expect(backend.findNodesByKind(new Set(['imagemap', 'bold'])).map((node) => node.kind)).toEqual(['bold', 'imagemap'])
+    expect(backend.findNodesByKind(new Set(['quote']))).toEqual([])
 
     backend.dispose()
   })

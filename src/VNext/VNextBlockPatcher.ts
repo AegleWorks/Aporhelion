@@ -15,8 +15,8 @@
 import type { BackendRevisionDelta } from './backendContract'
 import type { OccurrenceId, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
-import { findEnclosingRenderedOccurrenceId, walkTopLevel } from './SyntaxCursor'
-import type { VNextChildBranch } from './SyntaxSnapshot'
+import { findByOccurrenceId, findEnclosingRenderedOccurrenceId, walkTopLevel } from './SyntaxCursor'
+import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
 import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
 
 export interface VNextPatchStats {
@@ -286,7 +286,9 @@ export function patchVNextBlocksInto(
   // independently of occurrence IDs, then refresh the IDs on adoption.
   const signature = (html: string) => html.replace(/ data-(?:occ-id|node-id|bb-leaf)="\d+"/g, '')
   const unusedByHtml = new Map<string, MountedBlockEntry[]>()
-  for (const old of prevState.blocks) {
+  // Reverse indexing lets pop() adopt the earliest matching wrapper first.
+  for (let i = prevState.blocks.length - 1; i >= 0; i--) {
+    const old = prevState.blocks[i]
     if (reservedKeys.has(old.key)) continue
     const key = signature(old.html)
     const q = unusedByHtml.get(key) ?? []
@@ -327,15 +329,7 @@ export function patchVNextBlocksInto(
       nextByKey.set(b.key, existing)
     } else {
       // Front 5: Check if an identical mounted block was moved (Drag & Drop) -> adopt its live DOM element!
-      const candidates = unusedByHtml.get(signature(nextHtml))
-      let adopted: MountedBlockEntry | undefined
-      while (candidates && candidates.length > 0) {
-        const cand = candidates.shift()!
-        if (!retainedElements.has(cand.element)) {
-          adopted = cand
-          break
-        }
-      }
+      const adopted = unusedByHtml.get(signature(nextHtml))?.pop()
       if (adopted) {
         retainedElements.add(adopted.element)
         if (adopted.html !== nextHtml) domMutations += morphChildrenInPlace(adopted.element, nextHtml)
@@ -412,54 +406,295 @@ function samePrefix(before: VNextChildBranch, after: VNextChildBranch, end: numb
   return true
 }
 
+function commonEdgeNodes(
+  a: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk,
+  b: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk,
+  posA: number,
+  posB: number,
+  prevRev: VNextDocumentRevision,
+  nextRev: VNextDocumentRevision,
+  fromEnd: boolean,
+): number {
+  if (a === b) return a.utf16Width
+  if (a.kind === 'branch' && b.kind === 'branch') {
+    let iA = fromEnd ? a.children.length - 1 : 0
+    let iB = fromEnd ? b.children.length - 1 : 0
+    let matched = 0
+    const step = fromEnd ? -1 : 1
+    while (iA >= 0 && iB >= 0 && iA < a.children.length && iB < b.children.length) {
+      const ca = a.children[iA]
+      const cb = b.children[iB]
+      if (ca === cb) {
+        matched += ca.utf16Width
+        iA += step
+        iB += step
+      } else {
+        matched += commonEdgeNodes(ca, cb, posA + step * matched, posB + step * matched, prevRev, nextRev, fromEnd)
+        break
+      }
+    }
+    return matched
+  }
+  if (
+    a.kind === 'container' &&
+    b.kind === 'container' &&
+    a.occurrenceId === b.occurrenceId &&
+    a.kindId === b.kindId &&
+    a.leading === b.leading &&
+    a.trailing === b.trailing
+  ) {
+    const shell = fromEnd ? a.trailing : a.leading
+    const sA = fromEnd ? posA - shell : posA
+    const sB = fromEnd ? posB - shell : posB
+    if (prevRev.source.slice(sA, sA + shell) === nextRev.source.slice(sB, sB + shell)) {
+      const bodyMatched = commonEdgeNodes(a.body, b.body, fromEnd ? posA - shell : posA + shell, fromEnd ? posB - shell : posB + shell, prevRev, nextRev, fromEnd)
+      if (bodyMatched === a.body.utf16Width && a.body.utf16Width === b.body.utf16Width) {
+        const other = fromEnd ? a.leading : a.trailing
+        const oA = fromEnd ? posA - a.utf16Width : posA + a.utf16Width - other
+        const oB = fromEnd ? posB - b.utf16Width : posB + b.utf16Width - other
+        if (prevRev.source.slice(oA, oA + other) === nextRev.source.slice(oB, oB + other)) {
+          return a.utf16Width
+        }
+      }
+      return shell + bodyMatched
+    }
+    return 0
+  }
+  if (a.kind === 'chunk' && b.kind === 'chunk') {
+    const baseA = fromEnd ? posA - a.utf16Width : posA
+    const baseB = fromEnd ? posB - b.utf16Width : posB
+    let rA = fromEnd ? a.rootCount - 1 : 0
+    let rB = fromEnd ? b.rootCount - 1 : 0
+    const step = fromEnd ? -1 : 1
+    let matched = 0
+    while (rA >= 0 && rB >= 0 && rA < a.rootCount && rB < b.rootCount) {
+      const sA = a.rootSlot(rA)
+      const sB = b.rootSlot(rB)
+      const startA = a.startDelta(sA)
+      const endA = startA + a.width(sA)
+      const startB = b.startDelta(sB)
+      const endB = startB + b.width(sB)
+      const edgeMatch = fromEnd
+        ? a.utf16Width - endA === b.utf16Width - endB
+        : startA === startB
+      if (
+        !edgeMatch ||
+        endA - startA !== endB - startB ||
+        a.occurrenceId(sA) !== b.occurrenceId(sB) ||
+        a.kindId(sA) !== b.kindId(sB) ||
+        prevRev.source.slice(baseA + startA, baseA + endA) !== nextRev.source.slice(baseB + startB, baseB + endB)
+      ) {
+        break
+      }
+      matched = fromEnd ? a.utf16Width - startA : endA
+      rA += step
+      rB += step
+    }
+    return matched
+  }
+  return 0
+}
+
+const SAFE_SPLICE_ANCHOR_KINDS = new Set([
+  'box', 'boxw', 'spoilerbox', 'quote', 'notice', 'wnotice', 'code',
+  'center', 'right', 'left', 'align', 'heading', 'list', 'tables',
+  'gallery', 'columns', 'separator', 'scroll', 'container',
+])
+
 /**
- * Delta-driven fast-prose DOM patcher (zero `<div data-vnext-block>` wrappers,
- * zero full-document HTML render, zero full-document DOM morph).
+ * Splices only the top-level DOM nodes between two unchanged direct-child block
+ * anchors when a paste, undo/redo, or structural edit inserts/deletes root-level
+ * blocks — avoiding a full-document/window `renderHtml` + `morphHTML`.
+ */
+function trySpliceTopLevelRange(
+  container: HTMLElement,
+  prevRev: VNextDocumentRevision,
+  nextRev: VNextDocumentRevision,
+  prefix: number,
+  suffix: number,
+  renderOptions: VNextRenderOptions,
+): boolean {
+  if (prefix <= 0 || suffix <= 0) return false
+  const prevLen = prevRev.source.utf16Length
+  const nextLen = nextRev.source.utf16Length
+  let beforeProbe = prefix - 1
+  while (beforeProbe > 0 && /\s/.test(prevRev.source.slice(beforeProbe, beforeProbe + 1))) beforeProbe--
+  let afterProbe = prevLen - suffix
+  while (afterProbe < prevLen - 1 && /\s/.test(prevRev.source.slice(afterProbe, afterProbe + 1))) afterProbe++
+  const beforeOcc = findEnclosingRenderedOccurrenceId(prevRev.syntax, beforeProbe, false)
+  const afterOcc = findEnclosingRenderedOccurrenceId(prevRev.syntax, afterProbe, false)
+  if (beforeOcc === null || afterOcc === null || beforeOcc === afterOcc) return false
+
+  const prevBefore = findByOccurrenceId(prevRev.syntax, beforeOcc).cursor
+  const prevAfter = findByOccurrenceId(prevRev.syntax, afterOcc).cursor
+  if (
+    !prevBefore || !prevAfter ||
+    !SAFE_SPLICE_ANCHOR_KINDS.has(prevBefore.kindName) ||
+    !SAFE_SPLICE_ANCHOR_KINDS.has(prevAfter.kindName) ||
+    prevBefore.utf16End > prefix ||
+    prevAfter.utf16Start < prevLen - suffix ||
+    prevBefore.utf16End > prevAfter.utf16Start
+  ) {
+    return false
+  }
+
+  const beforeEl = container.querySelector(`[data-node-id="${beforeOcc}"]`)
+  const afterEl = container.querySelector(`[data-node-id="${afterOcc}"]`)
+  if (!beforeEl || !afterEl || beforeEl.parentElement !== container || afterEl.parentElement !== container) {
+    return false
+  }
+
+  const sliceStart = prevBefore.utf16End
+  const sliceEnd = nextLen - (prevLen - prevAfter.utf16Start)
+  if (sliceEnd < sliceStart) return false
+
+  const sliceHtml = sliceEnd > sliceStart
+    ? renderVNextDocumentHtml(nextRev.syntax, nextRev.source, {
+        ...renderOptions,
+        revision: nextRev,
+        emitOccurrenceIds: true,
+        emitNodeIds: true,
+        windowRange: { start: sliceStart, end: sliceEnd },
+      })
+    : ''
+
+  const tpl = container.ownerDocument.createElement('template')
+  tpl.innerHTML = sliceHtml
+
+  // Remove old nodes strictly between beforeEl and afterEl, then insert new ones
+  let node = beforeEl.nextSibling
+  while (node && node !== afterEl) {
+    const next = node.nextSibling
+    container.removeChild(node)
+    node = next
+  }
+  container.insertBefore(tpl.content, afterEl)
+  return true
+}
+
+/**
+ * Multi-revision persistent-tree diff in O(log N): finds the single existing
+ * rendered `OccurrenceId` that strictly encloses all changes between `prevRev`
+ * and `nextRev` while proving every byte before and after it is identical.
+ * Returns `null` if changes span multiple top-level siblings or root bare text.
+ */
+function findSingleEnclosingPatchedTarget(
+  prevRev: VNextDocumentRevision,
+  nextRev: VNextDocumentRevision,
+  prefix: number,
+  suffix: number,
+  container: HTMLElement,
+): { targetEl: Element; renderOccId: OccurrenceId } | null {
+  const prevLen = prevRev.source.utf16Length
+  const nextLen = nextRev.source.utf16Length
+  const dirtyStart = prefix
+  let candidate: OccurrenceId | null = findEnclosingRenderedOccurrenceId(nextRev.syntax, dirtyStart)
+  while (candidate !== null) {
+    const nextCursor = findByOccurrenceId(nextRev.syntax, candidate).cursor
+    if (!nextCursor) return null
+    const coversNext = nextCursor.utf16Start <= prefix && nextLen - nextCursor.utf16End <= suffix
+    if (coversNext) {
+      let prevOccId: OccurrenceId | null = candidate
+      let prevCursor = findByOccurrenceId(prevRev.syntax, candidate).cursor
+      // Structural local-chunk repairs can allocate a fresh OccurrenceId for the
+      // rebuilt enclosing element while leaving its outer boundaries identical.
+      if (!prevCursor) {
+        prevOccId = findEnclosingRenderedOccurrenceId(prevRev.syntax, nextCursor.utf16Start)
+        prevCursor = prevOccId !== null ? findByOccurrenceId(prevRev.syntax, prevOccId).cursor : null
+      }
+      if (
+        prevOccId !== null &&
+        prevCursor &&
+        prevCursor.utf16Start === nextCursor.utf16Start &&
+        prevCursor.utf16Start <= prefix &&
+        prevLen - prevCursor.utf16End <= suffix
+      ) {
+        const cached = lastProseTarget.get(container)
+        const el = cached?.getAttribute('data-node-id') === String(prevOccId) && container.contains(cached)
+          ? cached
+          : container.querySelector(`[data-node-id="${prevOccId}"]`)
+        if (el) return { targetEl: el, renderOccId: candidate }
+      }
+    }
+    // Walk up to the enclosing rendered ancestor (e.g. multi-sibling edit inside a [box]/[quote])
+    if (nextCursor.utf16Start === 0 && nextCursor.utf16End === nextLen) return null
+    const parentOcc = nextCursor.utf16Start > 0
+      ? findEnclosingRenderedOccurrenceId(nextRev.syntax, nextCursor.utf16Start - 1, false)
+      : null
+    if (parentOcc === null || parentOcc === candidate) return null
+    candidate = parentOcc
+  }
+  return null
+}
+
+/**
+ * Delta-driven fast-prose & multi-revision surgical DOM patcher (zero
+ * `<div data-vnext-block>` wrappers, zero full-document HTML render, zero
+ * full-document DOM morph).
  *
- * When `delta.repairScope === 'fast-prose'`, vNext preserved every `OccurrenceId`
- * and only mutated a text leaf without changing any structural tag or newline-eating
- * boundary. We locate the single enclosing `[data-node-id="${occId}"]` in O(log N),
- * render ONLY that subtree via `onlyOccurrenceId`, and morph ONLY that element
- * in-place — preserving `<details open>`, `.js-spoilerbox--open`, `<audio>`, `<img>`,
- * scroll position, and active selection outside the edited node.
+ * Handles both single-edit `fast-prose` deltas and multi-revision coalesced
+ * bursts / paste / undo-redo / inline structural edits by diffing the
+ * immutable persistent syntax trees (`prevRev` vs `rev`) in O(log N).
  *
- * Returns `true` when the fast patch succeeded, or `false` to fall back cleanly to
- * a full render (e.g. root-level bare text or structural edits).
+ * Returns `true` when the surgical patch succeeded, or `false` to fall back
+ * cleanly to a full render (e.g. root-level bare text or multi-sibling edits).
  */
 export function tryPatchVNextFastProse(
   container: HTMLElement,
   rev: VNextDocumentRevision,
   delta: BackendRevisionDelta | null | undefined,
   renderOptions: VNextRenderOptions = {},
-  previousPrefix?: VNextChildBranch,
+  previous?: VNextDocumentRevision | VNextChildBranch,
 ): boolean {
   if (container.childNodes.length === 0) return false
   const win = renderOptions.windowRange
+  const prevRev = previous && 'syntax' in previous ? previous : undefined
+  const previousPrefix = prevRev ? prevRev.syntax.root.body : (previous as VNextChildBranch | undefined)
   // Coalesced frames can span several revisions. Shared immutable branches
   // prove the entire mounted prefix is unchanged even without a direct delta.
   if (win?.start === 0 && win.end > 0 && previousPrefix &&
       samePrefix(previousPrefix, rev.syntax.root.body, win.end)) return true
-  if (delta?.repairScope !== 'fast-prose' || delta.utf16Edits.length !== 1) return false
-  const edit = delta.utf16Edits[0]
-  const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
-  if (occId === null) return false
 
-  const cached = lastProseTarget.get(container)
-  const targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
-    ? cached
-    : container.querySelector(`[data-node-id="${occId}"]`)
-  if (!targetEl) {
-    // The mounted prefix is unchanged by a prose edit beyond it. A block
-    // straddling the cutoff still has a target and is patched below.
-    return !!win && edit.start >= win.end && win.start === 0
+  let targetEl: Element | null = null
+  let renderOccId: OccurrenceId | null = null
+  if (delta?.repairScope === 'fast-prose' && delta.utf16Edits.length === 1) {
+    const edit = delta.utf16Edits[0]
+    const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
+    if (occId === null) return false
+    const cached = lastProseTarget.get(container)
+    targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
+      ? cached
+      : container.querySelector(`[data-node-id="${occId}"]`)
+    if (!targetEl) {
+      return !!win && edit.start >= win.end && win.start === 0
+    }
+    renderOccId = occId
+  } else if (prevRev) {
+    const prevLen = prevRev.source.utf16Length
+    const nextLen = rev.source.utf16Length
+    const prefix = commonEdgeNodes(prevRev.syntax.root.body, rev.syntax.root.body, 0, 0, prevRev, rev, false)
+    if (win?.start === 0 && win.end > 0 && prefix >= win.end) return true
+    let suffix = commonEdgeNodes(prevRev.syntax.root.body, rev.syntax.root.body, prevLen, nextLen, prevRev, rev, true)
+    const maxCommon = Math.min(prevLen, nextLen)
+    if (prefix + suffix > maxCommon) suffix = maxCommon - prefix
+    if (prefix === prevLen && prefix === nextLen) return true
+    const matched = findSingleEnclosingPatchedTarget(prevRev, rev, prefix, suffix, container)
+    if (matched === null) {
+      return trySpliceTopLevelRange(container, prevRev, rev, prefix, suffix, renderOptions)
+    }
+    targetEl = matched.targetEl
+    renderOccId = matched.renderOccId
+  } else {
+    return false
   }
+  if (!targetEl || renderOccId === null) return false
 
   const subtreeHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
     ...renderOptions,
     revision: rev,
     emitOccurrenceIds: true,
     emitNodeIds: true,
-    onlyOccurrenceId: occId,
+    onlyOccurrenceId: renderOccId,
   })
   if (!subtreeHtml) return false
 

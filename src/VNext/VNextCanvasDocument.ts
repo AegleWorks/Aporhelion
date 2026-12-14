@@ -115,8 +115,7 @@ export class OwnedVNextCanvasHost implements VNextCanvasHost {
   /** Incrementally syncs an external text update as one minimal edit. */
   sync(nextSource: string): boolean {
     const rev = this._store.current
-    const cur = rev.source.slice(0, rev.source.utf16Length)
-    const delta = computeUtf16Delta(cur, nextSource)
+    const delta = computeUtf16Delta(rev.source.reader, nextSource)
     if (delta.length === 0) return false
     const plan = createEditPlan(rev, delta, { label: 'External sync', origin: 'sync' })
     const res = this._history.applyPlan(plan)
@@ -160,9 +159,7 @@ function buildBackendDelta(
       bytesAllocated: d.bytesAllocated,
     }
   }
-  const prevSrc = prev.source.slice(0, prev.source.utf16Length)
-  const nextSrc = next.source.slice(0, next.source.utf16Length)
-  const edits = computeUtf16Delta(prevSrc, nextSrc)
+  const edits = computeUtf16Delta(prev.source.reader, next.source.reader)
   if (edits.length === 0) return null
   return {
     baseRevisionId: prev.id,

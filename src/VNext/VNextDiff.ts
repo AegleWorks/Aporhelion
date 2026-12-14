@@ -22,6 +22,7 @@ import type {
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
 import { getVNextRootView, type VNextNodeView } from './VNextCommands'
+import { extractSourceAttrText } from './SyntaxCursor'
 
 // ─── Diff Operation Types ────────────────────────────────────────────────────
 
@@ -101,6 +102,8 @@ function materializeBranchItem(
   }
 }
 
+const noChildren = (): VNextNodeView[] => []
+
 function makeChunkView(
   snapshot: VNextSyntaxSnapshot,
   chunk: VNextSyntaxChunk,
@@ -111,6 +114,7 @@ function makeChunkView(
   const w = chunk.width(slot)
   const l = chunk.leading(slot)
   const t = chunk.trailing(slot)
+  const end = slot + chunk.subtreeSize(slot)
   return {
     kindName: snapshot.kinds[chunk.kindId(slot)],
     occurrenceId: chunk.occurrenceId(slot),
@@ -122,21 +126,11 @@ function makeChunkView(
     innerEnd: s + w - t,
     flags: chunk.flags(slot),
     isContainer: false,
-    attrText: (source?: SourceSnapshot) => {
-      const stored = chunk.attrText(slot)
-      if (stored !== undefined) return stored
-      if (!source || l < 4) return undefined
-      const open = source.slice(s, s + l)
-      if (!open.endsWith(']')) return undefined
-      const eq = open.indexOf('=')
-      return eq >= 2 ? open.slice(eq, open.length - 1) : undefined
-    },
-    children: () => {
-      const sz = chunk.subtreeSize(slot)
-      if (sz <= 1) return []
+    attrText: (source?: SourceSnapshot) =>
+      chunk.attrText(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
+    children: end === slot + 1 ? noChildren : () => {
       const out: VNextNodeView[] = []
       let c = slot + 1
-      const end = slot + sz
       while (c < end) {
         out.push(makeChunkView(snapshot, chunk, c, chunkBase))
         c += chunk.subtreeSize(c)
@@ -166,14 +160,8 @@ function makeContainerView(
     innerEnd: e - t,
     flags: container.flagsMask,
     isContainer: true,
-    attrText: (source?: SourceSnapshot) => {
-      if (container.attrText !== undefined) return container.attrText
-      if (!source || l < 4) return undefined
-      const open = source.slice(s, s + l)
-      if (!open.endsWith(']')) return undefined
-      const eq = open.indexOf('=')
-      return eq >= 2 ? open.slice(eq, open.length - 1) : undefined
-    },
+    attrText: (source?: SourceSnapshot) =>
+      container.attrText ?? (source ? extractSourceAttrText(source, s, l) : undefined),
     children: () => {
       const out: VNextNodeView[] = []
       materializeBranchItem(snapshot, container.body, s + l, out)
@@ -340,36 +328,26 @@ export class VNextTreeDiffer {
     stats: VNextDiffStats,
     indexBase: number,
   ): void {
-    const oldByOcc = new Map<OccurrenceId, VNextNodeView>()
-    const oldIndexByOcc = new Map<OccurrenceId, number>()
-    for (let i = 0; i < oldChildren.length; i++) {
-      const c = oldChildren[i]
-      oldByOcc.set(c.occurrenceId, c)
-      oldIndexByOcc.set(c.occurrenceId, indexBase + i)
-    }
-
-    const deletedByOcc = new Map<OccurrenceId, VNextNodeView>()
-    const unmatchedNew: { node: VNextNodeView; newIdx: number }[] = []
+    const matched = new Uint8Array(oldChildren.length)
+    const unmatchedNew: number[] = []
 
     if (shareOccurrenceLineage) {
-      const newOccSet = new Set<OccurrenceId>()
-      for (let i = 0; i < newChildren.length; i++) newOccSet.add(newChildren[i].occurrenceId)
-      for (const [occId, node] of oldByOcc) {
-        if (!newOccSet.has(occId)) deletedByOcc.set(occId, node)
-      }
+      const oldIndexByOcc = new Map<OccurrenceId, number>()
+      for (let i = 0; i < oldChildren.length; i++) oldIndexByOcc.set(oldChildren[i].occurrenceId, i)
 
       // 1. Match nodes that preserved their permanent OccurrenceId
       for (let i = 0; i < newChildren.length; i++) {
         const newChild = newChildren[i]
         const newIdx = indexBase + i
-        const oldChild = oldByOcc.get(newChild.occurrenceId)
-
-        if (!oldChild) {
-          unmatchedNew.push({ node: newChild, newIdx })
+        const oldPos = oldIndexByOcc.get(newChild.occurrenceId)
+        if (oldPos === undefined) {
+          unmatchedNew.push(i)
           continue
         }
 
-        const oldIdx = oldIndexByOcc.get(newChild.occurrenceId)!
+        const oldChild = oldChildren[oldPos]
+        const oldIdx = indexBase + oldPos
+        matched[oldPos] = 1
         const changed = this.nodeChanged(oldRev, newRev, oldChild, newChild)
 
         if (oldIdx !== newIdx) {
@@ -413,38 +391,49 @@ export class VNextTreeDiffer {
       }
     } else {
       // Independent documents (separate OccurrenceId allocators): pair strictly by content equivalence
-      for (const [occId, node] of oldByOcc) deletedByOcc.set(occId, node)
-      for (let i = 0; i < newChildren.length; i++) {
-        unmatchedNew.push({ node: newChildren[i], newIdx: indexBase + i })
-      }
+      for (let i = 0; i < newChildren.length; i++) unmatchedNew.push(i)
     }
 
     // 2. Pair unmatched inserts/deletes by content equivalence
-    const remainingDeletes = new Set<OccurrenceId>(deletedByOcc.keys())
+    const kindAndWidth = (node: VNextNodeView) => `${node.utf16End - node.utf16Start}:${node.kindName}`
+    let byKind: Map<string, Map<string, number[]>> | undefined
 
-    for (const { node: newChild, newIdx } of unmatchedNew) {
-      let matchedOld: VNextNodeView | null = null
-      let matchedOcc: OccurrenceId | null = null
-
-      // Prefer exact same-index equivalent match before searching other positions
-      for (const [delOcc, delNode] of deletedByOcc) {
-        if (remainingDeletes.has(delOcc) && this.nodesEquivalent(oldRev, newRev, delNode, newChild)) {
-          const delIdx = oldIndexByOcc.get(delOcc)!
-          if (delIdx === newIdx) {
-            matchedOld = delNode
-            matchedOcc = delOcc
-            break
-          }
-          if (!matchedOld) {
-            matchedOld = delNode
-            matchedOcc = delOcc
+    for (const newPos of unmatchedNew) {
+      const newChild = newChildren[newPos]
+      const newIdx = indexBase + newPos
+      const same = oldChildren[newPos]
+      const text = newRev.source.slice(newChild.utf16Start, newChild.utf16End)
+      const kind = kindAndWidth(newChild)
+      let oldPos: number | undefined
+      if (same && !matched[newPos] && kindAndWidth(same) === kind &&
+          oldRev.source.slice(same.utf16Start, same.utf16End) === text) {
+        oldPos = newPos
+      } else {
+        // Aligned documents only need the direct check. Index the fallback on demand.
+        if (!byKind) {
+          byKind = new Map()
+          for (let i = oldChildren.length - 1; i >= 0; i--) {
+            if (matched[i]) continue
+            const node = oldChildren[i]
+            const kind = kindAndWidth(node)
+            const text = oldRev.source.slice(node.utf16Start, node.utf16End)
+            let byText = byKind.get(kind)
+            if (!byText) byKind.set(kind, byText = new Map())
+            let bucket = byText.get(text)
+            if (!bucket) byText.set(text, bucket = [])
+            bucket.push(i)
           }
         }
+        const bucket = byKind.get(kind)?.get(text)
+        // Pop in document order, skipping entries already matched at their own index.
+        do oldPos = bucket?.pop()
+        while (oldPos !== undefined && matched[oldPos])
       }
 
-      if (matchedOld && matchedOcc !== null) {
-        remainingDeletes.delete(matchedOcc)
-        const oldIdx = oldIndexByOcc.get(matchedOcc)!
+      if (oldPos !== undefined) {
+        const matchedOld = oldChildren[oldPos]
+        matched[oldPos] = 1
+        const oldIdx = indexBase + oldPos
         const moved = oldIdx !== newIdx
         const kind: VNextDiffKind = moved ? 'move' : shareOccurrenceLineage ? 'update' : 'preserve'
         ops.push({
@@ -478,11 +467,13 @@ export class VNextTreeDiffer {
     }
 
     // 3. Emit remaining unmatched deletes
-    for (const delOcc of remainingDeletes) {
+    for (let i = 0; i < oldChildren.length; i++) {
+      if (matched[i]) continue
+      const node = oldChildren[i]
       ops.push({
         kind: 'delete',
-        node: deletedByOcc.get(delOcc)!,
-        oldIndex: oldIndexByOcc.get(delOcc),
+        node,
+        oldIndex: indexBase + i,
         parentOccurrenceId: parentOccId,
       })
       stats.deletes++
@@ -502,19 +493,6 @@ export class VNextTreeDiffer {
     const oldText = oldRev.source.slice(oldNode.utf16Start, oldNode.utf16End)
     const newText = newRev.source.slice(newNode.utf16Start, newNode.utf16End)
     return oldText !== newText
-  }
-
-  private nodesEquivalent(
-    oldRev: VNextDocumentRevision,
-    newRev: VNextDocumentRevision,
-    oldNode: VNextNodeView,
-    newNode: VNextNodeView,
-  ): boolean {
-    if (oldNode.kindName !== newNode.kindName) return false
-    if (oldNode.utf16End - oldNode.utf16Start !== newNode.utf16End - newNode.utf16Start) return false
-    const oldText = oldRev.source.slice(oldNode.utf16Start, oldNode.utf16End)
-    const newText = newRev.source.slice(newNode.utf16Start, newNode.utf16End)
-    return oldText === newText
   }
 }
 

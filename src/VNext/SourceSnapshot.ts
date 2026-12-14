@@ -5,6 +5,29 @@
 import { EditedText, type SourceReader } from '../Source/EditedText'
 import type { SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 
+/** Conservative negative proof without flattening a fragmented reader. */
+export function hasPhysicalCloser(source: SourceSnapshot, names: readonly string[], start: number): boolean {
+  return findPhysicalCloser(source, names, start, source.utf16Length) !== -1
+}
+
+export function findPhysicalCloser(source: SourceSnapshot, names: readonly string[], start: number, end: number): number {
+  const closer = new RegExp(`\\[/(?:${names.join('|')})\\]`, 'gi')
+  const { reader } = source
+  if (typeof reader === 'string' || reader.isMaterialized) {
+    closer.lastIndex = start
+    const match = closer.exec(end === reader.length ? reader.toString() : reader.slice(0, end))
+    return match?.index ?? -1
+  }
+  const overlap = Math.max(...names.map(name => name.length)) + 2
+  const step = 1 << 16
+  for (let at = start; at < end; at += step) {
+    closer.lastIndex = 0
+    const match = closer.exec(reader.slice(at, Math.min(end, at + step + overlap)))
+    if (match) return at + match.index
+  }
+  return -1
+}
+
 export class VNextSourceSnapshot implements SourceSnapshot {
   readonly utf16Length: Utf16Length
   readonly reader: SourceReader

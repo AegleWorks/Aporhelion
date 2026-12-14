@@ -14,7 +14,7 @@
  *
  * `suffixStart*` never cross `prefix`: the suffix is measured on what is left.
  */
-export function commonPrefixSuffix(a: string, b: string): { prefix: number; suffixStartA: number; suffixStartB: number } {
+export function commonPrefixSuffix(a: string, b: string, slidePureEditsLeft = false): { prefix: number; suffixStartA: number; suffixStartB: number } {
   const shared = a.length < b.length ? a.length : b.length
   let prefix = 0
   for (let block = 16384; block >= 32; block >>= 2) {
@@ -24,17 +24,18 @@ export function commonPrefixSuffix(a: string, b: string): { prefix: number; suff
 
   let endA = a.length
   let endB = b.length
+  const min = slidePureEditsLeft ? 0 : prefix
   for (let block = 16384; block >= 32; block >>= 2) {
-    while (endA - block >= prefix && endB - block >= prefix && a.slice(endA - block, endA) === b.slice(endB - block, endB)) {
+    while (endA - block >= min && endB - block >= min && a.slice(endA - block, endA) === b.slice(endB - block, endB)) {
       endA -= block
       endB -= block
     }
   }
-  while (endA > prefix && endB > prefix && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) {
+  while (endA > min && endB > min && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) {
     endA--
     endB--
   }
-  return { prefix, suffixStartA: endA, suffixStartB: endB }
+  return { prefix: Math.min(prefix, endA, endB), suffixStartA: endA, suffixStartB: endB }
 }
 
 export interface SurgicalEdit {

@@ -15,6 +15,7 @@ import type {
   Utf16Edit,
   Utf16Length,
   Utf16Offset,
+  Utf16Span,
 } from './contracts'
 
 /** Opaque, immutable revision handle exposed by any backend. */
@@ -106,6 +107,8 @@ export interface DocumentSyntaxBackend {
   renderHtml(options?: { readonly theme?: 'osu' | 'lyne' | 'miliastry'; readonly emitOccurrenceIds?: boolean; readonly emitNodeIds?: boolean }): string
   exportBBCode(): { readonly text: string; readonly passedThrough: boolean }
   diagnostics(): readonly BackendDiagnostic[]
+  /** Crossed and unclosed tags with an opener overlapping the half-open range. */
+  tagBalanceDiagnostics?(range: Utf16Span): readonly BackendDiagnostic[]
 
   // ── Configuration & Invalidation (without text edits) ──
   updateDialectConfig(next: DialectConfig): BackendSnapshotHandle

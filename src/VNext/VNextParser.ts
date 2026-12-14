@@ -279,6 +279,19 @@ export function isVNextLandmarkKind(kind: string): number {
   return id !== undefined ? VNEXT_KIND_IS_LANDMARK[id] : 0
 }
 
+/** A zero mask means the parser cannot exclude every queried kind by flags. */
+export function vNextKindPresenceMask(kinds: ReadonlySet<string>): number {
+  let mask = 0
+  for (const kind of kinds) {
+    const id = KIND_NAME_TO_ID.get(kind)
+    if (id === undefined) return 0
+    const bit = VNEXT_KIND_IS_LANDMARK[id] ? VNEXT_FLAG_HAS_LANDMARK : VNEXT_KIND_SAME_NAME_FLAG[id]
+    if (bit === 0) return 0
+    mask |= bit
+  }
+  return mask
+}
+
 // ─── Static Kind Property Tables (O(1) lookup) ─────────────────
 
 export const VNEXT_KIND_IS_COUNTED_BLOCK = new Uint8Array(BUILTIN_KIND_COUNT)
@@ -528,7 +541,8 @@ export class VNextNativeCollector {
   attrStarts: Uint32Array
   attrEnds: Uint32Array
   syntheticAttrs: Map<number, string> | null = null
-  readonly children: number[] = []
+  children: Uint32Array
+  childrenCount = 0
   count = 0
 
   constructor(source: string, existingKinds?: readonly string[], estimatedNodes?: number) {
@@ -549,6 +563,15 @@ export class VNextNativeCollector {
     this.flags = new Uint32Array(cap)
     this.attrStarts = new Uint32Array(cap)
     this.attrEnds = new Uint32Array(cap)
+    this.children = new Uint32Array(cap)
+  }
+
+  private growChildren(minCap: number): void {
+    let nextCap = this.children.length * 2
+    while (nextCap < minCap) nextCap *= 2
+    const next = new Uint32Array(nextCap)
+    next.set(this.children)
+    this.children = next
   }
 
   private grow(newCap: number): void {
@@ -589,15 +612,22 @@ export class VNextNativeCollector {
     return e > s ? this.source.slice(s, e) : ''
   }
 
+  /** Zero-slice check for `[` inside a row's attribute span. */
+  attrHasBracket(row: number): boolean {
+    const syn = this.syntheticAttrs?.get(row)
+    if (syn !== undefined) return syn.indexOf('[') !== -1
+    const s = this.attrStarts[row]
+    const e = this.attrEnds[row]
+    if (e <= s) return false
+    const idx = this.source.indexOf('[', s)
+    return idx !== -1 && idx < e
+  }
+
   appendLeaf(kindId: number, width: number, nodeFlags: number, srcStart: number, srcEnd: number): number {
     const idx = this.count++
     if (idx === this.widths.length) this.grow(idx * 2)
     this.kindIds[idx] = kindId
     this.widths[idx] = width
-    this.leading[idx] = 0
-    this.trailing[idx] = 0
-    this.firstChild[idx] = 0
-    this.childCounts[idx] = 0
     this.sizes[idx] = 1
     this.blocks[idx] = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
     this.landmarks[idx] = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
@@ -617,7 +647,7 @@ export class VNextNativeCollector {
     attrEnd: number,
     syntheticAttr?: string,
   ): number {
-    const first = this.children.length
+    const first = this.childrenCount
     let width = leading + trailing
     let size = 1
     const isBlock = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
@@ -626,9 +656,11 @@ export class VNextNativeCollector {
     let childFlags = 0
     let colors = 0
     const len = children.length
+    if (first + len > this.children.length) this.growChildren(first + len)
+    const dst = this.children
     for (let i = 0; i < len; i++) {
       const c = children[i]
-      this.children.push(c)
+      dst[first + i] = c
       width += this.widths[c]
       size += this.sizes[c]
       blocks += this.blocks[c]
@@ -636,6 +668,7 @@ export class VNextNativeCollector {
       childFlags |= this.flags[c]
       if (colors < 3 && this.kindIds[c] === VNEXT_KIND_COLOR) colors++
     }
+    this.childrenCount = first + len
 
     const selfExport = selfExportFlags < 0
       ? defaultNodeExportFlags(kindId, this.source, attrStart, attrEnd, syntheticAttr)
@@ -1514,50 +1547,44 @@ function findVNextListCarriers(
   }
 
   const sealed = new Set(sealedOpeners)
-  for (let o = 0; o < n; o++) {
+  findCarrier: for (let o = 0; o < n; o++) {
     const opening = controls[o]
-    if (!sealed.has(opening) || kinds[opening] !== VNEXT_TOK_OPEN) continue
+    if (!sealed.has(opening)) continue
     const atDepth = depth[o]
     if (atDepth === 0) continue
 
-    let boundary = -1
+    let crossedBoundary = false
     let firstItem = -1
-    let firstClose = -1
-    let nestedBefore = -1
-    const carriers: number[] = []
+    let carrierToken = -1
     for (let i = o + 1; i < n; i++) {
       const tok = controls[i]
       const k = kinds[tok]
       const tid = tagIds[tok]
       const caseOk = (flags[tok] & VNEXT_TOK_FLAG_HAS_UPPER) === 0
-      if (firstClose === -1 && k === VNEXT_TOK_CLOSE && tid === VNEXT_TAG_LIST && caseOk) firstClose = i
-      if (boundary === -1) {
-        if (k === VNEXT_TOK_CLOSE && caseOk && (tid === VNEXT_TAG_BOX || tid === VNEXT_TAG_SPOILERBOX) && depth[i + 1] < atDepth) {
-          boundary = i
-          continue
-        }
-        if (k === VNEXT_TOK_OPEN && tid === VNEXT_TAG_STAR && firstItem === -1) { firstItem = i; break }
-        if (k === VNEXT_TOK_OPEN && tid === VNEXT_TAG_LIST && sealed.has(tok)) { nestedBefore = i; break }
-        continue
-      }
+      // A list close before the first item or multiple carriers rule out adoption.
+      if (k === VNEXT_TOK_CLOSE && tid === VNEXT_TAG_LIST && caseOk) continue findCarrier
       if (k === VNEXT_TOK_OPEN && tid === VNEXT_TAG_STAR) { firstItem = i; break }
-      if (k === VNEXT_TOK_OPEN && tid === VNEXT_TAG_LIST && sealed.has(tok)) carriers.push(tok)
-      if (k === VNEXT_TOK_CLOSE && tid === VNEXT_TAG_LIST && caseOk && firstClose !== -1 && firstClose < i) break
+      if (sealed.has(tok)) {
+        if (!crossedBoundary || carrierToken !== -1) continue findCarrier
+        carrierToken = tok
+      }
+      if (k === VNEXT_TOK_CLOSE && caseOk && (tid === VNEXT_TAG_BOX || tid === VNEXT_TAG_SPOILERBOX) && depth[i + 1] < atDepth) {
+        crossedBoundary = true
+      }
     }
 
-    if (nestedBefore !== -1 || boundary === -1 || firstItem === -1) continue
-    if (firstClose !== -1 && firstClose < firstItem) continue
+    if (!crossedBoundary || firstItem === -1) continue
 
     const as = attrStarts[opening]
     const ae = attrEnds[opening]
     const ordered = ae - as === 2 && source.charCodeAt(as) === 61 && (source.charCodeAt(as + 1) === 49 || source.charCodeAt(as + 1) === 97)
     const carrier: VNextOsuListCarrier = { headStart: starts[opening], ordered }
 
-    if (carriers.length === 1) {
-      const cStart = starts[carriers[0]]
+    if (carrierToken !== -1) {
+      const cStart = starts[carrierToken]
       aux.listCarriers ??= new Map()
       if (!aux.listCarriers.has(cStart)) aux.listCarriers.set(cStart, carrier)
-    } else if (carriers.length === 0) {
+    } else {
       const itemStart = starts[controls[firstItem]]
       aux.listHeadItems ??= new Map()
       if (!aux.listHeadItems.has(itemStart)) aux.listHeadItems.set(itemStart, carrier)
@@ -1892,7 +1919,7 @@ export function parseVNextTokens(
       return
     }
 
-    autoClosed.delete(tagId)
+    if (autoClosed.size > 0) autoClosed.delete(tagId)
     stack.push({
       tagId,
       kindId,
@@ -1958,7 +1985,7 @@ export function parseVNextTokens(
       }
     } else if (isOsu && tagId < VNEXT_FIRST_DYNAMIC_TAG_ID && DIV_UNITS_BY_TAG[tagId] !== 0) {
       closeDivUnits(tagId, closeWidth, tokStart, tokEnd, closeHasUpper)
-    } else if (autoClosed.has(tagId)) {
+    } else if (autoClosed.size > 0 && autoClosed.has(tagId)) {
       autoClosed.delete(tagId)
       currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
     } else {
@@ -1977,14 +2004,18 @@ export function parseVNextTokens(
       if (divAbove) {
         currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
       } else if (found !== -1) {
-        const autoClosedHere: number[] = []
-        while (stack.length - 1 > found) {
-          const inner = stack.pop()!
-          autoClosedHere.push(inner.tagId)
-          currentBucket().push(closeFrame(inner, 0))
+        if (stack.length - 1 === found) {
+          addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
+        } else {
+          const autoClosedHere: number[] = []
+          while (stack.length - 1 > found) {
+            const inner = stack.pop()!
+            autoClosedHere.push(inner.tagId)
+            currentBucket().push(closeFrame(inner, 0))
+          }
+          addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
+          for (let k = 0; k < autoClosedHere.length; k++) autoClosed.add(autoClosedHere[k])
         }
-        addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
-        for (let k = 0; k < autoClosedHere.length; k++) autoClosed.add(autoClosedHere[k])
       } else if (isOsu && (tagId === VNEXT_TAG_LIST || tagId === VNEXT_TAG_QUOTE)) {
         currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_BOX_CLOSE, tokStart, tokEnd))
       } else {

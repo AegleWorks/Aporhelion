@@ -17,6 +17,7 @@
 
 import type { OccurrenceId, Utf16Edit } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
+import type { SourceReader } from '../Source/EditedText'
 import { walkPreorder } from './SyntaxCursor'
 import {
   findVNextNodeView,
@@ -25,6 +26,7 @@ import {
 } from './VNextCommands'
 import {
   applyUtf16EditsToString,
+  changedUtf16Region,
   createEditPlan,
   type VNextEditPlan,
 } from './VNextEditPlan'
@@ -68,24 +70,11 @@ const OPEN_DETAILS_RE = /(<details\b[^>]*?) open=""/g
 
 // ─── Minimal UTF-16 Text Delta ───────────────────────────────────────────────
 
-export function computeUtf16Delta(original: string, updated: string): Utf16Edit[] {
-  if (original === updated) return []
-  let prefix = 0
-  const minLen = Math.min(original.length, updated.length)
-  while (prefix < minLen && original.charCodeAt(prefix) === updated.charCodeAt(prefix)) prefix++
-
-  let origEnd = original.length
-  let updEnd = updated.length
-  while (
-    origEnd > prefix &&
-    updEnd > prefix &&
-    original.charCodeAt(origEnd - 1) === updated.charCodeAt(updEnd - 1)
-  ) {
-    origEnd--
-    updEnd--
-  }
-
-  return [{ start: prefix, end: origEnd, insertedText: updated.slice(prefix, updEnd) }]
+export function computeUtf16Delta(original: SourceReader, updated: SourceReader): Utf16Edit[] {
+  const region = changedUtf16Region(original, updated)
+  if (!region) return []
+  const { oldStart: start, oldEnd: end, newEnd } = region
+  return [{ start, end, insertedText: updated.slice(start, newEnd) }]
 }
 
 // ─── Pure DOM -> BBCode Fragment Serializer (Zero Legacy HTMLDocumentModel) ─
@@ -183,7 +172,7 @@ function serializeDomNode(node: Node): string {
         const pct = fontSize.slice(0, -1).trim()
         if (pct) wrapped = `[size=${pct}]${wrapped}[/size]`
       }
-      if (el.classList.contains('bb-spoiler') || el.classList.contains('bbcode-spoiler')) {
+      if (el.classList.contains('bb-spoiler') || el.classList.contains('bbcode-spoiler') || el.classList.contains('spoiler')) {
         wrapped = `[spoiler]${wrapped}[/spoiler]`
       }
       return wrapped
@@ -191,7 +180,7 @@ function serializeDomNode(node: Node): string {
     case 'p':
     case 'div': {
       if (el.classList.contains('bb-empty-line')) return '\n'
-      if (el.classList.contains('bb-notice') || el.classList.contains('well')) {
+      if (el.classList.contains('bb-notice') || el.classList.contains('well') || el.classList.contains('notice')) {
         return `[notice]${inner}[/notice]`
       }
       const align = el.style?.textAlign

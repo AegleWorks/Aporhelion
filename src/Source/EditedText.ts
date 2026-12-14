@@ -1,3 +1,5 @@
+import { commonPrefixSuffix } from '../Utils/textDiff'
+
 const CR = 13
 const LF = 10
 
@@ -113,22 +115,24 @@ type RopeSpan = RopeNode | Piece
 
 export type SourceReader = string | EditedText
 
-function expandSpan(stack: RopeSpan[], node: RopeNode): void {
+function expandSpan(stack: RopeSpan[], node: RopeNode, reverse: boolean): void {
   stack.pop()
   const spans = node.isLeaf ? node.pieces : node.children
-  for (let i = spans.length - 1; i >= 0; i--) stack.push(spans[i])
+  for (let i = spans.length - 1; i >= 0; i--) stack.push(spans[reverse ? spans.length - 1 - i : i])
 }
 
-/** Compare two ropes exactly, skipping shared subtrees and backing spans. */
-function sameRopeText(left: RopeNode, right: RopeNode): boolean {
+/** Match UTF-16 units from either edge, skipping shared subtrees and backing spans. */
+function commonRopeEdge(left: RopeNode, right: RopeNode, limit: number, reverse: boolean, equalityOnly = false): number {
   const aStack: RopeSpan[] = [left]
   const bStack: RopeSpan[] = [right]
   let aOffset = 0
   let bOffset = 0
-  while (aStack.length > 0) {
+  let matched = 0
+  while (matched < limit) {
     const a = aStack[aStack.length - 1]
     const b = bStack[bStack.length - 1]
     if (a === b && aOffset === bOffset) {
+      matched += a.length - aOffset
       aStack.pop()
       bStack.pop()
       aOffset = bOffset = 0
@@ -137,19 +141,32 @@ function sameRopeText(left: RopeNode, right: RopeNode): boolean {
     const aPiece = 'buf' in a
     const bPiece = 'buf' in b
     if (!aPiece) {
-      if (!bPiece && b.length > a.length) expandSpan(bStack, b)
-      else expandSpan(aStack, a)
+      if (!bPiece && b.length > a.length) expandSpan(bStack, b, reverse)
+      else expandSpan(aStack, a, reverse)
       continue
     }
     if (!bPiece) {
-      expandSpan(bStack, b)
+      expandSpan(bStack, b, reverse)
       continue
     }
-    const length = Math.min(a.length - aOffset, b.length - bOffset)
-    const aFrom = a.from + aOffset
-    const bFrom = b.from + bOffset
+    const length = Math.min(a.length - aOffset, b.length - bOffset, limit - matched)
+    const aFrom = reverse ? a.to - aOffset - length : a.from + aOffset
+    const bFrom = reverse ? b.to - bOffset - length : b.from + bOffset
     if (!(aFrom === bFrom && a.buf === b.buf) &&
-      a.buf.text.slice(aFrom, aFrom + length) !== b.buf.text.slice(bFrom, bFrom + length)) return false
+        a.buf.text.slice(aFrom, aFrom + length) !== b.buf.text.slice(bFrom, bFrom + length)) {
+      if (equalityOnly) return matched
+      let lo = 0
+      let hi = length
+      while (hi - lo > 1) {
+        const mid = lo + Math.floor((hi - lo) / 2)
+        const start = reverse ? length - mid : lo
+        const end = start + mid - lo
+        if (a.buf.text.slice(aFrom + start, aFrom + end) === b.buf.text.slice(bFrom + start, bFrom + end)) lo = mid
+        else hi = mid
+      }
+      return matched + lo
+    }
+    matched += length
     aOffset += length
     bOffset += length
     if (aOffset === a.length) {
@@ -161,7 +178,7 @@ function sameRopeText(left: RopeNode, right: RopeNode): boolean {
       bOffset = 0
     }
   }
-  return true
+  return limit
 }
 
 function upperBound(arr: Uint32Array, value: number): number {
@@ -537,7 +554,20 @@ export class EditedText {
     if (aFlat !== undefined && bFlat !== undefined) return aFlat === bFlat
     const left = typeof a === 'string' ? EditedText.from(a) : a
     const right = typeof b === 'string' ? EditedText.from(b) : b
-    return sameRopeText(left.root!, right.root!)
+    return commonRopeEdge(left.root!, right.root!, a.length, false, true) === a.length
+  }
+
+  /** Exact matching edges without materializing either reader. */
+  static commonPrefixSuffix(a: SourceReader, b: SourceReader, slidePureEditsLeft = false): ReturnType<typeof commonPrefixSuffix> {
+    const shared = Math.min(a.length, b.length)
+    if (a === b || shared === 0) return { prefix: shared, suffixStartA: a.length, suffixStartB: b.length }
+    if (typeof a === 'string' && typeof b === 'string') return commonPrefixSuffix(a, b, slidePureEditsLeft)
+    const left = typeof a === 'string' ? EditedText.from(a) : a
+    const right = typeof b === 'string' ? EditedText.from(b) : b
+    const prefix = commonRopeEdge(left.root!, right.root!, shared, false)
+    const suffix = prefix === a.length && prefix === b.length ? 0 :
+      commonRopeEdge(left.root!, right.root!, slidePureEditsLeft ? shared : shared - prefix, true)
+    return { prefix: Math.min(prefix, shared - suffix), suffixStartA: a.length - suffix, suffixStartB: b.length - suffix }
   }
 
   /** Number of leaves/pieces currently stored in the tree (diagnostic / tests). */

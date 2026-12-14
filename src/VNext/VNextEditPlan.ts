@@ -31,6 +31,7 @@ import {
   type VNextDocumentRevision,
 } from './DocumentRevision'
 import type { VNextDocumentStore } from './VNextDocumentStore'
+import { EditedText, type SourceReader } from '../Source/EditedText'
 
 // ─── Core Edit Plan Types ────────────────────────────────────────────────────
 
@@ -206,6 +207,11 @@ export function resolveVNextEditPlan(
       compareVNextEditPriority(a.edit, b.edit),
     )
 
+  // A sorted, non-overlapping batch needs no priority arbitration.
+  if (docOrder.every(({ edit }, pos) => pos === 0 || !utf16EditsConflict(docOrder[pos - 1].edit, edit))) {
+    return { accepted: docOrder.map(({ edit }) => edit), rejected }
+  }
+
   const docPosOf = new Int32Array(valid.length)
   for (let pos = 0; pos < docOrder.length; pos++) {
     docPosOf[docOrder[pos].idx] = pos
@@ -347,49 +353,42 @@ export function composeUtf16EditPasses(
 
   const pieceLen = (p: ComposedPiece): number => (p.kind === 'orig' ? p.origLen : p.text.length)
 
-  const slicePieces = (list: readonly ComposedPiece[], start: number, end: number): ComposedPiece[] => {
-    if (start >= end) return []
-    const out: ComposedPiece[] = []
-    let pos = 0
-    for (const p of list) {
-      const len = pieceLen(p)
-      const pEnd = pos + len
-      if (pEnd <= start) {
-        pos = pEnd
-        continue
-      }
-      if (pos >= end) break
-      const lo = Math.max(start, pos) - pos
-      const hi = Math.min(end, pEnd) - pos
-      if (p.kind === 'orig') {
-        out.push({ kind: 'orig', origStart: p.origStart + lo, origLen: hi - lo, text: '' })
-      } else {
-        out.push({ kind: 'ins', origStart: 0, origLen: 0, text: p.text.slice(lo, hi) })
-      }
-      pos = pEnd
-    }
-    return out
-  }
-
   for (const pass of nonEmpty) {
     const sorted = [...pass].sort((a, b) => a.start - b.start || a.end - b.end)
-    let totalLen = 0
-    for (const p of pieces) totalLen += pieceLen(p)
-
     const next: ComposedPiece[] = []
-    let cur = 0
-    for (const edit of sorted) {
-      if (edit.start > cur) {
-        next.push(...slicePieces(pieces, cur, edit.start))
+    let index = 0
+    let cursor = 0
+    let pieceStart = 0
+
+    // Read the previous pass once, alternating retained spans and replacements.
+    const advanceTo = (end: number, retain: boolean): void => {
+      while (cursor < end && index < pieces.length) {
+        const piece = pieces[index]
+        const pieceEnd = pieceStart + pieceLen(piece)
+        const stop = Math.min(end, pieceEnd)
+        if (retain && cursor === pieceStart && stop === pieceEnd) {
+          next.push(piece)
+        } else if (retain) {
+          const from = cursor - pieceStart
+          next.push(piece.kind === 'orig'
+            ? { kind: 'orig', origStart: piece.origStart + from, origLen: stop - cursor, text: '' }
+            : { kind: 'ins', origStart: 0, origLen: 0, text: piece.text.slice(from, stop - pieceStart) })
+        }
+        cursor = stop
+        if (cursor === pieceEnd) {
+          index++
+          pieceStart = cursor
+        }
       }
+    }
+    for (const edit of sorted) {
+      advanceTo(edit.start, true)
+      advanceTo(edit.end, false)
       if (edit.insertedText.length > 0) {
         next.push({ kind: 'ins', origStart: 0, origLen: 0, text: edit.insertedText })
       }
-      cur = edit.end
     }
-    if (cur < totalLen) {
-      next.push(...slicePieces(pieces, cur, totalLen))
-    }
+    advanceTo(Infinity, true)
 
     // Coalesce adjacent compatible pieces
     const coalesced: ComposedPiece[] = []
@@ -455,25 +454,11 @@ export interface Utf16ChangedRegion {
 
 /**
  * Computes the minimal single changed span between `from` and `to`.
- * Returns `null` when both strings are identical.
+ * Returns `null` when both texts are identical.
  */
-export function changedUtf16Region(from: string, to: string): Utf16ChangedRegion | null {
-  if (from === to) return null
-  const minLen = Math.min(from.length, to.length)
-  let prefix = 0
-  while (prefix < minLen && from.charCodeAt(prefix) === to.charCodeAt(prefix)) prefix++
-
-  let suffix = 0
-  while (
-    suffix < minLen - prefix &&
-    from.charCodeAt(from.length - 1 - suffix) === to.charCodeAt(to.length - 1 - suffix)
-  ) {
-    suffix++
-  }
-
-  const oldStart = prefix
-  const oldEnd = from.length - suffix
-  const newEnd = to.length - suffix
+export function changedUtf16Region(from: SourceReader, to: SourceReader): Utf16ChangedRegion | null {
+  const { prefix: oldStart, suffixStartA: oldEnd, suffixStartB: newEnd } = EditedText.commonPrefixSuffix(from, to)
+  if (oldStart === from.length && oldStart === to.length) return null
   return { oldStart, oldEnd, newEnd, delta: newEnd - oldEnd }
 }
 

@@ -9,6 +9,7 @@ import { scanVNextTokens, VNEXT_TOK_CLOSE, VNEXT_TOK_OPEN } from './VNextLexer'
 import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
+import { findPhysicalCloser } from './SourceSnapshot'
 import type { VNextSyntaxChunk, VNextContainerNode, VNextChildBranch } from './SyntaxSnapshot'
 
 export interface SemanticReadTelemetry {
@@ -26,6 +27,7 @@ export interface SemanticReadTelemetry {
 const BARE_URL_RE = /^(?:https?:\/\/|www\.)[^\s<>"'\[\]]+$/i
 const BARE_EMAIL_RE = /^[^\s@<>"'\[\]]+@[^\s@<>"'\[\]]+\.[^\s@<>"'\[\]]+$/
 const TITLE_CLAIM_BLOCK_TAGS = new Set(['box', 'boxw', 'spoilerbox', 'notice', 'centre', 'center', 'left', 'right', 'quote', 'list'])
+const LIST_CARRIER_KINDS = new Set(['box', 'spoilerbox', 'list'])
 
 /**
  * Pure implementation of DedicatedSemanticQueries over VNextDocumentRevision.
@@ -77,24 +79,26 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
     this.telemetry.bytesReconstructed += titleText.length
 
     // 1) Collect unclosed non-block inline tags left open in the box title
-    const openStack: string[] = []
+    const remaining: string[] = []
     const buf = scanVNextTokens(titleText, { pairing: 'osu' })
     for (let i = 0; i < buf.count; i++) {
       this.telemetry.semanticTokensScanned++
       const k = buf.kinds[i]
       if (k === VNEXT_TOK_OPEN) {
         const tag = buf.tagNameOf(buf.tagIds[i])
-        if (!TITLE_CLAIM_BLOCK_TAGS.has(tag)) openStack.push(tag)
+        if (!TITLE_CLAIM_BLOCK_TAGS.has(tag) && /^[a-z0-9_-]+$/i.test(tag)) remaining.push(tag)
       } else if (k === VNEXT_TOK_CLOSE) {
         const tag = buf.tagNameOf(buf.tagIds[i])
-        const idx = openStack.lastIndexOf(tag)
-        if (idx >= 0) openStack.splice(idx, 1)
+        const idx = remaining.lastIndexOf(tag)
+        if (idx >= 0) remaining.splice(idx, 1)
       }
     }
-    if (openStack.length === 0) return result
+    if (remaining.length === 0) return result
 
-    // 2) Walk ONLY the box body to match orphaned closing tags against openStack
-    const remaining = [...openStack]
+    const firstClose = findPhysicalCloser(rev.source, remaining, cursor.innerStart, cursor.utf16End)
+    if (firstClose === -1) return result
+
+    // 2) Walk the box body from its first possible claimed closer.
     const matchTextNode = (occId: OccurrenceId, text: string) => {
       if (remaining.length === 0) return
       const m = /^\[\/([a-z0-9_-]+)\]$/i.exec(text.trim())
@@ -108,14 +112,16 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
     }
 
     const walkBody = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: number) => {
-      if (remaining.length === 0) return
+      if (remaining.length === 0 || baseOff + item.utf16Width <= firstClose) return
       this.telemetry.chunksInspected++
       if (item.kind === 'chunk') {
         for (let s = 0; s < item.rowCount && remaining.length > 0; s++) {
           const k = rev.syntax.kinds[item.kindId(s)]
           if (k === 'text') {
             const st = baseOff + item.startDelta(s)
-            const txt = rev.source.slice(st, st + item.width(s))
+            const end = st + item.width(s)
+            if (end <= firstClose) continue
+            const txt = rev.source.slice(st, end)
             this.telemetry.bytesReconstructed += txt.length
             matchTextNode(item.occurrenceId(s), txt)
           }
@@ -140,7 +146,9 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
       for (let s = cursor.slot + 1; s < endSlot && remaining.length > 0; s++) {
         if (rev.syntax.kinds[ch.kindId(s)] === 'text') {
           const st = chunkBase + ch.startDelta(s)
-          const txt = rev.source.slice(st, st + ch.width(s))
+          const end = st + ch.width(s)
+          if (end <= firstClose) continue
+          const txt = rev.source.slice(st, end)
           this.telemetry.bytesReconstructed += txt.length
           matchTextNode(ch.occurrenceId(s), txt)
         }
@@ -164,11 +172,11 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
           carriers.set(pendingListInBox, n.occurrenceId)
           pendingListInBox = null
         }
-      } else if (n.kindName === 'box' || n.kindName === 'spoilerbox') {
+      } else {
         const attr = extractSourceAttrText(rev.source, n.utf16Start, n.leading)
         if (attr && /\[list\b/i.test(attr)) pendingListInBox = n.occurrenceId
       }
-    }, rev.source)
+    }, undefined, undefined, { kinds: LIST_CARRIER_KINDS, parsed: rev.tokenIndex.root.pageCount > 0 })
     return carriers
   }
 }

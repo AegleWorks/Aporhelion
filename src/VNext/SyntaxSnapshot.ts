@@ -26,6 +26,7 @@ import {
   type VNextLayoutConfig,
 } from './contracts'
 import type { SourceReader } from '../Source/EditedText'
+import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_KIND_TEXT } from './VNextParser'
 
 const COLS = 7 // startDelta, utf16Width, leading, trailing, subtreeSize, parentDelta, flags
 const U32_BYTES = Uint32Array.BYTES_PER_ELEMENT
@@ -38,6 +39,10 @@ export const UNSAFE_PROSE_ANCESTORS: ReadonlySet<string> = new Set([
   'divider', 'composition', 'pane', 'error', 'discarded_tag',
   'url', 'email',
 ])
+const UNSAFE_PROSE_KIND_TABLE = new Uint8Array(VNEXT_BUILTIN_KIND_NAMES.length)
+for (let i = 0; i < VNEXT_BUILTIN_KIND_NAMES.length; i++) {
+  if (UNSAFE_PROSE_ANCESTORS.has(VNEXT_BUILTIN_KIND_NAMES[i])) UNSAFE_PROSE_KIND_TABLE[i] = 1
+}
 
 export const chunkIdAllocator = new BoundedIdAllocator<ChunkId>('ChunkId')
 
@@ -257,7 +262,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     const probeOff = probeStart > 0 && probeStart === this.utf16Width ? probeStart - 1 : probeStart
     const slot = this.findSlotAtLocalOffset(probeOff)
     if (slot < 0 || this.#subtreeSize[slot] !== 1) return null
-    if (kinds[this.#kindIds[slot]] !== 'text') return null
+    if (this.#kindIds[slot] !== VNEXT_KIND_TEXT && kinds[this.#kindIds[slot]] !== 'text') return null
     if (this.#syntheticTexts?.has(slot)) return null
 
     const leafStart = this.#startDelta[slot]
@@ -268,7 +273,10 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     let cur = slot
     while (this.#parentDelta[cur] > 0) {
       cur -= this.#parentDelta[cur]
-      if (UNSAFE_PROSE_ANCESTORS.has(kinds[this.#kindIds[cur]])) return null
+      const ckid = this.#kindIds[cur]
+      if (ckid < UNSAFE_PROSE_KIND_TABLE.length ? UNSAFE_PROSE_KIND_TABLE[ckid] === 1 : UNSAFE_PROSE_ANCESTORS.has(kinds[ckid])) {
+        return null
+      }
     }
 
     const absLeafStart = chunkBaseOffset + leafStart

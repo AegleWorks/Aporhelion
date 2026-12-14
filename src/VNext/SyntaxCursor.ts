@@ -9,6 +9,7 @@ import {
   VNextSyntaxChunk,
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
+import { vNextKindPresenceMask } from './VNextParser'
 
 /**
  * On-demand attribute extraction for source-backed BBCode nodes.
@@ -207,6 +208,7 @@ export function walkTopLevel(
 /**
  * Amortized O(1)-per-node preorder walk without allocating GreenNode/RedNode trees.
  * Return false to stop. An offset includes both sides of a shared caret boundary.
+ * Parsed kind queries can skip subtrees using the existing presence flags.
  */
 export function walkPreorder(
   snapshot: VNextSyntaxSnapshot,
@@ -223,18 +225,25 @@ export function walkPreorder(
   }) => unknown,
   source?: SourceSnapshot,
   offset?: Utf16Offset,
+  filter?: { readonly kinds: ReadonlySet<string>; readonly parsed: boolean },
 ): void {
+  const matchingKinds = filter?.kinds
+  if (matchingKinds?.size === 0) return
+  const mask = filter?.parsed ? vNextKindPresenceMask(filter.kinds) : 0
   const kinds = snapshot.kinds
   const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): boolean => {
+    if (mask !== 0 && (item.flagsMask & mask) === 0) return true
     if (offset !== undefined && (offset < baseOff || offset > baseOff + item.utf16Width)) return true
     if (item.kind === 'chunk') {
       for (let slot = 0; slot < item.rowCount; slot++) {
+        const kindName = kinds[item.kindId(slot)]
+        if (matchingKinds && !matchingKinds.has(kindName)) continue
         const s = baseOff + item.startDelta(slot)
         const end = s + item.width(slot)
         if (offset !== undefined && (offset < s || offset > end)) continue
         const l = item.leading(slot)
         if (visitor({
-          kindName: kinds[item.kindId(slot)],
+          kindName,
           occurrenceId: item.occurrenceId(slot),
           utf16Start: s,
           utf16End: end,
@@ -246,8 +255,9 @@ export function walkPreorder(
         }) === false) return false
       }
     } else if (item.kind === 'container') {
-      if (visitor({
-        kindName: kinds[item.kindId],
+      const kindName = kinds[item.kindId]
+      if ((!matchingKinds || matchingKinds.has(kindName)) && visitor({
+        kindName,
         occurrenceId: item.occurrenceId,
         utf16Start: baseOff,
         utf16End: baseOff + item.utf16Width,

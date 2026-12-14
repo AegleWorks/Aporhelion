@@ -578,12 +578,8 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       pos += crlf ? 2 : 1
       if (count === cap) ensureCap()
       kinds[count] = VNEXT_TOK_NEWLINE
-      flags[count] = 0
-      tagIds[count] = 0
       starts[count] = start
       ends[count] = pos
-      attrStarts[count] = 0
-      attrEnds[count] = 0
       count++
       continue
     }
@@ -593,13 +589,8 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       const next = source.charCodeAt(pos + 1)
       if (next !== CHAR_SLASH && !isNameChar(next)) {
         if (count === cap) ensureCap()
-        kinds[count] = VNEXT_TOK_TEXT
-        flags[count] = 0
-        tagIds[count] = 0
         starts[count] = pos
         ends[count] = ++pos
-        attrStarts[count] = 0
-        attrEnds[count] = 0
         count++
         continue
       }
@@ -620,8 +611,6 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
             tagIds[count] = tagId
             starts[count] = pos
             ends[count] = closeBracket + 1
-            attrStarts[count] = 0
-            attrEnds[count] = 0
             count++
             pos = closeBracket + 1
             continue
@@ -659,7 +648,12 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       const scanned = scanNameChars(source, nameStart, closeBracket)
       const nameLen = scanned & NAME_LENGTH_MASK
 
-      if (nameLen > 0 && nameStart + nameLen < closeBracket && !attributeMayNest(source, nameStart + nameLen, closeBracket)) {
+      if (
+        nameLen > 0 &&
+        nameStart + nameLen < closeBracket &&
+        (customMatch !== undefined || nextBracket < closeBracket) &&
+        !attributeMayNest(source, nameStart + nameLen, closeBracket)
+      ) {
         let end = pos + 1
         while (end < length) {
           const c = source.charCodeAt(end)
@@ -704,8 +698,10 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
         tagIds[count] = tagId
         starts[count] = pos
         ends[count] = closeBracket + 1
-        attrStarts[count] = hasAttr ? aStart : 0
-        attrEnds[count] = hasAttr ? aEnd : 0
+        if (hasAttr) {
+          attrStarts[count] = aStart
+          attrEnds[count] = aEnd
+        }
         count++
         pos = closeBracket + 1
 
@@ -779,13 +775,8 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
     const start = pos
     pos = nextStop(pos)
     if (count === cap) ensureCap()
-    kinds[count] = VNEXT_TOK_TEXT
-    flags[count] = 0
-    tagIds[count] = 0
     starts[count] = start
     ends[count] = pos
-    attrStarts[count] = 0
-    attrEnds[count] = 0
     count++
   }
 

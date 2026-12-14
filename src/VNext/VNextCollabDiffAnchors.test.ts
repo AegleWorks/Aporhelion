@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { EditedText } from '../Source/EditedText'
 import {
   applyEditToRevision,
   createDocumentRevision,
@@ -26,6 +27,20 @@ import {
   VNextAnchorSet,
 } from './VNextAnchors'
 import { diffVNextRevisions } from './VNextDiff'
+
+it('pairs duplicate diff nodes at their own index first and otherwise in source order', () => {
+  const before = makeRev('[divider=a][divider=b][divider=a][divider=c][divider=b]', 'miliastry')
+  const after = makeRev('[divider=b][divider=b][divider=a][divider=a][divider=d]', 'miliastry')
+  const { operations } = diffVNextRevisions(before, after)
+  expect(operations.map(op => [op.kind, op.oldIndex, op.newIndex])).toEqual([
+    ['move', 1, 0],
+    ['move', 4, 1],
+    ['preserve', 2, 2],
+    ['move', 0, 3],
+    ['insert', undefined, 4],
+    ['delete', 3, undefined],
+  ])
+})
 
 function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne'): VNextDocumentRevision {
   return createDocumentRevision(source, {
@@ -75,6 +90,31 @@ describe('VNextCollab position transforms & presence tracker', () => {
 // ─── 2. VNextAnchors (Layers 1, 2, 3) ────────────────────────────────────────
 
 describe('VNextAnchors 3-layer cursor-native anchor system', () => {
+  it('matches sequential anchor mapping when the finished reader is already available', () => {
+    const source = 'abcdefghij'
+    const edits = [
+      { start: 2, end: 2, insertedText: 'xy' },
+      { start: 4, end: 7, insertedText: '' },
+      { start: 4, end: 4, insertedText: 'Q' },
+      { start: 9, end: 10, insertedText: 'W' },
+    ]
+    const sequential = new VNextAnchorSet(source)
+    const batched = new VNextAnchorSet(source)
+    for (const stickiness of ['always-grows', 'never-grows', 'grows-before', 'grows-after'] as const) {
+      for (let start = 0; start <= source.length; start++) {
+        for (let end = start; end <= source.length; end++) {
+          const options = { id: `${stickiness}-${start}-${end}`, stickiness }
+          sequential.add(start, end, options)
+          batched.add(start, end, options)
+        }
+      }
+    }
+    expect(sequential.applyEdits(edits)).toBe(true)
+    expect(batched.applyEdits(edits, sequential.text)).toBe(true)
+    expect(batched.all()).toEqual(sequential.all())
+    expect(batched.text).toBe('abxycdQhiW')
+  })
+
   it('slides pure deletions left in diffUtf16Text so deleting [box=Uno] does not corrupt [box=Dos]', () => {
     const before = '[box=Uno]a[/box]\n[box=Dos]b[/box]'
     const after = '[box=Dos]b[/box]'
@@ -89,6 +129,26 @@ describe('VNextAnchors 3-layer cursor-native anchor system', () => {
     expect(set.get(a1.id)?.deleted).toBe(true)
     expect(set.get(a2.id)).toMatchObject({ start: 0, end: 9, deleted: false })
     expect(set.textOf(set.get(a2.id)!)).toBe('[box=Dos]')
+  })
+
+  it('rebases anchors across shared rope snapshots without flattening them', () => {
+    const repeat = 'ab'.repeat(5000)
+    const before = EditedText.replace(EditedText.from('!' + repeat + '!'), 0, 1, '?')
+    const after = EditedText.replace(before, 5001, 5003, '')
+    expect(diffUtf16Text(before, after)).toEqual({ start: 1, end: 3, insertedText: '' })
+    expect(diffUtf16Text(after, before)).toEqual({ start: 1, end: 1, insertedText: 'ab' })
+
+    const anchors = new VNextAnchorSet(before)
+    const anchor = anchors.add(3, 5)
+    expect(anchors.updateText(after)).toBe(true)
+    expect(anchors.get(anchor.id)).toMatchObject({ start: 1, end: 3, deleted: false })
+    expect((before as EditedText).isMaterialized || (after as EditedText).isMaterialized).toBe(false)
+
+    const selector = toVNextSelector(anchors.get(anchor.id)!, after)
+    const restored = new VNextAnchorSet(after)
+    expect(restoreVNextAnchors(restored, [selector])).toEqual([])
+    expect(restored.get(anchor.id)).toEqual(anchors.get(anchor.id))
+    expect((after as EditedText).isMaterialized).toBe(false)
   })
 
   it('tracks anchors via RevisionDelta with all stickiness modes and resolves VNextNodeView across edits & reloads', () => {

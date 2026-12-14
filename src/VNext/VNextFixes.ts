@@ -671,12 +671,12 @@ function rangesOverlap(a: Utf16Span, b: Utf16Span): boolean {
 }
 
 function withLazyPreview(
-  source: string,
+  readSource: () => string,
   action: Omit<VNextLightbulbAction, 'preview'>,
 ): VNextLightbulbAction {
   let cached: string | undefined
   return Object.defineProperty({ ...action }, 'preview', {
-    get: () => (cached ??= applyUtf16EditsToString(source, action.edits)),
+    get: () => (cached ??= applyUtf16EditsToString(readSource(), action.edits)),
     enumerable: true,
     configurable: true,
   }) as VNextLightbulbAction
@@ -700,9 +700,9 @@ export class VNextLightbulbHost {
   query(q: VNextLightbulbQuery): VNextLightbulbAction[] {
     const rev = q.revision
     const diagRev = q.diagnosticsRevision ?? rev
-    const curSource = rev.source.slice(0, rev.source.utf16Length)
-    const diagSource = diagRev.id === rev.id ? curSource : diagRev.source.slice(0, diagRev.source.utf16Length)
-    const region = diagRev.id === rev.id ? null : changedUtf16Region(diagSource, curSource)
+    let source: string | undefined
+    const readSource = () => source ??= rev.source.slice(0, rev.source.utf16Length)
+    const region = diagRev.id === rev.id ? null : changedUtf16Region(diagRev.source.reader, rev.source.reader)
 
     const span: Utf16Span = q.range
       ? { start: Math.min(q.range.start, q.range.end), end: Math.max(q.range.start, q.range.end) }
@@ -751,7 +751,7 @@ export class VNextLightbulbHost {
         activeFixGroups.add(resolved.provider.fixAllGroup)
       }
       actions.push(
-        withLazyPreview(curSource, {
+        withLazyPreview(readSource, {
           title: resolved.title,
           kind: resolved.kind,
           isAutomatic: resolved.isAutomatic,
@@ -772,7 +772,7 @@ export class VNextLightbulbHost {
       if (!plan || plan.edits.length === 0) continue
       for (const kind of provider.kinds) {
         actions.push(
-          withLazyPreview(curSource, {
+          withLazyPreview(readSource, {
             title: provider.title,
             kind,
             isAutomatic: false,
@@ -806,11 +806,11 @@ export class VNextLightbulbHost {
         }
       }
       if (count < 2) continue
-      const arbitrated = resolveVNextEditPlan(proposed, curSource.length)
+      const arbitrated = resolveVNextEditPlan(proposed, rev.source.utf16Length)
       const plan = createEditPlan(rev, arbitrated.accepted, { label: groupTitle, origin: 'fixAll' })
       if (plan.edits.length === 0) continue
       actions.push(
-        withLazyPreview(curSource, {
+        withLazyPreview(readSource, {
           title: `${groupTitle} (${count})`,
           kind: 'source.fixAll',
           isAutomatic: true,

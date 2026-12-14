@@ -63,7 +63,7 @@ export function provideNeutralDocumentColors(backend: VNextSyntaxBackend): reado
 }
 
 export function provideNeutralDocumentSymbols(backend: VNextSyntaxBackend): readonly NeutralDocumentSymbol[] {
-  return sharedMonacoViews.extractAllViewsFused(backend.store.current).outline.map((entry) => ({
+  return sharedMonacoViews.extractOutlinePruned(backend.store.current).outline.map((entry) => ({
     name: entry.label || entry.kind,
     kind: entry.kind,
     start: entry.start,

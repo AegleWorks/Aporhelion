@@ -108,7 +108,11 @@ export class VNextDocumentStore {
   }
 
   static reopen(binaryArchive: Uint8Array): VNextDocumentStore {
-    return new VNextDocumentStore(rebaseArchivedRevision(deserializeVNextRevision(binaryArchive)))
+    return VNextDocumentStore.fromArchivedRevision(deserializeVNextRevision(binaryArchive))
+  }
+
+  static fromArchivedRevision(revision: VNextDocumentRevision): VNextDocumentStore {
+    return new VNextDocumentStore(rebaseArchivedRevision(revision))
   }
 
   get current(): VNextDocumentRevision { return this._current }
@@ -147,6 +151,7 @@ export class VNextDocumentStore {
       this.children.set(base.id, list)
       this.preferredChild.set(base.id, next.id)
       this._current = next
+      this.diagnosticsOverlay.advanceTagBalance(next)
       this.pruneHistoryIfNeeded()
       const scope = next.deltaFromParent?.repairScope
       this.recordRepairScope(scope)
@@ -256,6 +261,7 @@ export class VNextDocumentStore {
     if (!parent) return null
     this.preferredChild.set(parentId, this._current.id)
     this._current = parent
+    this.diagnosticsOverlay.advanceTagBalance(parent)
     return parent
   }
 
@@ -270,6 +276,7 @@ export class VNextDocumentStore {
     const target = this.revisions.get(targetId)
     if (!target) return null
     this._current = target
+    this.diagnosticsOverlay.advanceTagBalance(target)
     return target
   }
 

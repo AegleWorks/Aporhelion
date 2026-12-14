@@ -30,6 +30,7 @@ import {
   type RevisionId,
   type Utf16Edit,
   type Utf16Offset,
+  type Utf16Span,
   type VNextLayoutConfig,
 } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
@@ -121,10 +122,7 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     docId: string,
     sourceText: string,
   ): VNextSyntaxBackend {
-    const rev = chunkStore.loadDifferential(docId, sourceText)
-    const store = VNextDocumentStore.reopen(
-      VNextDocumentStore.open(rev.source.slice(0, rev.source.utf16Length), rev.dialectConfig, rev.syntax.config).saveBinary(),
-    )
+    const store = VNextDocumentStore.fromArchivedRevision(chunkStore.loadDifferential(docId, sourceText))
     return new VNextSyntaxBackend(store)
   }
 
@@ -221,9 +219,7 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     }
 
     const docLen = baseRev.source.utf16Length
-    const indexed = edits.map((edit, idx) => ({ edit, idx }))
-
-    for (const { edit } of indexed) {
+    for (const edit of edits) {
       if (
         !Number.isInteger(edit.start) ||
         !Number.isInteger(edit.end) ||
@@ -240,10 +236,10 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     }
 
     // Validate non-overlapping ranges in ascending order
-    const ascending = [...indexed].sort((a, b) => a.edit.start - b.edit.start || a.idx - b.idx)
+    const ascending = [...edits].sort((a, b) => a.start - b.start)
     for (let i = 1; i < ascending.length; i++) {
-      const prev = ascending[i - 1].edit
-      const curr = ascending[i].edit
+      const prev = ascending[i - 1]
+      const curr = ascending[i]
       if (curr.start < prev.end) {
         return {
           ok: false,
@@ -256,10 +252,9 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     }
 
     // Apply in descending start order as ONE consolidated revision & ONE undo step!
-    const descending = [...ascending].reverse().map((x) => x.edit)
-    const res = descending.length === 1
-      ? this.store.edit(descending[0])
-      : this.store.editBatch(descending, edits)
+    const res = ascending.length === 1
+      ? this.store.edit(ascending[0])
+      : this.store.editBatch(ascending.reverse(), edits)
     if (!res.ok) {
       this.store.checkout(baseRev.id)
       return { ok: false, snapshot: prevHandle, error: res.error }
@@ -338,7 +333,6 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     walkPreorder(
       rev.syntax,
       (n) => {
-        if (!kinds.has(n.kindName)) return
         out.push({
           occurrenceId: n.occurrenceId,
           kind: n.kindName,
@@ -350,6 +344,8 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
         })
       },
       rev.source,
+      undefined,
+      { kinds, parsed: rev.tokenIndex.root.pageCount > 0 },
     )
     return out
   }
@@ -363,10 +359,15 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     return { text: detailed.text, passedThrough: detailed.passedThrough }
   }
 
+  /** Returns crossed and unclosed tag diagnostics whose opener intersects the range. */
+  tagBalanceDiagnostics(range: Utf16Span): readonly BackendDiagnostic[] {
+    return this.store.diagnosticsOverlay.analyzeTagBalance(this.store.current, range)
+  }
+
   diagnostics(options?: DiagnosticsOverlayOptions): readonly BackendDiagnostic[] {
     const rev = this.store.current
     const run = this.store.diagnostics(options)
-    const src = rev.source.slice(0, rev.source.utf16Length)
+    const src = rev.source
     const mapped: BackendDiagnostic[] = run.diagnostics.map((d) => {
       let fixes = d.fixes
       let data = d.data
