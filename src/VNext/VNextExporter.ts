@@ -94,6 +94,7 @@ const OSU_UNWRAP_KINDS: ReadonlySet<string> = new Set([
   'fire', 'ice', 'ghost', 'glow', 'outline', 'emboss', 'engrave', 'pulse',
   'bounce', 'shake', 'levitate', 'fade-in', 'fade-out', 'card', 'glass',
   'neon-box', 'square', 'row', 'col', 'th', 'bg', 'hr', 'table', 'tr', 'td',
+  // `video` and `audio` are absent on purpose: they are osu!'s own [youtube] and [audio].
 ])
 
 function segmentsToOsuBBCode(segments: readonly StyledSegment[]): string {

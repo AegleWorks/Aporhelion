@@ -15,6 +15,7 @@ import {
   compileVNextCompositions,
   compileVNextCompositionText,
 } from './VNextComposition'
+import { exportVNextBBCode } from './VNextExporter'
 import { getVNextRootView } from './VNextCommands'
 import { spaceWidth } from '../Composition/OsuTextMeasurer'
 
@@ -173,6 +174,15 @@ i love recieving dms[/pane]
       for (const bad of ['Syntax/RedNode', 'Syntax/GreenNode', 'Visitors/HTMLRenderer', 'Visitors/Visitor', 'Visitors/MarkdownExporter', 'Raster/', 'Composition/compileText']) {
         expect(importLines, `${file} must not import ${bad}`).not.toContain(bad)
       }
+    }
+  })
+})
+
+describe('exportVNextBBCode → osu!', () => {
+  it("keeps osu!'s own media tags", () => {
+    for (const source of ['[youtube]AAAAAAAAAAA[/youtube]', '[audio]https://a.test/b.mp3[/audio]']) {
+      const rev = makeRev(source, 'miliastry')
+      expect(exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })).toBe(source)
     }
   })
 })

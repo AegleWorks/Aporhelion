@@ -53,7 +53,7 @@ export interface BackendRevisionDelta {
 export interface BackendDiagnostic {
   readonly code: string
   readonly tier: 'local' | 'contextual' | 'global'
-  readonly severity: 'error' | 'warning' | 'info'
+  readonly severity: 'error' | 'warning' | 'info' | 'hint'
   readonly message: string
   readonly occurrenceId: OccurrenceId
   readonly start: Utf16Offset

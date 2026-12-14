@@ -42,7 +42,7 @@ function chain(graph: Map<string, string[]>, from: string, to: string): string[]
     const file = queue.shift()!
     if (file === goal) {
       const path: string[] = []
-      for (let at: string | null = goal; at !== null; at = previous.get(at) ?? null) path.unshift(relative(SRC, at))
+      for (let at: string | null = goal; at !== null; at = previous.get(at) ?? null) path.unshift(relative(SRC, at).replaceAll('\\', '/'))
       return path
     }
     for (const next of graph.get(file) ?? []) {
