@@ -16,7 +16,7 @@ import type { BackendRevisionDelta } from './backendContract'
 import type { OccurrenceId, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { findByOccurrenceId, findEnclosingRenderedOccurrenceId, walkTopLevel } from './SyntaxCursor'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
+import { UNSAFE_PROSE_ANCESTORS, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk, type VNextSyntaxSnapshot } from './SyntaxSnapshot'
 import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
 
 export interface VNextPatchStats {
@@ -627,6 +627,169 @@ function findSingleEnclosingPatchedTarget(
   return null
 }
 
+// ─── Text-leaf patch ────────────────────────────────────────────────────────
+//
+// A prose keystroke changes one text leaf and nothing else (see the
+// `fast-prose` repair in DocumentRevision: no tag, bracket, newline or link
+// marker can be involved). In folio mode every text leaf renders as its own
+// `<span class="bb-line" data-bb-leaf="<occ>">`, so the only DOM that has to
+// change is that span's text. Rendering the enclosing element to HTML,
+// parsing it and morphing it against the live tree re-did the whole container
+// on every key: a `[centre]` or `[box]` holding the page cost the page.
+
+/** Characters that can change pairing, line structure or escaping semantics. */
+const LEAF_SYNTAX_RE = /[\[\]\r\n@\\<>]/
+/** Markers that can turn prose into a link (same as the fast-prose guard). */
+const LEAF_RISKY_RE = /:\/\/|www\./i
+
+interface TextLeafHit {
+  readonly occId: OccurrenceId
+  readonly start: number
+  readonly end: number
+}
+
+/**
+ * The plain text leaf covering `[from, to]`, or `null` when the range leaves
+ * one leaf, the leaf is synthetic, or any ancestor renders its text as
+ * something other than prose (`url`, `code`, media, titles…).
+ */
+function textLeafCovering(snapshot: VNextSyntaxSnapshot, from: number, to: number): TextLeafHit | null {
+  const probes = from < to ? [from] : from > 0 ? [from, from - 1] : [from]
+  for (const probe of probes) {
+    const hit = textLeafAt(snapshot, probe)
+    if (hit && hit.start <= from && to <= hit.end) return hit
+  }
+  return null
+}
+
+function textLeafAt(snapshot: VNextSyntaxSnapshot, probe: number): TextLeafHit | null {
+  const kinds = snapshot.kinds
+  type Item = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
+  let item = snapshot.root as Item
+  let base = 0
+  for (;;) {
+    if (item.kind === 'container') {
+      if (UNSAFE_PROSE_ANCESTORS.has(kinds[item.kindId])) return null
+      const bodyStart: number = base + item.leading
+      if (probe < bodyStart || probe >= bodyStart + item.body.utf16Width) return null
+      item = item.body
+      base = bodyStart
+      continue
+    }
+    if (item.kind === 'branch') {
+      let off = base
+      let next: Item | null = null
+      for (const child of item.children) {
+        const end = off + child.utf16Width
+        if (probe < end) { next = child; break }
+        off = end
+      }
+      if (!next) return null
+      item = next
+      base = off
+      continue
+    }
+    const chunk: VNextSyntaxChunk = item
+    const slot = chunk.findSlotAtLocalOffset(probe - base)
+    if (slot < 0 || chunk.subtreeSize(slot) !== 1) return null
+    if (kinds[chunk.kindId(slot)] !== 'text' || chunk.syntheticText(slot) !== undefined) return null
+    for (let cur = slot; chunk.parentDelta(cur) > 0;) {
+      cur -= chunk.parentDelta(cur)
+      if (UNSAFE_PROSE_ANCESTORS.has(kinds[chunk.kindId(cur)])) return null
+    }
+    const start = base + chunk.startDelta(slot)
+    return { occId: chunk.occurrenceId(slot), start, end: start + chunk.width(slot) }
+  }
+}
+
+const lastLeafTarget = new WeakMap<HTMLElement, Element>()
+
+/**
+ * @internal The text-leaf path's switch and hit counter, for tests, benches
+ * and as a kill switch: with `enabled` off every edit takes the enclosing
+ * element path, exactly as before the leaf path existed.
+ */
+export const vnextLeafPatch = { enabled: true, hits: 0 }
+
+/**
+ * Rewrites one leaf span from the leaf's own render. Returns `false`, having
+ * touched nothing, when the span is not mounted or the render is not the
+ * single plain leaf span this path expects.
+ */
+function patchTextLeaf(
+  container: HTMLElement,
+  rev: VNextDocumentRevision,
+  leaf: TextLeafHit,
+  renderOptions: VNextRenderOptions,
+): boolean {
+  if (!vnextLeafPatch.enabled) return false
+  const key = String(leaf.occId)
+  const cached = lastLeafTarget.get(container)
+  const el = cached && cached.getAttribute('data-bb-leaf') === key && container.contains(cached)
+    ? cached
+    : container.querySelector(`[data-bb-leaf="${key}"]`)
+  if (!el) return false
+
+  const html = renderVNextDocumentHtml(rev.syntax, rev.source, {
+    ...renderOptions,
+    revision: rev,
+    emitOccurrenceIds: true,
+    emitNodeIds: true,
+    onlyOccurrenceId: leaf.occId,
+  })
+  const open = `<span class="bb-line" data-node-id="${key}" data-bb-leaf="${key}">`
+  if (!html.startsWith(open) || !html.endsWith('</span>')) return false
+  const inner = html.slice(open.length, -'</span>'.length)
+
+  if (!inner.includes('<') && !inner.includes('&')) {
+    // Plain text: the escaped form IS the text. Write the Text node in place.
+    const only = el.firstChild
+    if (only && only === el.lastChild && only.nodeType === 3) {
+      if ((only as Text).data !== inner) (only as Text).data = inner
+    } else {
+      el.textContent = inner
+    }
+  } else {
+    if (inner.includes('<')) {
+      // Markup inside the leaf (autolinked text): make sure the render was
+      // the one span and nothing after it.
+      const tpl = container.ownerDocument.createElement('template')
+      tpl.innerHTML = html
+      if (tpl.content.childNodes.length !== 1) return false
+    }
+    if (el.innerHTML !== inner) el.innerHTML = inner
+  }
+  lastLeafTarget.set(container, el)
+  vnextLeafPatch.hits++
+  return true
+}
+
+/**
+ * Several revisions coalesced into one frame (a held key): the change between
+ * them is a leaf patch when both sides agree it lives inside the same plain
+ * text leaf, and neither side's leaf text holds anything that could have
+ * changed pairing, lines or links on the way.
+ */
+function leafAcrossRevisions(
+  prevRev: VNextDocumentRevision,
+  rev: VNextDocumentRevision,
+  prefix: number,
+  suffix: number,
+): TextLeafHit | null {
+  const prevLen = prevRev.source.utf16Length
+  const nextLen = rev.source.utf16Length
+  const next = textLeafCovering(rev.syntax, prefix, nextLen - suffix)
+  if (!next) return null
+  const prev = textLeafCovering(prevRev.syntax, prefix, prevLen - suffix)
+  if (!prev || prev.occId !== next.occId || prev.start !== next.start) return null
+  if (prev.end - prev.start + (nextLen - prevLen) !== next.end - next.start) return null
+  for (const [r, hit] of [[prevRev, prev], [rev, next]] as const) {
+    const text = r.source.slice(hit.start, hit.end)
+    if (LEAF_SYNTAX_RE.test(text) || LEAF_RISKY_RE.test(text)) return null
+  }
+  return next
+}
+
 /**
  * Delta-driven fast-prose & multi-revision surgical DOM patcher (zero
  * `<div data-vnext-block>` wrappers, zero full-document HTML render, zero
@@ -659,6 +822,9 @@ export function tryPatchVNextFastProse(
   let renderOccId: OccurrenceId | null = null
   if (delta?.repairScope === 'fast-prose' && delta.utf16Edits.length === 1) {
     const edit = delta.utf16Edits[0]
+    // The repair already proved the edit stays inside one prose leaf.
+    const leaf = textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
+    if (leaf && patchTextLeaf(container, rev, leaf, renderOptions)) return true
     const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
     if (occId === null) return false
     const cached = lastProseTarget.get(container)
@@ -678,6 +844,8 @@ export function tryPatchVNextFastProse(
     const maxCommon = Math.min(prevLen, nextLen)
     if (prefix + suffix > maxCommon) suffix = maxCommon - prefix
     if (prefix === prevLen && prefix === nextLen) return true
+    const leaf = leafAcrossRevisions(prevRev, rev, prefix, suffix)
+    if (leaf && patchTextLeaf(container, rev, leaf, renderOptions)) return true
     const matched = findSingleEnclosingPatchedTarget(prevRev, rev, prefix, suffix, container)
     if (matched === null) {
       return trySpliceTopLevelRange(container, prevRev, rev, prefix, suffix, renderOptions)

@@ -20,9 +20,18 @@ export type TokenSource = DocumentTokens | TokenResolverFn
  * with and without leading `$`.
  * If source is already a function, passes it through.
  */
+function hasAnyOwnKey(record?: Record<string, string>): boolean {
+  if (!record) return false
+  for (const _ in record) {
+    if (Object.prototype.hasOwnProperty.call(record, _)) return true
+  }
+  return false
+}
+
 export function toTokenResolver(source?: TokenSource): TokenResolverFn | undefined {
   if (!source) return undefined
   if (typeof source === 'function') return source
+  if (!hasAnyOwnKey(source.palette) && !hasAnyOwnKey(source.variables)) return undefined
 
   return (name: string): string | undefined => {
     const bare = name.startsWith('$') ? name.slice(1) : name

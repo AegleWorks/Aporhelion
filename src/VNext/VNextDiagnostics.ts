@@ -225,7 +225,7 @@ function materializeDiagData(raw: unknown, offset: Utf16Offset): unknown {
 export class VNextDiagnosticsOverlay {
   private readonly localCache = new Map<string, LocalChunkEntry>()
   private readonly contextualCache = new Map<string, readonly RelativeDiagnostic[]>()
-  private readonly maxCacheEntries = 4096
+  private readonly maxCacheEntries = 1024
   private tagBalance?: {
     revision: VNextDocumentRevision
     index: TagBalanceIndex

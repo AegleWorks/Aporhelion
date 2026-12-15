@@ -7,7 +7,7 @@
 
 import { scanVNextTokens, VNEXT_TOK_CLOSE, VNEXT_TOK_OPEN } from './VNextLexer'
 import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
 import { findPhysicalCloser } from './SourceSnapshot'
 import type { VNextSyntaxChunk, VNextContainerNode, VNextChildBranch } from './SyntaxSnapshot'
@@ -176,7 +176,7 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
         const attr = extractSourceAttrText(rev.source, n.utf16Start, n.leading)
         if (attr && /\[list\b/i.test(attr)) pendingListInBox = n.occurrenceId
       }
-    }, undefined, undefined, { kinds: LIST_CARRIER_KINDS, parsed: rev.tokenIndex.root.pageCount > 0 })
+    }, undefined, undefined, { kinds: LIST_CARRIER_KINDS, parsed: hasParsedTokens(rev) })
     return carriers
   }
 }

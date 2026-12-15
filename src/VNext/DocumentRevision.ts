@@ -22,7 +22,10 @@ import {
 } from './contracts'
 import { hasPhysicalCloser, VNextSourceSnapshot } from './SourceSnapshot'
 import {
+  allocateCompactChunkColumns,
+  allocateCompactUintArray,
   buildVNextBranchTree,
+  computeCompactChunkLayout,
   demoteContainerToChunk,
   promoteChunkToContainer,
   UNSAFE_PROSE_ANCESTORS,
@@ -116,6 +119,7 @@ function packSubtreesToVNextChunk(
   let totalBlocks = 0
   let totalLandmarks = 0
   let totalFlags = 0
+  let maxLT = 0
   for (let i = 0; i < roots.length; i++) {
     const r = roots[i]
     totalRows += col.sizes[r]
@@ -124,17 +128,22 @@ function packSubtreesToVNextChunk(
     totalLandmarks += col.landmarks[r]
     totalFlags |= col.flags[r]
   }
+  const scanMaxLT = (postRow: number): void => {
+    const l = col.leading[postRow]
+    const t = col.trailing[postRow]
+    if (l > maxLT) maxLT = l
+    if (t > maxLT) maxLT = t
+    const first = col.firstChild[postRow]
+    const count = col.childCounts[postRow]
+    for (let i = 0; i < count; i++) scanMaxLT(col.children[first + i])
+  }
+  for (let i = 0; i < roots.length; i++) scanMaxLT(roots[i])
 
-  const buffer = new ArrayBuffer(totalRows * COLS * U32_BYTES)
-  const startDelta = new Uint32Array(buffer, 0 * totalRows * U32_BYTES, totalRows)
-  const width = new Uint32Array(buffer, 1 * totalRows * U32_BYTES, totalRows)
-  const leading = new Uint32Array(buffer, 2 * totalRows * U32_BYTES, totalRows)
-  const trailing = new Uint32Array(buffer, 3 * totalRows * U32_BYTES, totalRows)
-  const subtreeSize = new Uint32Array(buffer, 4 * totalRows * U32_BYTES, totalRows)
-  const parentDelta = new Uint32Array(buffer, 5 * totalRows * U32_BYTES, totalRows)
-  const flags = new Uint32Array(buffer, 6 * totalRows * U32_BYTES, totalRows)
-  const kindIds = new Uint16Array(totalRows)
-  const rootSlots = new Uint32Array(roots.length)
+  const layout = computeCompactChunkLayout(totalRows, totalWidth, maxLT, totalFlags)
+  const { buffer, startDelta, width, leading, trailing, subtreeSize, parentDelta, flags } =
+    allocateCompactChunkColumns(totalRows, layout)
+  const kindIds = col.kinds.length <= 256 ? new Uint8Array(totalRows) : new Uint16Array(totalRows)
+  const rootSlots = allocateCompactUintArray(roots.length, totalRows)
 
   const range = occAlloc.allocateRange(totalRows)
   // Source-backed nodes decode attrText on-demand from source.slice(start, start + leading).
@@ -151,7 +160,7 @@ function packSubtreesToVNextChunk(
     trailing[slot] = col.trailing[postRow]
     subtreeSize[slot] = col.sizes[postRow]
     parentDelta[slot] = parentSlot < 0 ? 0 : slot - parentSlot
-    flags[slot] = col.flags[postRow]
+    if (flags !== null) flags[slot] = col.flags[postRow]
     const kid = col.kindIds[postRow]
     kindIds[slot] = kid
 
@@ -190,6 +199,7 @@ function packSubtreesToVNextChunk(
     occMax: range.end,
     occContiguous: true,
     buffer,
+    layout,
     kindIds,
     occIds: null,
     rootSlots,
@@ -276,22 +286,45 @@ export interface VNextDocumentRevision extends DocumentRevision {
   readonly source: VNextSourceSnapshot
   readonly syntax: VNextSyntaxSnapshot
   readonly tokenIndex: VNextTokenIndex
+  /** True when this revision originated from a parsed source (not a synthetic tree), without forcing lazy tokenIndex hydration. */
+  readonly hasParsedTokenIndex?: boolean
   readonly tokenTelemetry?: TokenSpliceTelemetry
   readonly occAllocator: BoundedIdAllocator<OccurrenceId>
 }
 
-/** Assign a runtime revision ID when a persisted snapshot becomes a live document. */
+/** O(1) check for whether `rev` has parsed token coverage without hydrating a lazy `tokenIndex`. */
+export function hasParsedTokens(rev: VNextDocumentRevision): boolean {
+  if (rev.hasParsedTokenIndex !== undefined) return rev.hasParsedTokenIndex
+  return rev.tokenIndex.root.pageCount > 0
+}
+
+/** Assign a runtime revision ID when a persisted snapshot becomes a live document (preserving lazy tokenIndex). */
 export function rebaseArchivedRevision(revision: VNextDocumentRevision): VNextDocumentRevision {
   const id = revisionIdAllocator.allocate()
-  return {
-    ...revision,
+  const rebased: VNextDocumentRevision = {
     id,
     parentRevisionId: null,
     historyBranchId: branchIdAllocator.allocate(),
-    deltaFromParent: null,
+    source: revision.source,
     syntax: new VNextSyntaxSnapshot({ ...revision.syntax, revisionId: id }),
+    tokenIndex: undefined as unknown as VNextTokenIndex,
+    ...(revision.hasParsedTokenIndex !== undefined ? { hasParsedTokenIndex: revision.hasParsedTokenIndex } : {}),
+    ...(revision.tokenTelemetry !== undefined ? { tokenTelemetry: revision.tokenTelemetry } : {}),
+    deltaFromParent: null,
+    dialectConfig: revision.dialectConfig,
     occAllocator: new BoundedIdAllocator<OccurrenceId>('OccurrenceId', revision.syntax.nextOccurrenceId),
   }
+  const desc = Object.getOwnPropertyDescriptor(revision, 'tokenIndex')
+  if (desc && desc.get) {
+    Object.defineProperty(rebased, 'tokenIndex', {
+      get: desc.get,
+      enumerable: true,
+      configurable: true,
+    })
+  } else {
+    ;(rebased as { tokenIndex: VNextTokenIndex }).tokenIndex = revision.tokenIndex
+  }
+  return rebased
 }
 
 /** Reuse tokens from indexing or isolation checks when available. */
@@ -343,6 +376,7 @@ export function createDocumentRevision(
     source,
     syntax,
     tokenIndex,
+    hasParsedTokenIndex: true,
     deltaFromParent: null,
     dialectConfig,
     occAllocator: occAlloc,
@@ -1305,16 +1339,11 @@ export function createSyntheticRevision(
     totalWidth += measureWidth(c)
   }
 
-  const buffer = new ArrayBuffer(totalRows * COLS * U32_BYTES)
-  const startDelta = new Uint32Array(buffer, 0 * totalRows * U32_BYTES, totalRows)
-  const width = new Uint32Array(buffer, 1 * totalRows * U32_BYTES, totalRows)
-  const leading = new Uint32Array(buffer, 2 * totalRows * U32_BYTES, totalRows)
-  const trailing = new Uint32Array(buffer, 3 * totalRows * U32_BYTES, totalRows)
-  const subtreeSize = new Uint32Array(buffer, 4 * totalRows * U32_BYTES, totalRows)
-  const parentDelta = new Uint32Array(buffer, 5 * totalRows * U32_BYTES, totalRows)
-  const flags = new Uint32Array(buffer, 6 * totalRows * U32_BYTES, totalRows)
-  const kindIds = new Uint16Array(totalRows)
-  const rootSlots = new Uint32Array(children.length)
+  const layout = computeCompactChunkLayout(totalRows, totalWidth, 0, 0)
+  const { buffer, startDelta, width, leading, trailing, subtreeSize, parentDelta } =
+    allocateCompactChunkColumns(totalRows, layout)
+  const kindIds = kinds.length <= 256 ? new Uint8Array(totalRows) : new Uint16Array(totalRows)
+  const rootSlots = allocateCompactUintArray(children.length, totalRows)
   const syntheticTexts = new Map<number, string>()
   const attrTexts = new Map<number, string>()
 
@@ -1334,7 +1363,6 @@ export function createSyntheticRevision(
     trailing[slot] = 0
     subtreeSize[slot] = sz
     parentDelta[slot] = parentSlot < 0 ? 0 : slot - parentSlot
-    flags[slot] = 0
     kindIds[slot] = intern(node.kind)
     if (node.text !== undefined) syntheticTexts.set(slot, node.text)
     if (node.attrText !== undefined) attrTexts.set(slot, node.attrText)
@@ -1363,6 +1391,7 @@ export function createSyntheticRevision(
     occMax: range.end,
     occContiguous: true,
     buffer,
+    layout,
     kindIds,
     occIds: null,
     rootSlots,
@@ -1395,6 +1424,7 @@ export function createSyntheticRevision(
     source: VNextSourceSnapshot.fromString(sourceParts.join('')),
     syntax,
     tokenIndex: new VNextTokenIndex([], dialectConfig.pairing, layoutConfig),
+    hasParsedTokenIndex: false,
     deltaFromParent: null,
     dialectConfig,
     occAllocator: occAlloc,

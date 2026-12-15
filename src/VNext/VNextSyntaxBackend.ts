@@ -33,7 +33,7 @@ import {
   type Utf16Span,
   type VNextLayoutConfig,
 } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import {
   findAncestorsAtOffset,
   findAtOffset,
@@ -47,7 +47,7 @@ import {
   type VNextToggleFormat,
 } from './SyntaxCursor'
 import type { DiagnosticsOverlayOptions } from './VNextDiagnostics'
-import { VNextDocumentStore } from './VNextDocumentStore'
+import { VNextDocumentStore, type VNextHibernateResult } from './VNextDocumentStore'
 import { exportVNextBBCodeDetailed } from './VNextExporter'
 import {
   VNextDifferentialChunkStore,
@@ -109,12 +109,17 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     source: string,
     dialectConfig?: DialectConfig,
     layoutConfig: VNextLayoutConfig = EXPERIMENTAL_REFERENCE_LAYOUT,
+    maxHistoryRevisions = 256,
   ): VNextSyntaxBackend {
-    return new VNextSyntaxBackend(VNextDocumentStore.open(source, dialectConfig, layoutConfig))
+    return new VNextSyntaxBackend(VNextDocumentStore.open(source, dialectConfig, layoutConfig, maxHistoryRevisions))
   }
 
-  static reopenArchive(binaryArchive: Uint8Array): VNextSyntaxBackend {
-    return new VNextSyntaxBackend(VNextDocumentStore.reopen(binaryArchive))
+  static reopenArchive(
+    binaryArchive: Uint8Array,
+    knownSource?: string,
+    maxHistoryRevisions = 256,
+  ): VNextSyntaxBackend {
+    return new VNextSyntaxBackend(VNextDocumentStore.reopen(binaryArchive, knownSource, maxHistoryRevisions))
   }
 
   static reopenDifferential(
@@ -345,7 +350,7 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
       },
       rev.source,
       undefined,
-      { kinds, parsed: rev.tokenIndex.root.pageCount > 0 },
+      { kinds, parsed: hasParsedTokens(rev) },
     )
     return out
   }
@@ -504,6 +509,20 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     return () => {
       set.delete(listener)
     }
+  }
+
+  /**
+   * Release off-screen or background-tab RAM (dehydrates pool-backed chunks/titles,
+   * evicts cached chunk HTML & diagnostic caches) while keeping document semantics 100% intact.
+   */
+  hibernate(
+    keepRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset },
+    options?: { readonly retainRevisions?: number },
+  ): VNextHibernateResult {
+    if (this._disposed) {
+      return { chunksDehydrated: 0, titlesDehydrated: 0, revisionsPruned: 0, estimatedBytesFreed: 0 }
+    }
+    return this.store.hibernate(keepRange, options)
   }
 
   dispose(): void {

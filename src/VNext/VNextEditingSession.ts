@@ -1,4 +1,5 @@
 import { SourceText } from '../Source/SourceText'
+import { hasParsedTokens } from './DocumentRevision'
 import type { VNextSyntaxBackend } from './VNextSyntaxBackend'
 import type { OccurrenceId, Utf16Edit, Utf16Offset } from './contracts'
 import { extractSourceAttrText, findAtOffset, findByOccurrenceId, walkPreorder, walkTopLevel } from './SyntaxCursor'
@@ -106,7 +107,7 @@ export class VNextEditingSession {
         start: cursor.utf16Start,
         end: cursor.utf16End,
       })
-    }, undefined, undefined, { kinds: targetKinds, parsed: rev.tokenIndex.root.pageCount > 0 })
+    }, undefined, undefined, { kinds: targetKinds, parsed: hasParsedTokens(rev) })
     return out
   }
 

@@ -11,7 +11,7 @@
 
 import { VNEXT_FLAG_HAS_COLOR } from './VNextParser'
 import type { OccurrenceId, Utf16Offset } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, walkPreorder } from './SyntaxCursor'
 import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
 
@@ -127,7 +127,7 @@ export class VNextQueryViewsCache {
   clear(): void { this.byChunk = new WeakMap() }
 
   forEachColor(rev: VNextDocumentRevision, visit: ColorVisitor): void {
-    if (rev.tokenIndex.root.pageCount > 0 && !(rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
+    if (hasParsedTokens(rev) && !(rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
     this.collect(rev, visit)
   }
 
@@ -182,7 +182,7 @@ export class VNextQueryViewsCache {
 
   private collect(rev: VNextDocumentRevision, onColor?: ColorVisitor): FusedQueryViewsResult {
     // Synthetic trees have no token pages or parser flags.
-    const pruneColors = onColor && rev.tokenIndex.root.pageCount > 0
+    const pruneColors = onColor && hasParsedTokens(rev)
     const outline: OutlineEntry[] = []
     const sections: DetectedSection[] = []
     const colors: ColorSpan[] = []

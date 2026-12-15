@@ -32,6 +32,7 @@ export class VNextPluginRegistry {
   private _version = 1
 
   get version(): number { return this._version }
+  get isEmpty(): boolean { return this.byTag.size === 0 }
 
   register(def: VNextPluginTagDefinition): void {
     const tag = def.tagName.toLowerCase()

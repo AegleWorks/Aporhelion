@@ -13,6 +13,7 @@ import {
   type RevisionId,
   type TransactionResult,
   type Utf16Edit,
+  type Utf16Offset,
   type VNextLayoutConfig,
 } from './contracts'
 import {
@@ -29,9 +30,16 @@ import type { ChunkStorageBreakdown } from './SyntaxSnapshot'
 import { VNextContextInterner } from './TokenIndex'
 import { VNextDiagnosticsOverlay, type DiagnosticsOverlayOptions, type DiagnosticsRunResult } from './VNextDiagnostics'
 import { exportVNextBBCode } from './VNextExporter'
-import { deserializeVNextRevision, serializeVNextRevision } from './VNextPersistence'
+import { deserializeVNextRevision, evictViewportHtmlString, serializeVNextRevision, tryGetCachedViewportHtml } from './VNextPersistence'
 import { VNextPluginRegistry } from './VNextPlugins'
-import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { evictChunkHtmlCacheFor, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+
+export interface VNextHibernateResult {
+  readonly chunksDehydrated: number
+  readonly titlesDehydrated: number
+  readonly revisionsPruned: number
+  readonly estimatedBytesFreed: number
+}
 
 export interface RepairTelemetry {
   fastProse: number
@@ -107,12 +115,12 @@ export class VNextDocumentStore {
     return new VNextDocumentStore(createDocumentRevision(source, dialectConfig, layoutConfig), maxHistoryRevisions)
   }
 
-  static reopen(binaryArchive: Uint8Array): VNextDocumentStore {
-    return VNextDocumentStore.fromArchivedRevision(deserializeVNextRevision(binaryArchive))
+  static reopen(binaryArchive: Uint8Array, knownSource?: string, maxHistoryRevisions = 256): VNextDocumentStore {
+    return VNextDocumentStore.fromArchivedRevision(deserializeVNextRevision(binaryArchive, knownSource), maxHistoryRevisions)
   }
 
-  static fromArchivedRevision(revision: VNextDocumentRevision): VNextDocumentStore {
-    return new VNextDocumentStore(rebaseArchivedRevision(revision))
+  static fromArchivedRevision(revision: VNextDocumentRevision, maxHistoryRevisions = 256): VNextDocumentStore {
+    return new VNextDocumentStore(rebaseArchivedRevision(revision), maxHistoryRevisions)
   }
 
   get current(): VNextDocumentRevision { return this._current }
@@ -222,7 +230,48 @@ export class VNextDocumentStore {
     }
   }
 
+  /**
+   * Release decoded syntax columns, cached HTML strings, diagnostic caches, and stale history
+   * without losing document state (pool-backed chunks re-hydrate transparently in ~0.03 ms).
+   * When `keepRange` is given, syntax chunks overlapping `[start, end)` remain hot in RAM.
+   */
+  hibernate(
+    keepRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset },
+    options?: { readonly retainRevisions?: number },
+  ): VNextHibernateResult {
+    const { chunksDehydrated, titlesDehydrated, bytesFreed } = this._current.syntax.dehydrate(keepRange)
+    const htmlCacheFreed = evictChunkHtmlCacheFor(this._current.syntax)
+    const viewportHtmlFreed = keepRange ? 0 : evictViewportHtmlString(this._current)
+    this.diagnosticsOverlay.clearCache()
+
+    let revisionsPruned = 0
+    const retain = options?.retainRevisions ?? (keepRange ? this.maxHistoryRevisions : 8)
+    if (this.revisions.size > retain) {
+      const toRemove = this.revisions.size - retain
+      for (const id of this.revisions.keys()) {
+        if (id === this._current.id) continue
+        const evicted = this.revisions.get(id)
+        if (evicted) evictChunkHtmlCacheFor(evicted.syntax)
+        this.revisions.delete(id)
+        this.children.delete(id)
+        this.preferredChild.delete(id)
+        revisionsPruned++
+        if (revisionsPruned >= toRemove) break
+      }
+    }
+
+    return {
+      chunksDehydrated,
+      titlesDehydrated,
+      revisionsPruned,
+      estimatedBytesFreed: bytesFreed + htmlCacheFreed + viewportHtmlFreed,
+    }
+  }
+
   dispose(): void {
+    for (const rev of this.revisions.values()) {
+      evictChunkHtmlCacheFor(rev.syntax)
+    }
     this.revisions.clear()
     this.children.clear()
     this.preferredChild.clear()
@@ -319,12 +368,15 @@ export class VNextDocumentStore {
   }
 
   renderHtml(options?: VNextRenderOptions): string {
-    return renderVNextDocumentHtml(this._current.syntax, this._current.source, {
+    const merged: VNextRenderOptions = {
       pluginRegistry: this.pluginRegistry,
       revision: this._current,
       dedicatedQueries: this.dedicatedQueries,
       ...options,
-    })
+    }
+    const cached = tryGetCachedViewportHtml(this._current, merged)
+    if (cached !== null) return cached
+    return renderVNextDocumentHtml(this._current.syntax, this._current.source, merged)
   }
 
   exportBBCode(): string {

@@ -49,9 +49,91 @@ interface ChunkHtmlCacheEntry {
   readonly eatOut: number
   readonly eatFromGhostOut: boolean
   readonly ghostSwallowedOut: boolean
+  readonly chars: number
 }
 
-const CHUNK_HTML_CACHE = new WeakMap<VNextSyntaxChunk, ChunkHtmlCacheEntry>()
+/**
+ * Global byte-budgeted LRU cache for rendered chunk HTML.
+ *
+ * Replaces the former unbounded WeakMap (which pinned ~5.5 MB of UTF-16 HTML strings
+ * per open 500 KB tab indefinitely) with a strict global cap (~3 MB max across all tabs)
+ * and explicit eviction hooks for hibernation / disposal.
+ */
+const CHUNK_HTML_CACHE_MAX_CHARS = 1_500_000
+const CHUNK_HTML_CACHE_MAX_ENTRIES = 1_024
+const CHUNK_HTML_CACHE = new Map<VNextSyntaxChunk, ChunkHtmlCacheEntry>()
+let chunkHtmlCacheTotalChars = 0
+
+function getCachedChunkHtml(chunk: VNextSyntaxChunk): ChunkHtmlCacheEntry | undefined {
+  const hit = CHUNK_HTML_CACHE.get(chunk)
+  if (hit !== undefined) {
+    // Refresh LRU order in O(1)
+    CHUNK_HTML_CACHE.delete(chunk)
+    CHUNK_HTML_CACHE.set(chunk, hit)
+  }
+  return hit
+}
+
+function setCachedChunkHtml(chunk: VNextSyntaxChunk, entry: Omit<ChunkHtmlCacheEntry, 'chars'>): void {
+  const chars = entry.html.length + entry.trailingBreak.length
+  if (chars > CHUNK_HTML_CACHE_MAX_CHARS) return
+  const prev = CHUNK_HTML_CACHE.get(chunk)
+  if (prev !== undefined) {
+    chunkHtmlCacheTotalChars -= prev.chars
+    CHUNK_HTML_CACHE.delete(chunk)
+  }
+  while (
+    CHUNK_HTML_CACHE.size >= CHUNK_HTML_CACHE_MAX_ENTRIES ||
+    chunkHtmlCacheTotalChars + chars > CHUNK_HTML_CACHE_MAX_CHARS
+  ) {
+    const oldest = CHUNK_HTML_CACHE.entries().next().value as [VNextSyntaxChunk, ChunkHtmlCacheEntry] | undefined
+    if (!oldest) break
+    CHUNK_HTML_CACHE.delete(oldest[0])
+    chunkHtmlCacheTotalChars -= oldest[1].chars
+  }
+  CHUNK_HTML_CACHE.set(chunk, { ...entry, chars })
+  chunkHtmlCacheTotalChars += chars
+}
+
+/** Evict all cached chunk HTML entries belonging to `snapshot` (returns estimated bytes freed). */
+export function evictChunkHtmlCacheFor(snapshot: VNextSyntaxSnapshot): number {
+  if (CHUNK_HTML_CACHE.size === 0) return 0
+  let freedChars = 0
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch) => {
+    if (item.kind === 'chunk') {
+      const hit = CHUNK_HTML_CACHE.get(item)
+      if (hit !== undefined) {
+        CHUNK_HTML_CACHE.delete(item)
+        chunkHtmlCacheTotalChars -= hit.chars
+        freedChars += hit.chars
+      }
+      return
+    }
+    if (item.kind === 'container') {
+      visit(item.body)
+      return
+    }
+    for (let i = 0; i < item.children.length; i++) visit(item.children[i])
+  }
+  visit(snapshot.root)
+  return freedChars * 2
+}
+
+/** Clear the entire global chunk HTML cache (returns estimated bytes freed). */
+export function clearChunkHtmlCache(): number {
+  const freedBytes = chunkHtmlCacheTotalChars * 2
+  CHUNK_HTML_CACHE.clear()
+  chunkHtmlCacheTotalChars = 0
+  return freedBytes
+}
+
+export function getChunkHtmlCacheStats(): { readonly entries: number; readonly totalChars: number; readonly estimatedBytes: number } {
+  return {
+    entries: CHUNK_HTML_CACHE.size,
+    totalChars: chunkHtmlCacheTotalChars,
+    estimatedBytes: chunkHtmlCacheTotalChars * 2,
+  }
+}
 
 export const VNEXT_RENDERER_COVERAGE = Object.freeze({
   implemented: [
@@ -534,9 +616,8 @@ export function renderVNextDocumentHtml(
   const plugins = options.pluginRegistry
   const hasOsuTitleClaims = Boolean(options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu')
   const canUseChunkCache =
-    !options.windowRange &&
     !tokenResolver &&
-    (!plugins || plugins.version === 1) &&
+    (!plugins || plugins.isEmpty) &&
     !options.mentionResolver &&
     !options.timestampResolver &&
     !options.mediaProxy &&
@@ -853,7 +934,7 @@ export function renderVNextDocumentHtml(
               reader: rawAttr,
               slice: (s, e) => rawAttr.slice(s, e),
               checksumUtf16: () => 0,
-            }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined })
+            }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined, windowRange: undefined, onlyOccurrenceId: undefined })
           : folioMode
             ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${escapeHtml(displayTitle)}</span>`
             : escapeHtml(displayTitle)
@@ -1382,8 +1463,12 @@ export function renderVNextDocumentHtml(
       emit(singleSlot)
       return
     }
+    const win = options.windowRange
+    const chunkInsideWindow =
+      !win || (baseOff > win.start && baseOff + chunk.utf16Width < win.end)
     const cacheEligible =
       canUseChunkCache &&
+      chunkInsideWindow &&
       suppressAutolinkDepth === 0 &&
       activeClaimedTags.size === 0 &&
       (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
@@ -1397,7 +1482,7 @@ export function renderVNextDocumentHtml(
     if (cacheEligible) {
       const eatIn = eatNewlinesRemaining === Infinity ? 3 : (eatNewlinesRemaining > 2 ? 2 : eatNewlinesRemaining)
       stateKey = baseRenderKey | (eatIn << 6) | (eatFromGhost ? 256 : 0) | (ghostSwallowedRun ? 512 : 0)
-      const hit = CHUNK_HTML_CACHE.get(chunk)
+      const hit = getCachedChunkHtml(chunk)
       if (hit !== undefined && hit.key === stateKey && (hit.pureInline || imDepthBefore === 0)) {
         if (hit.html) out.push(hit.html)
         if (hit.trailingBreak) out.push(hit.trailingBreak)
@@ -1410,10 +1495,9 @@ export function renderVNextDocumentHtml(
       prevMinMutated = minMutatedOutIdx
       minMutatedOutIdx = chunkStartIdx
     }
-    const win = options.windowRange
     for (let r = 0; r < chunk.rootCount; r++) {
       const slot = chunk.rootSlot(r)
-      if (win) {
+      if (win && !chunkInsideWindow) {
         const rs = baseOff + chunk.startDelta(slot)
         const re = rs + chunk.width(slot)
         if (re <= win.start || rs >= win.end) continue
@@ -1445,7 +1529,7 @@ export function renderVNextDocumentHtml(
         out.length = chunkStartIdx
         if (html) out.push(html)
         if (trailingBreak) out.push(trailingBreak)
-        CHUNK_HTML_CACHE.set(chunk, {
+        setCachedChunkHtml(chunk, {
           key: stateKey,
           html,
           trailingBreak,
@@ -1549,11 +1633,25 @@ export function renderVNextDocumentHtml(
         const cEnd = off + c.utf16Width
         if (!win || (cEnd > win.start && off < win.end)) {
           visit(c, off)
-        } else if (cEnd === win.start && c.kind === 'container') {
-          const kid = c.kindId
-          eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
-          eatFromGhost = false
-          ghostSwallowedRun = false
+        } else if (cEnd === win.start) {
+          if (c.kind === 'container') {
+            const kid = c.kindId
+            const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
+            if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(kinds[kid]))) {
+              eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
+              eatFromGhost = false
+              ghostSwallowedRun = false
+            }
+          } else if (c.kind === 'chunk' && c.rootCount > 0) {
+            const lastSlot = c.rootSlot(c.rootCount - 1)
+            const kid = c.kindId(lastSlot)
+            const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
+            if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(kinds[kid]))) {
+              eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
+              eatFromGhost = false
+              ghostSwallowedRun = false
+            }
+          }
         }
         off = cEnd
       }
@@ -1580,4 +1678,76 @@ export function renderVNextCanvasBlock(
   return renderVNextDocumentHtml(revision.syntax, revision.source, {
     ...options, revision, onlyOccurrenceId, emitOccurrenceIds: true,
   })
+}
+
+export interface VNextTopLevelUnit {
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+  readonly kind: 'chunk' | 'container'
+}
+
+/**
+ * Collect contiguous, non-overlapping top-level atomic units of `snapshot.root.body`
+ * in O(top-level items) while hydrating ZERO lazy chunks.
+ *
+ * Each unit is an indivisible top-level `VNextContainerNode` or `VNextSyntaxChunk`.
+ * Progressive schedulers group one or more consecutive units into a single frame-budgeted
+ * `windowRange` without ever splitting a container across slices.
+ */
+export function collectVNextTopLevelUnits(
+  snapshot: VNextSyntaxSnapshot,
+): readonly VNextTopLevelUnit[] {
+  const units: VNextTopLevelUnit[] = []
+  let off = 0
+  const walk = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch): void => {
+    if (item.kind === 'branch') {
+      const children = item.children
+      for (let i = 0; i < children.length; i++) walk(children[i])
+      return
+    }
+    const start = off
+    off += item.utf16Width
+    if (off > start) {
+      units.push({
+        start: start as Utf16Offset,
+        end: off as Utf16Offset,
+        kind: item.kind,
+      })
+    }
+  }
+  walk(snapshot.root.body)
+  return units
+}
+
+/**
+ * Partition a syntax snapshot into contiguous, non-overlapping UTF-16 ranges aligned
+ * strictly to top-level child boundaries of `snapshot.root.body` (O(top-level items),
+ * hydrating zero lazy chunks).
+ */
+export function planVNextProgressiveSlices(
+  snapshot: VNextSyntaxSnapshot,
+  headTargetUtf16 = 16_000,
+  sliceTargetUtf16 = 128_000,
+): readonly { readonly start: Utf16Offset; readonly end: Utf16Offset }[] {
+  const total = snapshot.utf16Width
+  if (total <= headTargetUtf16) {
+    return [{ start: 0 as Utf16Offset, end: total as Utf16Offset }]
+  }
+  const units = collectVNextTopLevelUnits(snapshot)
+  const slices: { readonly start: Utf16Offset; readonly end: Utf16Offset }[] = []
+  let sliceStart = 0
+  let target = headTargetUtf16
+
+  for (let i = 0; i < units.length; i++) {
+    const end = units[i].end
+    if (end >= target && end > sliceStart) {
+      slices.push({ start: sliceStart as Utf16Offset, end })
+      sliceStart = end
+      target = end + sliceTargetUtf16
+    }
+  }
+  if (sliceStart < total) {
+    slices.push({ start: sliceStart as Utf16Offset, end: total as Utf16Offset })
+  }
+  return slices
 }

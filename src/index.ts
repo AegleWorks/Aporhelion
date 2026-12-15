@@ -268,9 +268,18 @@ export { VNextDocumentStore } from './VNext/VNextDocumentStore'
 export {
   VNextDifferentialChunkStore,
   serializeVNextRevision,
+  deserializeVNextRevision,
+  fastUtf16Hash,
   PersistenceCorruptionError,
   type DifferentialSaveMetrics,
 } from './VNext/VNextPersistence'
+export {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+  lz4MaxCompressedSize,
+  compressUtf8String,
+  decompressUtf8String,
+} from './VNext/fastLz4'
 export { VNextIndexedDBChunkStore } from './VNext/VNextIndexedDBStore'
 export {
   patchVNextBlocksInto,
@@ -279,6 +288,7 @@ export {
   type VNextPatchStats,
 } from './VNext/VNextBlockPatcher'
 export {
+  clearSharedMonacoViews,
   provideNeutralDocumentColors,
   provideNeutralDocumentSymbols,
   provideNeutralCodeActions,
@@ -306,12 +316,19 @@ export {
   type FusedQueryViewsResult,
 } from './VNext/VNextQueryViews'
 export {
+  clearChunkHtmlCache,
+  collectVNextTopLevelUnits,
+  evictChunkHtmlCacheFor,
+  getChunkHtmlCacheStats,
+  planVNextProgressiveSlices,
   renderVNextDocumentHtml,
   renderVNextSourceHtml,
   isOsuImagemapBody,
   parseImagemapFields,
   type VNextRenderOptions,
+  type VNextTopLevelUnit,
 } from './VNext/VNextRenderer'
+export type { VNextHibernateResult } from './VNext/VNextDocumentStore'
 export { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from './Semantic/osu/newlineRules'
 export { OSU_LINK_RE, mayLinkifyOsuText } from './Visitors/OsuLinkProjection'
 export { osuPurifiedHref } from './Osu/osuUrl'

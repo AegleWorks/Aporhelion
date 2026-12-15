@@ -34,6 +34,11 @@ export interface NeutralHoverInfo {
 
 const sharedMonacoViews = new VNextQueryViewsCache()
 const sharedVNextFixRegistry = createDefaultVNextCodeFixRegistry()
+
+/** Clear shared Monaco query-view caches (colors / outline) under memory pressure. */
+export function clearSharedMonacoViews(): void {
+  sharedMonacoViews.clear()
+}
 function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
   const edits: SurgicalEdit[] = []
   for (const op of fix.operations as readonly FixOperation[]) {
