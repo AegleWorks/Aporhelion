@@ -109,6 +109,10 @@ function segmentsToOsuBBCode(segments: readonly StyledSegment[]): string {
   return out
 }
 
+/**
+ * Kinds an effect does not paint inside. `[color]` is handled next to it: the
+ * nearest colour wins, and osu! deletes the text of a [color] nested in another.
+ */
 const UNPAINTED_KINDS: ReadonlySet<string> = new Set([
   'image',
   'video',
@@ -156,8 +160,17 @@ function alignPaintCursor(paint: PaintState, text: string): boolean {
   return false
 }
 
-function paintText(paint: PaintState, text: string): string {
-  if (!alignPaintCursor(paint, text)) return text
+/** `text` in `color`, or as it is when no outer `[color]` is waiting to be applied. */
+function inColor(color: string | null, text: string): string {
+  return color !== null && text.length > 0 ? `[color=${color}]${text}[/color]` : text
+}
+
+/**
+ * `text` in the effect's runs. `outerColor` is a split `[color]` around the
+ * effect (see `pendingColor`): runs the effect leaves uncoloured wear it.
+ */
+function paintText(paint: PaintState, text: string, outerColor: string | null = null): string {
+  if (!alignPaintCursor(paint, text)) return inColor(outerColor, text)
   let out = ''
   let i = 0
   while (i < text.length) {
@@ -167,8 +180,8 @@ function paintText(paint: PaintState, text: string): string {
     while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
     const run = text.slice(i, end)
     if (segment.color !== undefined) out += `[color=${segment.color}]${run}[/color]`
-    else if (segment.size !== undefined) out += `[size=${segment.size}]${run}[/size]`
-    else out += run
+    else if (segment.size !== undefined) out += inColor(outerColor, `[size=${segment.size}]${run}[/size]`)
+    else out += inColor(outerColor, run)
     i = end
   }
   paint.cursor += text.length
@@ -281,6 +294,26 @@ function extractItemPlainText(
   return out.join('')
 }
 
+/** Whether anything under `item` colours text itself: an effect or a [color]. */
+function itemColorizes(
+  snapshot: VNextSyntaxSnapshot,
+  item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
+): boolean {
+  const colorizing = (kindId: number) => {
+    const k = snapshot.kinds[kindId]
+    return k === 'color' || OSU_EFFECT_KINDS.has(k)
+  }
+  if (item.kind === 'chunk') {
+    for (let r = 0; r < item.rootCount; r++) {
+      const root = item.rootSlot(r)
+      for (let idx = root; idx < root + item.subtreeSize(root); idx++) if (colorizing(item.kindId(idx))) return true
+    }
+    return false
+  }
+  if (item.kind === 'container') return colorizing(item.kindId) || itemColorizes(snapshot, item.body)
+  return item.children.some((c) => itemColorizes(snapshot, c))
+}
+
 function formatElementForTarget(
   kind: string,
   attr: string,
@@ -390,6 +423,58 @@ function serializeVNextSnapshotToBBCode(
     return `=${serializeVNextSnapshotToBBCode(titleSubtree, VNextSourceSnapshot.fromString(title), target, tokenResolver)}`
   }
 
+  /**
+   * A split `[color]`. osu! deletes the text of a [color] nested in another, so
+   * a [color] holding an effect or another [color] is not written as one tag
+   * around them: its colour waits here and goes on each run of text nothing
+   * nearer colours, which is also how the preview resolves it (nearest wins).
+   */
+  let pendingColor: string | null = null
+
+  /** Kinds whose content must stay verbatim: a split colour wraps them whole. */
+  const keepsContentVerbatim = (kind: string, attr: string, openRaw: string): boolean =>
+    UNPAINTED_KINDS.has(kind) ||
+    ((kind === 'url' || kind === 'profile') && extractRawAttr(attr || undefined, openRaw) === '')
+
+  const emitColorScoped = (
+    kind: string,
+    attr: string,
+    openRaw: string,
+    colorizes: () => boolean,
+    emitBody: () => void,
+    emitWrapped: () => void,
+  ): void => {
+    const outer = pendingColor
+    if (target === 'osu' && kind === 'color' && colorizes()) {
+      const raw = extractRawAttr(attr || undefined, openRaw)
+      pendingColor = (tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw) || outer
+      try {
+        emitBody()
+      } finally {
+        pendingColor = outer
+      }
+      return
+    }
+    if (outer === null) {
+      emitWrapped()
+      return
+    }
+    const verbatim = keepsContentVerbatim(kind, attr, openRaw)
+    if (kind !== 'color' && !verbatim) {
+      emitWrapped()
+      return
+    }
+    // A plain [color] sets its own colour; verbatim content takes the outer one whole.
+    pendingColor = null
+    const before = parts.length
+    try {
+      emitWrapped()
+    } finally {
+      pendingColor = outer
+    }
+    if (verbatim) parts.push(inColor(outer, parts.splice(before).join('')))
+  }
+
   const runUnpainted = (getPlainText: () => string, emitNode: () => void): void => {
     const prevPaint = activePaint
     activePaint = null
@@ -416,7 +501,8 @@ function serializeVNextSnapshotToBBCode(
         const syn = chunk.syntheticText(slot)
         if (syn !== undefined) {
           const text = tokenResolver && kind === 'text' ? expandTokenRefs(syn, tokenResolver) : syn
-          parts.push(activePaint !== null && kind === 'text' && text.length > 0 ? paintText(activePaint, text) : text)
+          parts.push(kind !== 'text' || text.length === 0 ? text
+            : activePaint !== null ? paintText(activePaint, text, pendingColor) : inColor(pendingColor, text))
           return
         }
         const attr = chunk.attrText(slot) ?? ''
@@ -430,10 +516,10 @@ function serializeVNextSnapshotToBBCode(
         const raw = source.slice(s, s + w)
         const text = tokenResolver && kind === 'text' ? expandTokenRefs(raw, tokenResolver) : raw
         if (activePaint !== null && kind === 'text' && text.length > 0) {
-          parts.push(paintText(activePaint, text))
+          parts.push(paintText(activePaint, text, pendingColor))
           return
         }
-        parts.push(text)
+        parts.push(kind === 'text' ? inColor(pendingColor, text) : text)
         return
       }
       const l = chunk.leading(slot)
@@ -470,12 +556,20 @@ function serializeVNextSnapshotToBBCode(
           : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
-      if (activePaint !== null && UNPAINTED_KINDS.has(kind)) {
-        runUnpainted(() => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitWrapped)
+      const emitNode = () => emitColorScoped(kind, attr, openRaw, () => {
+        for (let idx = slot + 1; idx < slot + sz; idx++) {
+          const k = snapshot.kinds[chunk.kindId(idx)]
+          if (k === 'color' || OSU_EFFECT_KINDS.has(k)) return true
+        }
+        return false
+      }, emitChildren, emitWrapped)
+
+      if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
+        runUnpainted(() => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitNode)
         return
       }
 
-      emitWrapped()
+      emitNode()
     }
     for (let r = 0; r < chunk.rootCount; r++) emitSlot(chunk.rootSlot(r))
   }
@@ -510,12 +604,14 @@ function serializeVNextSnapshotToBBCode(
           : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
-      if (activePaint !== null && UNPAINTED_KINDS.has(kind)) {
-        runUnpainted(() => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitWrapped)
+      const emitNode = () => emitColorScoped(kind, attr, openRaw, () => itemColorizes(snapshot, item.body), emitBody, emitWrapped)
+
+      if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
+        runUnpainted(() => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitNode)
         return
       }
 
-      emitWrapped()
+      emitNode()
     } else {
       let off = baseOff
       for (let i = 0; i < item.children.length; i++) {
