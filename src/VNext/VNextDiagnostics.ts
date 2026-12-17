@@ -222,23 +222,61 @@ function materializeDiagData(raw: unknown, offset: Utf16Offset): unknown {
   return raw
 }
 
+// A full forward scan must not evict entries it has not yet reached. When
+// saturated, bypass misses for this pass and reclaim unseen entries afterwards.
+// No second map of pending values, no document-sized result cache.
+class DiagnosticScanCache<T> {
+  private static readonly capacity = 1024
+  private readonly entries = new Map<string, { value: T; seen: number }>()
+  get size(): number { return this.entries.size }
+  clear(): void { this.entries.clear() }
+
+  get(key: string, pass: number): T | undefined {
+    const entry = this.entries.get(key)
+    if (!entry) return undefined
+    entry.seen = pass
+    return entry.value
+  }
+
+  admit(key: string, value: T, pass: number): void {
+    if (this.entries.size < DiagnosticScanCache.capacity) this.entries.set(key, { value, seen: pass })
+  }
+
+  finish(pass: number): void {
+    if (this.entries.size < DiagnosticScanCache.capacity) return
+    for (const [key, entry] of this.entries) {
+      if (entry.seen !== pass) this.entries.delete(key)
+    }
+  }
+}
+
+// Versions are local to an input object. Remember only the last source, weakly;
+// switching A -> B -> A can miss, but equal version numbers can never alias.
+class DiagnosticInputIdentity {
+  private last?: WeakRef<object>
+  private generation = 0
+
+  key(input?: object): number {
+    if (!input) return 0
+    if (this.last?.deref() !== input) {
+      this.last = new WeakRef(input)
+      this.generation++
+    }
+    return this.generation
+  }
+}
+
 export class VNextDiagnosticsOverlay {
-  private readonly localCache = new Map<string, LocalChunkEntry>()
-  private readonly contextualCache = new Map<string, readonly RelativeDiagnostic[]>()
-  private readonly maxCacheEntries = 1024
+  private readonly localCache = new DiagnosticScanCache<LocalChunkEntry>()
+  private readonly contextualCache = new DiagnosticScanCache<readonly RelativeDiagnostic[]>()
+  private scan = 0
+  private readonly pluginId = new DiagnosticInputIdentity()
+  private readonly tokenId = new DiagnosticInputIdentity()
   private tagBalance?: {
     revision: VNextDocumentRevision
     index: TagBalanceIndex
     // Undefined is original geometry. Null resolves dispersed edits in the syntax tree.
     shift?: TagBalanceShift | null
-  }
-
-  private setBounded<T>(cache: Map<string, T>, key: string, value: T): void {
-    if (cache.size >= this.maxCacheEntries) {
-      const oldest = cache.keys().next().value
-      if (oldest !== undefined) cache.delete(oldest)
-    }
-    cache.set(key, value)
   }
 
   clearCache(): void {
@@ -294,8 +332,11 @@ export class VNextDiagnosticsOverlay {
   analyze(rev: VNextDocumentRevision, options: DiagnosticsOverlayOptions = {}): DiagnosticsRunResult {
     const dialect = rev.dialectConfig.dialect
     const pluginVer = options.pluginRegistry?.version ?? rev.dialectConfig.tagRegistryVersion
+    const pass = ++this.scan
+    // A mutable resolver/palette without a version cannot safely reuse local facts.
+    const cacheLocal = options.tokens === undefined || options.tokenVersion !== undefined
     const tokVer = options.tokenVersion ?? 0
-    const configKey = `${dialect}|${rev.dialectConfig.pairing}|${rev.dialectConfig.strictMode ? 1 : 0}|p${pluginVer}|t${tokVer}`
+    const configKey = `${dialect}|${rev.dialectConfig.pairing}|${rev.dialectConfig.strictMode ? 1 : 0}|p${this.pluginId.key(options.pluginRegistry)}:${pluginVer}|t${cacheLocal ? this.tokenId.key(options.tokens) : 0}:${tokVer}`
     const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
     const maxSize = maxFontSizeFor(dialect)
     const kinds = rev.syntax.kinds
@@ -317,6 +358,32 @@ export class VNextDiagnosticsOverlay {
     const literalClosers: { occId: OccurrenceId; tagName: string; start: Utf16Offset; end: Utf16Offset; nameStart: Utf16Offset; nameEnd: Utf16Offset }[] = []
 
     // ── Tier 1: Local Rules (depend ONLY on node + configKey) ──
+    // Full repairs keep the new rope; reading its tiny tag spans one by one
+    // would repeatedly descend it. Borrow a bounded window, never flatten it.
+    const sourceReader = rev.source.reader
+    let windowStart = 0, windowText = ''
+    const source = typeof sourceReader === 'string' || sourceReader.isMaterialized ? sourceReader.toString() : {
+      slice(start: number, end: number): string {
+        if (end - start > 16_384) return sourceReader.slice(start, end)
+        if (start < windowStart || end > windowStart + windowText.length) {
+          windowStart = start
+          windowText = sourceReader.slice(start, Math.min(start + 16_384, sourceReader.length))
+        }
+        return windowText.slice(start - windowStart, end - windowStart)
+      },
+      charCodeAt(offset: number): number {
+        if (offset < windowStart || offset >= windowStart + windowText.length) {
+          windowStart = offset
+          windowText = sourceReader.slice(offset, Math.min(offset + 16_384, sourceReader.length))
+        }
+        return windowText.charCodeAt(offset - windowStart)
+      },
+    }
+    // Slots are overwritten before a child can read them. Reuse work arrays
+    // across sequential chunks, not across documents, callbacks or analyses.
+    let inCodeWork = new Uint8Array(0)
+    let contextWork: { depth: Uint16Array; quote: Uint16Array; fmt: Uint8Array; struct: Uint8Array; inline: Uint8Array } | undefined
+
     const runLocalNode = (
       kind: string,
       kid: number,
@@ -337,10 +404,10 @@ export class VNextDiagnosticsOverlay {
       // 4. deprecated-tag ([strike], [colour]) with chunk-relative Fix-All offsets
       if (leading >= 8 && (kind === 'strikethrough' || kind === 'color')) {
         const probe = kind === 'color'
-          ? rev.source.reader.charCodeAt(absStart + 5) // 'u'/'U' in [colour
-          : rev.source.reader.charCodeAt(absStart + 2) // 't'/'T' in [strike
+          ? source.charCodeAt(absStart + 5) // 'u'/'U' in [colour
+          : source.charCodeAt(absStart + 2) // 't'/'T' in [strike
         if ((kind === 'color' && (probe === 117 || probe === 85)) || (kind === 'strikethrough' && (probe === 116 || probe === 84))) {
-          const openTag = rev.source.slice(absStart, absStart + Math.min(leading, 10))
+          const openTag = source.slice(absStart, absStart + Math.min(leading, 10))
           const dm = DEPRECATED_TAG_RE.exec(openTag)
           if (dm) {
             const spelling = dm[1].toLowerCase()
@@ -365,14 +432,16 @@ export class VNextDiagnosticsOverlay {
       }
       // 5. unsupported [font] in osu! (orphan-closing-tag & unknown-tag are paired in Tier 3 to respect [code] & literal pairs)
       if (dialect === 'osu' && kind === 'text' && width >= 4) {
-        const txt = rev.source.slice(absStart, absStart + Math.min(width, 32)).trim()
-        if (/^\[font(?:=|\])/i.test(txt)) {
+        const c = source.charCodeAt(absStart)
+        // Unicode whitespace (including BOM) is handled by the original trim.
+        if ((c === 91 || c <= 32 || c >= 127) &&
+            /^\[font(?:=|\])/i.test(source.slice(absStart, absStart + Math.min(width, 32)).trim())) {
           target.push({ code: 'UNSUPPORTED_TAG_IN_DIALECT', tier: 'local', severity: 'warning', message: `[font] is not supported in osu!`, occurrenceId: occId, relStart, relEnd: relStart + width })
         }
       }
       // 5b. nested-tags-in-code
       if (kind === 'code' && width > leading + trailing) {
-        const inner = rev.source.slice(absStart + leading, absStart + width - trailing)
+        const inner = source.slice(absStart + leading, absStart + width - trailing)
         if (/\[\/?[a-z][a-z0-9_-]*(?:=[^\]]*)?\]/i.test(inner)) {
           target.push({
             code: 'nested-tags-in-code',
@@ -391,7 +460,7 @@ export class VNextDiagnosticsOverlay {
       }
       // 6. unknown-tag (respecting VNextPluginRegistry)
       if (kind === 'custom' && leading > 0) {
-        const openTag = rev.source.slice(absStart, absStart + leading)
+        const openTag = source.slice(absStart, absStart + leading)
         const tagName = /^\[([a-z0-9_-]+)/i.exec(openTag)?.[1] ?? ''
         if (tagName && !options.pluginRegistry?.hasTag(tagName)) {
           target.push({ code: 'unknown-tag', tier: 'local', severity: 'warning', message: `Unknown tag [${tagName}]`, occurrenceId: occId, relStart, relEnd: relStart + leading })
@@ -400,11 +469,11 @@ export class VNextDiagnosticsOverlay {
       // 7. box-missing-equals
       if ((kind === 'box' || kind === 'spoilerbox') && leading > 0) {
         const hasFastEq = storedAttr === undefined && leading >= kind.length + 3 &&
-          rev.source.reader.charCodeAt(absStart + kind.length + 1) === 61 /* = */
+          source.charCodeAt(absStart + kind.length + 1) === 61 /* = */
         if (!hasFastEq) {
-          const attr = storedAttr ?? extractSourceAttrText(rev.source, absStart, leading)
+          const attr = storedAttr ?? extractSourceAttrText(source, absStart, leading)
           if (!attr) {
-            const openTag = rev.source.slice(absStart, absStart + leading)
+            const openTag = source.slice(absStart, absStart + leading)
             target.push({
               code: 'box-missing-equals',
               tier: 'local',
@@ -420,7 +489,7 @@ export class VNextDiagnosticsOverlay {
       }
       // 8. color: hash-before-token, unresolved-token, INVALID_COLOR
       if (kind === 'color' && leading > 0) {
-        const raw = storedAttr ?? extractSourceAttrText(rev.source, absStart, leading)
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
         const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
         if (val.startsWith('#$')) {
           target.push({ code: 'hash-before-token', tier: 'local', severity: 'warning', message: `Remove '#' before design token '${val.slice(1)}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
@@ -436,7 +505,7 @@ export class VNextDiagnosticsOverlay {
       }
       // 9. font_size: INVALID_SIZE, SIZE_EXCEEDS_DIALECT_CAP
       if (kind === 'font_size' && leading > 0) {
-        const raw = storedAttr ?? extractSourceAttrText(rev.source, absStart, leading)
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
         const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
         const resolved = tokenResolver ? (resolveTokenValue(val, tokenResolver) ?? val) : val
         const safe = sanitizeFontSize(resolved)
@@ -448,9 +517,9 @@ export class VNextDiagnosticsOverlay {
       }
       // 10. url / email: empty-link & invalid-url-protocol
       if ((kind === 'url' || kind === 'email') && leading > 0) {
-        const raw = storedAttr ?? extractSourceAttrText(rev.source, absStart, leading)
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
         const attrVal = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
-        const targetUrl = attrVal || rev.source.slice(absStart + leading, absStart + width - trailing).trim()
+        const targetUrl = attrVal || source.slice(absStart + leading, absStart + width - trailing).trim()
         if (!targetUrl) {
           target.push({ code: 'empty-link', tier: 'local', severity: 'warning', message: `Empty [${kind}] link`, occurrenceId: occId, relStart, relEnd: relStart + width })
         } else if (kind === 'url' && !/^(?:https?:\/\/|mailto:|\/|#)/i.test(targetUrl)) {
@@ -520,7 +589,7 @@ export class VNextDiagnosticsOverlay {
       const n = chunk.rowCount
       const hasColors = (chunk.flagsMask & VNEXT_FLAG_HAS_COLOR) !== 0
       const localKey = `${chunk.chunkId as ChunkId}:${configKey}`
-      let localEntry = this.localCache.get(localKey)
+      let localEntry = cacheLocal ? this.localCache.get(localKey, pass) : undefined
 
       if (localEntry !== undefined) {
         localChunksReused++
@@ -535,7 +604,7 @@ export class VNextDiagnosticsOverlay {
         }
         // Only walk chunk rows for TagBalance if TagBalance is NOT cached!
         if (newTagBalance) {
-          const inCodeSlot = new Uint8Array(n)
+          const inCodeSlot = inCodeWork.length >= n ? inCodeWork : (inCodeWork = new Uint8Array(n))
           for (let slot = 0; slot < n; slot++) {
             const kind = kinds[chunk.kindId(slot)]
             const pDelta = chunk.parentDelta(slot)
@@ -559,7 +628,7 @@ export class VNextDiagnosticsOverlay {
             const absStart = baseOff + chunk.startDelta(slot)
             const w = chunk.width(slot)
             if (kid === VNEXT_KIND_COLOR || kind === 'color') {
-              const rawAttr = chunk.attrText(slot) ?? extractSourceAttrText(rev.source, absStart, chunk.leading(slot))
+              const rawAttr = chunk.attrText(slot) ?? extractSourceAttrText(source, absStart, chunk.leading(slot))
               const hex = rawAttr ? (rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr).trim().toLowerCase() : ''
               if (/^#[0-9a-f]{6}$/.test(hex)) {
                 if (containerRunBox.current) {
@@ -571,7 +640,7 @@ export class VNextDiagnosticsOverlay {
               } else {
                 containerRunBox.current = flushAbsColorRun(containerRunBox.current)
               }
-            } else if (containerRunBox.current && (kind !== 'text' || rev.source.slice(absStart, absStart + w).trim().length > 0)) {
+            } else if (containerRunBox.current && (kind !== 'text' || source.slice(absStart, absStart + w).trim().length > 0)) {
               containerRunBox.current = flushAbsColorRun(containerRunBox.current)
             }
           }
@@ -582,7 +651,7 @@ export class VNextDiagnosticsOverlay {
         const list: RelativeDiagnostic[] = []
         let chunkLitOpen: RelativeLiteralTag[] | null = null
         let chunkLitClose: RelativeLiteralTag[] | null = null
-        const inCodeSlot = new Uint8Array(n)
+        const inCodeSlot = inCodeWork.length >= n ? inCodeWork : (inCodeWork = new Uint8Array(n))
         let siblingColorRuns: Map<number, { hexes: string[]; firstSlot: number; firstRelStart: number; lastRelEnd: number }> | null = null
         const flushColorRun = (pSlot: number) => {
           const run = siblingColorRuns?.get(pSlot)
@@ -617,9 +686,9 @@ export class VNextDiagnosticsOverlay {
 
           if (parentInCode === 0) {
             if (kind === 'text' && w >= 3 && w <= 64) {
-              const c0 = rev.source.reader.charCodeAt(absStart)
+              const c0 = source.charCodeAt(absStart)
               if (c0 === 91 /* [ */ || c0 <= 32) {
-                const raw = rev.source.slice(absStart, absStart + w)
+                const raw = source.slice(absStart, absStart + w)
                 const om = c0 === 91 ? LITERAL_OPEN_RE.exec(raw) : null
                 if (om && !options.pluginRegistry?.hasTag(om[1])) {
                   const occId = chunk.occurrenceId(slot)
@@ -643,7 +712,8 @@ export class VNextDiagnosticsOverlay {
             }
           }
 
-          const colorVal = runLocalNode(
+          // Short text cannot trigger [font] (the only local rule on text).
+          const colorVal = kind === 'text' && (dialect !== 'osu' || w < 4) ? undefined : runLocalNode(
             kind, kid, chunk.occurrenceId(slot), s, w, l, t,
             absStart, chunk.attrText(slot), list,
           )
@@ -662,7 +732,7 @@ export class VNextDiagnosticsOverlay {
               } else {
                 containerRunBox.current = flushAbsColorRun(containerRunBox.current)
               }
-            } else if (containerRunBox.current && (kind !== 'text' || rev.source.slice(absStart, absStart + w).trim().length > 0)) {
+            } else if (containerRunBox.current && (kind !== 'text' || source.slice(absStart, absStart + w).trim().length > 0)) {
               containerRunBox.current = flushAbsColorRun(containerRunBox.current)
             }
           } else if (hasColors) {
@@ -680,7 +750,7 @@ export class VNextDiagnosticsOverlay {
               } else {
                 flushColorRun(pSlot)
               }
-            } else if (siblingColorRuns?.has(pSlot) && (kind !== 'text' || rev.source.slice(absStart, absStart + w).trim().length > 0)) {
+            } else if (siblingColorRuns?.has(pSlot) && (kind !== 'text' || source.slice(absStart, absStart + w).trim().length > 0)) {
               flushColorRun(pSlot)
             }
           }
@@ -693,24 +763,24 @@ export class VNextDiagnosticsOverlay {
           literalOpeners: chunkLitOpen ?? EMPTY_LITERAL_TAGS,
           literalClosers: chunkLitClose ?? EMPTY_LITERAL_TAGS,
         }
-        this.setBounded(this.localCache, localKey, localEntry)
+        if (cacheLocal) this.localCache.admit(localKey, localEntry, pass)
       }
       const localList = localEntry.diagnostics
 
       // B. Contextual cache: keyed by (chunkId, configKey, ancestorContextKey) — SUFFICIENT!
       const ctxKey = `${localKey}:${ancestorContextKey(incomingCtx)}`
-      let ctxList = this.contextualCache.get(ctxKey)
+      let ctxList = this.contextualCache.get(ctxKey, pass)
       if (ctxList !== undefined) {
         contextualChunksReused++
       } else {
         contextualChunksAnalyzed++
         const list: RelativeDiagnostic[] = []
         const n = chunk.rowCount
-        const sDepth = new Uint16Array(n)
-        const sQuote = new Uint16Array(n)
-        const sFmt = new Uint8Array(n)
-        const sStruct = new Uint8Array(n)
-        const sInline = new Uint8Array(n)
+        if (!contextWork || contextWork.depth.length < n) {
+          contextWork = { depth: new Uint16Array(n), quote: new Uint16Array(n), fmt: new Uint8Array(n),
+            struct: new Uint8Array(n), inline: new Uint8Array(n) }
+        }
+        const { depth: sDepth, quote: sQuote, fmt: sFmt, struct: sStruct, inline: sInline } = contextWork
         const incDepth = incomingCtx.depth
         const incQuote = incomingCtx.quoteDepth
         const incFmt = incomingCtx.activeFormattingMask
@@ -751,7 +821,7 @@ export class VNextDiagnosticsOverlay {
           }
         }
         ctxList = list
-        this.setBounded(this.contextualCache, ctxKey, ctxList)
+        this.contextualCache.admit(ctxKey, ctxList, pass)
       }
 
       for (let i = 0; i < localList.length; i++) {
@@ -778,7 +848,7 @@ export class VNextDiagnosticsOverlay {
         const kind = kinds[item.kindId]
         // Direct container child breaks any active sibling color run unless it's a color container itself
         if (kind === 'color') {
-          const rawAttr = item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading)
+          const rawAttr = item.attrText ?? extractSourceAttrText(source, baseOff, item.leading)
           const hex = rawAttr ? (rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr).trim().toLowerCase() : ''
           if (/^#[0-9a-f]{6}$/.test(hex)) {
             if (parentColorRun.current) {
@@ -824,6 +894,8 @@ export class VNextDiagnosticsOverlay {
     const rootColorRun: { current: ActiveColorRun | null } = { current: null }
     visit(rev.syntax.root, 0, rootCtx, rootColorRun)
     rootColorRun.current = flushAbsColorRun(rootColorRun.current)
+    if (cacheLocal) this.localCache.finish(pass)
+    this.contextualCache.finish(pass)
 
     const tagBalance = cachedTagBalance ?? { revision: rev, index: newTagBalance!.finish() }
     this.tagBalance = tagBalance
@@ -842,13 +914,21 @@ export class VNextDiagnosticsOverlay {
       else literalClosersByTag.set(closer.tagName, [closer])
     }
     const usedLiteralClosers = new Set<(typeof literalClosers)[number]>()
+    // Source may alternate several unknown spellings. Cache negative answers too,
+    // but never keep a document-sized dictionary or retain it across passes.
+    const suggestions = new Map<string, string | null>()
     for (const op of literalOpeners) {
       const matches = literalClosersByTag.get(op.tagName)
       let cl = matches?.pop()
       while (cl && cl.start < op.end) cl = matches?.pop()
       if (cl) {
         usedLiteralClosers.add(cl)
-        const suggestion = suggestKnownTag(op.tagName)
+        let cached = suggestions.get(op.tagName)
+        if (cached === undefined) {
+          cached = suggestKnownTag(op.tagName) ?? null
+          if (suggestions.size < 32) suggestions.set(op.tagName, cached)
+        }
+        const suggestion = cached ?? undefined
         globalCount++
         out.push({
           code: 'unknown-tag',

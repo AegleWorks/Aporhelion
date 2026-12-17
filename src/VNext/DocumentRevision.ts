@@ -710,6 +710,7 @@ function fullReparseRevision(
   edits: readonly Utf16Edit[],
   overrideBranchId?: HistoryBranchId,
   splice?: { index: VNextTokenIndex; telemetry: TokenSpliceTelemetry },
+  preserveRootId = !splice,
 ): VNextDocumentRevision {
   const fullText = nextSource.slice(0, nextSource.utf16Length)
   const { pairing } = prev.dialectConfig
@@ -722,7 +723,7 @@ function fullReparseRevision(
   const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
   // Batch transactions retain the document root ID. Single-edit fallback
   // historically allocates a fresh root along with its descendants.
-  const rootId = splice ? undefined : prev.syntax.root.occurrenceId
+  const rootId = preserveRootId ? prev.syntax.root.occurrenceId : undefined
   const root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true, rootId)
   const revId = revisionIdAllocator.allocate()
   const syntax = new VNextSyntaxSnapshot({
@@ -778,6 +779,7 @@ function repairEdit(
   edit: Utf16Edit,
   overrideBranchId: HistoryBranchId | undefined,
   batchEdits?: readonly Utf16Edit[],
+  proseDraft = false,
 ): VNextDocumentRevision | null {
   const nextSource = prev.source.replace(edit.start, edit.end, edit.insertedText)
   const delta = edit.insertedText.length - (edit.end - edit.start)
@@ -862,6 +864,7 @@ function repairEdit(
           body,
         })
       }
+      if (proseDraft) return null
       // Child container could NOT prove isolation -> escalate to re-parsing THIS container's full body
       // if THIS container itself is not root and its own full span is provably isolated!
       const oldContainerSlice = prev.source.slice(targetStart, targetStart + target.utf16Width)
@@ -937,6 +940,8 @@ function repairEdit(
       }
     }
 
+    if (proseDraft) return null
+
     // 2) Conservative local chunk repair (shared by quasar & osu!):
     // For osu!, ALSO requires tokenSplice.telemetry.boundaryMonoidUnchanged === true!
     if (batchEdits) {
@@ -950,7 +955,14 @@ function repairEdit(
       if ((lineBreak(span.start - 1) && lineBreak(span.start)) ||
           (lineBreak(span.end - 1) && lineBreak(span.end))) return null
     }
+    // Isolation rejects either side containing raw/global markup. For a wide
+    // root edit across chunks there is no enclosing restart or inline fragment
+    // to try: avoid building two huge slice strings and re-lexing token pages
+    // just to discard that work before the inevitable whole-document parse.
+    const wideRootSpan = wideReplacement && container === prev.syntax.root && !span.singleChunk
+    if (wideRootSpan && RAW_OR_GLOBAL_TAG_RE.test(edit.insertedText)) return null
     const oldSliceText = prev.source.slice(span.start, span.end)
+    if (wideRootSpan && RAW_OR_GLOBAL_TAG_RE.test(oldSliceText)) return null
     const newSliceText = nextSource.slice(span.start, span.end + delta)
     const atStart = span.start === bodyStart
     const atEnd = span.end === bodyEnd
@@ -1039,17 +1051,33 @@ function repairEdit(
   const nonProseTokenSplice = () =>
     (cachedNonProseSplice ??= prev.tokenIndex.spliceEdit(nextSource.reader, edit.start, edit.end, delta, false))
 
+  // Small interactive edits must keep the rope and the single-page hot path.
+  const removedWidth = edit.end - edit.start
+  const wideReplacement = !batchEdits && !proseDraft && removedWidth >= 16384 &&
+    removedWidth * 2 >= prev.source.utf16Length
   const nextRoot = spliceContainer(prev.syntax.root, 0, false)
   if (!nextRoot) {
-    if (batchEdits) return null
+    if (batchEdits || proseDraft) return null
+    if (wideReplacement) {
+      // Complete replacement already owns its full input; partial changes keep
+      // the shared rope, not a whole flat copy per retained undo revision.
+      const source = edit.start === 0 && edit.end === prev.source.utf16Length
+        ? VNextSourceSnapshot.fromString(edit.insertedText) : nextSource
+      return fullReparseRevision(prev, source, [edit], overrideBranchId, undefined, false)
+    }
     return fullReparseRevision(prev, nextSource, [edit], overrideBranchId, nonProseTokenSplice())
   }
 
-  const tokSplice = (metrics.repairScope === 'fast-prose' || metrics.tokenMonoidUnchanged) && cachedNonProseSplice === null
+  // Equal-width certified prose replacements change neither tokens nor page widths.
+  const tokSplice = proseDraft && delta === 0
+    ? { index: prev.tokenIndex, telemetry: { semanticTokensScanned: 0, physicalTokensResummarized: 0,
+      pagesRebuilt: 0, pagesReused: prev.tokenIndex.root.pageCount, contextsRecomputed: 0, boundaryMonoidUnchanged: true } }
+    : (metrics.repairScope === 'fast-prose' || metrics.tokenMonoidUnchanged) && cachedNonProseSplice === null
     ? prev.tokenIndex.spliceEdit(nextSource.reader, edit.start, edit.end, delta, true)
     : nonProseTokenSplice()
 
-  const revId = revisionIdAllocator.allocate()
+  // A private batch draft is never published or assigned a revision ID.
+  const revId = proseDraft ? prev.id : revisionIdAllocator.allocate()
   const editKind =
     metrics.repairScope === 'fast-prose' ? 'fast-prose' :
     metrics.repairScope === 'escalated-container' ? 'escalated-container' : 'local-splice'
@@ -1127,6 +1155,70 @@ function tryRepairInlineWrap(
   }, overrideBranchId, originalEdits)
 }
 
+// Bound speculative work before the ordinary batch fallback, including the
+// proof for edits on one huge leaf. Do not widen to arbitrary "non-brackets":
+// $, line breaks, whitespace-only list prefixes, literal tags and link bodies
+// have source-dependent parser/export semantics.
+const BATCH_PROSE_LEAF = /^[\p{L}\p{M}\p{N}\p{So} ]+$/u
+const MAX_BATCH_PROSE_EDITS = 16
+const MAX_BATCH_PROSE_LEAF = 4096
+
+function tryRepairProseBatch(
+  prev: VNextDocumentRevision, edits: readonly Utf16Edit[], originalEdits: readonly Utf16Edit[],
+  overrideBranchId?: HistoryBranchId,
+): VNextDocumentRevision | null {
+  if (edits.length > MAX_BATCH_PROSE_EDITS || !hasParsedTokens(prev)) return null
+  let draft = prev
+  let limit = prev.source.utf16Length
+  let chunksCreated = 0, branchesCreated = 0, bytesAllocated = 0, pagesRebuilt = 0
+  const removed = new Set<ChunkId>(), added = new Set<ChunkId>()
+  for (const edit of edits) {
+    const { start, end, insertedText } = edit
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start ||
+        end > limit || insertedText.length > MAX_BATCH_PROSE_LEAF) return null
+    limit = start
+
+    // Check the *whole* source-backed leaf, before and after, including seams
+    // formed by earlier edits in this transaction. Refuse ambiguous boundaries.
+    const leaf = findAtOffset(draft.syntax, start)
+    if (!leaf || leaf.kindName !== 'text' || leaf.syntheticText() !== undefined ||
+        start < leaf.utf16Start || end > leaf.utf16End || start >= leaf.utf16End ||
+        leaf.utf16End - leaf.utf16Start > MAX_BATCH_PROSE_LEAF ||
+        draft.source.reader.charCodeAt(leaf.utf16Start - 1) === 91) return null
+    const old = leaf.text(draft.source)
+    const next = old.slice(0, start - leaf.utf16Start) + insertedText + old.slice(end - leaf.utf16Start)
+    if (next.length > MAX_BATCH_PROSE_LEAF || !BATCH_PROSE_LEAF.test(old) || !BATCH_PROSE_LEAF.test(next) ||
+        !old.trim() || !next.trim()) return null
+
+    const step = repairEdit(draft, edit, overrideBranchId, undefined, true)
+    if (!step || step.tokenTelemetry!.physicalTokensResummarized !== 0 ||
+        !step.tokenTelemetry!.boundaryMonoidUnchanged) return null
+    const delta = step.deltaFromParent!
+    for (const id of delta.replacedChunkIds) if (!added.delete(id)) removed.add(id)
+    for (const id of delta.insertedChunkIds) added.add(id)
+    chunksCreated += delta.chunksCreated
+    branchesCreated += delta.branchesCreated
+    bytesAllocated += delta.bytesAllocated
+    pagesRebuilt += step.tokenTelemetry!.pagesRebuilt
+    draft = step
+  }
+
+  const id = revisionIdAllocator.allocate()
+  return {
+    ...draft, id, parentRevisionId: prev.id,
+    syntax: new VNextSyntaxSnapshot({ ...draft.syntax, revisionId: id }),
+    // Rebuilt is total page work; the retained count is a conservative lower
+    // bound when more than one edit touched the same token page.
+    tokenTelemetry: { ...draft.tokenTelemetry!, pagesRebuilt,
+      pagesReused: Math.max(0, prev.tokenIndex.root.pageCount - pagesRebuilt) },
+    // Single-leaf tag-balance/DOM consumers must not apply only the first edit.
+    deltaFromParent: { baseRevisionId: prev.id, targetRevisionId: id,
+      editKind: 'local-splice', repairScope: 'local-chunk', utf16Edits: originalEdits,
+      replacedChunkIds: [...removed], insertedChunkIds: [...added], movedOccurrences: [],
+      chunksCreated, branchesCreated, bytesAllocated },
+  }
+}
+
 /**
  * Phase 7B.1 Front 3: Batched multi-edit consolidation.
  * Applies N validated, non-overlapping UTF-16 edits (sorted descending by start)
@@ -1149,6 +1241,9 @@ export function applyBatchEditsToRevision(
     const text = repaired.source.slice(0, repaired.source.utf16Length)
     return { ...repaired, source: VNextSourceSnapshot.fromString(text) }
   }
+
+  const prose = tryRepairProseBatch(prev, descendingEdits, originalEdits, overrideBranchId)
+  if (prose) return prose
 
   // A full reparse needs flat text anyway. Read the unchanged spans once.
   const { source } = prev

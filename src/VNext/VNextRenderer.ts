@@ -40,6 +40,7 @@ import {
 } from './SyntaxSnapshot'
 import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_FLAG_HAS_LANDMARK } from './VNextParser'
 import type { VNextExternalResolvers } from './VNextPlugins'
+import { VNextSourceSnapshot } from './SourceSnapshot'
 
 interface ChunkHtmlCacheEntry {
   readonly key: number
@@ -689,6 +690,20 @@ export function renderVNextDocumentHtml(
   source: SourceSnapshot,
   options: VNextRenderOptions = {},
 ): string {
+  // A broad, fragmented edit followed by a full render performs thousands
+  // of nearby attribute/leaf reads. A call-local string avoids those rope
+  // walks without attaching an extra full string to each undo revision.
+  if (!options.windowRange && options.onlyOccurrenceId === undefined && options.revision?.source === source &&
+      typeof source.reader !== 'string' && !source.reader.isMaterialized) {
+    const delta = options.revision.deltaFromParent
+    if (delta?.repairScope === 'full-document' && delta.utf16Edits.length === 1) {
+      const e = delta.utf16Edits[0], removed = e.end - e.start
+      const oldLength = source.utf16Length - e.insertedText.length + removed
+      if (removed >= 16384 && removed * 2 >= oldLength) {
+        source = VNextSourceSnapshot.fromReader(source.slice(0, source.utf16Length))
+      }
+    }
+  }
   const out: string[] = []
   const kinds = snapshot.kinds
   const emitIds = options.emitOccurrenceIds === true

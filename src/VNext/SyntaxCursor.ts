@@ -17,7 +17,7 @@ import { vNextKindPresenceMask } from './VNextParser'
  * Avoids storing ~38.8% of all document nodes in per-chunk attrText Maps!
  */
 export function extractSourceAttrText(
-  source: SourceSnapshot,
+  source: Pick<SourceSnapshot, 'slice'>,
   start: Utf16Offset,
   leading: Utf16Length,
 ): string | undefined {
