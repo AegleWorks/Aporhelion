@@ -1465,7 +1465,8 @@ export function renderVNextDocumentHtml(
         return
       }
 
-      if (sz === 1) {
+      // A childless box still has a title and needs the normal block wrapper.
+      if (sz === 1 && k !== 'box' && k !== 'boxw' && k !== 'spoilerbox') {
         if (k === 'text') {
           eatNewlinesRemaining = 0
           eatFromGhost = false
