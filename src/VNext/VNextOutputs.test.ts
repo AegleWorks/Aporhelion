@@ -185,4 +185,22 @@ describe('exportVNextBBCode → osu!', () => {
       expect(exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })).toBe(source)
     }
   })
+
+  it('paints effect tags inside box titles', () => {
+    const gradient = '[gradient=#7ea6e1 25.1%, #bed8f3 75.0%;easing=easeInOut]'
+    const source = `[box=${gradient}Outer[/gradient]]\n[box=${gradient}Inner[/gradient]]\nbody\n[/box]\n[/box]`
+    // The osu dialect has no [gradient] at all, so only Miliastry documents get painted.
+    const rev = makeRev(source, 'miliastry')
+    const out = exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })
+    expect(out).not.toContain('gradient')
+    expect(out).toMatch(/^\[box=\[color=#[0-9a-f]{6}\]O/i)
+    expect(out).toMatch(/\[box=\[color=#[0-9a-f]{6}\]I/i)
+    expect(out.replace(/\[\/?color[^\]]*\]/g, '')).toBe('[box=Outer]\n[box=Inner]\nbody\n[/box]\n[/box]')
+  })
+
+  it('keeps plain box titles as written', () => {
+    const source = '[box=[color=#5797FF]KSC[/color]]\nbody\n[/box]'
+    const rev = makeRev(source, 'miliastry')
+    expect(exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })).toBe(source)
+  })
 })

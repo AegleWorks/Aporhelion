@@ -12,6 +12,7 @@ import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk, VNextSynta
 import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { toTokenResolver, type TokenResolverFn, type TokenSource } from '../Tokens'
+import { VNextSourceSnapshot } from './SourceSnapshot'
 
 export interface VNextExportOptions {
   readonly target?: 'miliastry' | 'osu' | 'lyne'
@@ -197,6 +198,17 @@ function extractRawAttr(attrText: string | undefined, openingTag: string): strin
   return stripAttrQuotes(raw)
 }
 
+/**
+ * The text a box's rich title was parsed from (see `parseRichTitleSubtree`):
+ * everything after the first `=` of the opening tag, quotes included.
+ */
+function richTitleSource(attrText: string | undefined, openingTag: string): string {
+  if (attrText !== undefined) return attrText.startsWith('=') ? attrText.slice(1) : attrText
+  const eq = openingTag.indexOf('=')
+  if (eq < 0 || !openingTag.endsWith(']')) return ''
+  return openingTag.slice(eq + 1, -1)
+}
+
 function extractSlotPlainText(
   snapshot: VNextSyntaxSnapshot,
   chunk: VNextSyntaxChunk,
@@ -364,6 +376,20 @@ function serializeVNextSnapshotToBBCode(
     }
   }
 
+  // osu! renders tags inside a box title, but not Miliastry's effects: export the
+  // title through this same serializer so a [gradient] there becomes [color] runs.
+  const osuBoxTitleAttr = (
+    kind: string,
+    titleSubtree: VNextSyntaxSnapshot | undefined,
+    attr: string,
+    openRaw: string,
+  ): string | undefined => {
+    if (target !== 'osu' || titleSubtree === undefined || (kind !== 'box' && kind !== 'spoilerbox')) return undefined
+    const title = richTitleSource(attr || undefined, openRaw)
+    if (title.length !== titleSubtree.utf16Width) return undefined
+    return `=${serializeVNextSnapshotToBBCode(titleSubtree, VNextSourceSnapshot.fromString(title), target, tokenResolver)}`
+  }
+
   const runUnpainted = (getPlainText: () => string, emitNode: () => void): void => {
     const prevPaint = activePaint
     activePaint = null
@@ -438,7 +464,10 @@ function serializeVNextSnapshotToBBCode(
         const before = parts.length
         emitChildren()
         const inner = parts.splice(before).join('')
-        parts.push(formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
+        const titleAttr = osuBoxTitleAttr(kind, chunk.titleSubtree(slot), attr, openRaw)
+        parts.push(titleAttr !== undefined
+          ? `[box${titleAttr}]${inner}[/box]`
+          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
       if (activePaint !== null && UNPAINTED_KINDS.has(kind)) {
@@ -475,7 +504,10 @@ function serializeVNextSnapshotToBBCode(
         const before = parts.length
         emitBody()
         const inner = parts.splice(before).join('')
-        parts.push(formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
+        const titleAttr = osuBoxTitleAttr(kind, item.titleSubtree, attr, openRaw)
+        parts.push(titleAttr !== undefined
+          ? `[box${titleAttr}]${inner}[/box]`
+          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
       if (activePaint !== null && UNPAINTED_KINDS.has(kind)) {
