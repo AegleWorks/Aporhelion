@@ -25,7 +25,7 @@ import {
 } from '../Visitors/domMarkers'
 import { toTokenResolver, resolveTokenValue } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
-import { evaluateEffect, parseEffectParams, type EffectKind } from '../Utils/EffectMath'
+import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
 import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
@@ -144,7 +144,7 @@ export const VNEXT_RENDERER_COVERAGE = Object.freeze({
     'box / boxw / spoilerbox (with rich titleSubtree + OsuTitleClaims overlay)', 'spoiler',
     'osu! block-closing newline-eating', 'Lyne / osu / miliastry theme CSS classes',
     'paragraph', 'spacing', 'empty_line', 'text (HTML-escaped + mentionResolver + timestampResolver)',
-    'EffectMath (gradient, grow, sinewave, rainbow)', 'osu! cards (profilecard, beatmap, progress, score)',
+    'EffectMath (gradient, grow, sinewave, rainbow, paint)', 'osu! cards (profilecard, beatmap, progress, score)',
     'composition / pane layout', 'VNextPluginRegistry custom tags', 'entityLinkResolver (profile, guild, map)',
     'data-occ-id markers',
   ],
@@ -184,7 +184,72 @@ const OSU_NONREOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
   'color', 'font_size', 'heading', 'spoiler',
 ])
 
-const EFFECT_KINDS: ReadonlySet<string> = new Set(['gradient', 'grow', 'sinewave', 'rainbow'])
+const EFFECT_KINDS: ReadonlySet<string> = new Set(['gradient', 'grow', 'sinewave', 'rainbow', 'paint'])
+
+/**
+ * An effect whose body holds tags (`[gradient]ab[b]cd[/b][/gradient]`): the
+ * ramp is laid over the body's plain text, and each text leaf takes the
+ * colours of its own characters as the children render. Same model as the
+ * osu! exporter's `PaintState`.
+ */
+interface EffectPaint {
+  text: string
+  segments: StyledSegment[]
+  segmentOf: Uint32Array
+  cursor: number
+}
+
+function createEffectPaint(text: string, segments: StyledSegment[]): EffectPaint | null {
+  const segmentOf = new Uint32Array(text.length)
+  let at = 0
+  for (let i = 0; i < segments.length; i++) {
+    const length = segments[i].text.length
+    if (!text.startsWith(segments[i].text, at)) return null
+    segmentOf.fill(i, at, at + length)
+    at += length
+  }
+  return at === text.length ? { text, segments, segmentOf, cursor: 0 } : null
+}
+
+/** Moves the cursor onto `text`, past the newlines the `<br>` leaves stand for. */
+function alignEffectPaint(paint: EffectPaint, text: string): boolean {
+  if (text.length === 0 || paint.text.startsWith(text, paint.cursor)) return true
+  let cursor = paint.cursor
+  while (cursor < paint.text.length && paint.text.charCodeAt(cursor) === 0x0a) {
+    cursor++
+    if (paint.text.startsWith(text, cursor)) {
+      paint.cursor = cursor
+      return true
+    }
+  }
+  return false
+}
+
+function skipEffectPaint(paint: EffectPaint, text: string): void {
+  if (alignEffectPaint(paint, text)) paint.cursor += text.length
+}
+
+/** `text` as coloured runs, or `null` when it is not where the paint expects it. */
+function paintEffectHtml(paint: EffectPaint, text: string): string | null {
+  if (!alignEffectPaint(paint, text)) return null
+  let html = ''
+  let i = 0
+  while (i < text.length) {
+    const index = paint.segmentOf[paint.cursor + i]
+    const seg = paint.segments[index]
+    let end = i + 1
+    while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
+    const escaped = escapeHtml(text.slice(i, end)).replace(/\r\n|\r|\n/g, '<br>')
+    const styles: string[] = []
+    if (seg.color) styles.push(`color:${escapeHtml(seg.color)}`)
+    if (seg.size) styles.push(`font-size:${seg.size}%`)
+    html += styles.length > 0 ? `<span style="${styles.join(';')}">${escaped}</span>` : escaped
+    i = end
+  }
+  paint.cursor += text.length
+  return html
+}
+
 const ENTITY_KINDS: ReadonlySet<string> = new Set(['profile', 'guild', 'map'])
 
 // Precomputed O(1) integer kindId bitmask tables (eliminates ~8 Set.has(k) + NEWLINE_RULES[k] per node)
@@ -634,6 +699,10 @@ export function renderVNextDocumentHtml(
   let eatFromGhost = false
   let ghostSwallowedRun = false
   let suppressAutolinkDepth = 0
+  /** The nested effect painting the text leaves now, if any. */
+  let activePaint: EffectPaint | null = null
+  /** `[color]` tags open inside {@link activePaint}: the nearest colour wins, so they mute it. */
+  let paintMuteDepth = 0
   let youtubeEmbeds = 0
   let minMutatedOutIdx = Infinity
   let imBlockCutCount = 0
@@ -1126,6 +1195,23 @@ export function renderVNextDocumentHtml(
   }
 
   const renderChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset, singleSlot?: number) => {
+    /** The prose an effect's body reads as: its text and newline leaves, tags left out. */
+    const effectPlainText = (slot: number): string => {
+      let text = ''
+      const visit = (idx: number) => {
+        const size = chunk.subtreeSize(idx)
+        if (size === 1) {
+          const kind = kinds[chunk.kindId(idx)]
+          if (kind !== 'text' && kind !== 'spacing' && kind !== 'empty_line') return
+          const at = baseOff + chunk.startDelta(idx)
+          text += chunk.syntheticText(idx) ?? source.slice(at, at + chunk.width(idx))
+          return
+        }
+        for (let child = idx + 1; child < idx + size; child += chunk.subtreeSize(child)) visit(child)
+      }
+      for (let child = slot + 1; child < slot + chunk.subtreeSize(slot); child += chunk.subtreeSize(child)) visit(child)
+      return text
+    }
     const emit = (slot: number) => {
       const k = kinds[chunk.kindId(slot)]
       const sz = chunk.subtreeSize(slot)
@@ -1160,7 +1246,28 @@ export function renderVNextDocumentHtml(
       if (EFFECT_KINDS.has(k)) {
         const attrRaw = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
         const inner = source.slice(s + l, s + w - t)
-        out.push(renderEffect(k, attrRaw, inner, occId))
+        const end = slot + sz
+        let nested = false
+        for (let child = slot + 1; child < end; child += chunk.subtreeSize(child)) {
+          if (chunk.subtreeSize(child) > 1) { nested = true; break }
+        }
+        const plain = nested ? effectPlainText(slot) : inner
+        const paint = nested ? createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw))) : null
+        // An outer effect still counts these characters, so its ramp carries on after them.
+        if (activePaint) skipEffectPaint(activePaint, plain)
+        if (!paint) {
+          out.push(renderEffect(k, attrRaw, inner, occId))
+          return
+        }
+        const outerPaint = activePaint
+        const outerMute = paintMuteDepth
+        activePaint = paint
+        paintMuteDepth = 0
+        out.push(`<span${inlineNodeAttr(occId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
+        for (let child = slot + 1; child < end; child += chunk.subtreeSize(child)) emit(child)
+        out.push('</span>')
+        activePaint = outerPaint
+        paintMuteDepth = outerMute
         return
       }
 
@@ -1323,7 +1430,13 @@ export function renderVNextDocumentHtml(
             out.push(`[/${escapeHtml(claimedSpelling)}]`)
             return
           }
-          const rendered = renderTextWithResolvers(chunk.syntheticText(slot) ?? source.slice(s, s + w))
+          const raw = chunk.syntheticText(slot) ?? source.slice(s, s + w)
+          let rendered: string | null = null
+          if (activePaint) {
+            if (paintMuteDepth > 0) skipEffectPaint(activePaint, raw)
+            else rendered = paintEffectHtml(activePaint, raw)
+          }
+          if (rendered === null) rendered = renderTextWithResolvers(raw)
           if (folioMode) {
             out.push(`<span class="bb-line" data-node-id="${occId}" data-bb-leaf="${occId}">${rendered}</span>`)
           } else {
@@ -1431,12 +1544,15 @@ export function renderVNextDocumentHtml(
       }
       const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
       if (suppressesAutolink) suppressAutolinkDepth++
+      const mutesPaint = activePaint !== null && k === 'color'
+      if (mutesPaint) paintMuteDepth++
       let child = slot + 1
       const end = slot + sz
       while (child < end) {
         emit(child)
         child += chunk.subtreeSize(child)
       }
+      if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
         if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
@@ -1470,6 +1586,7 @@ export function renderVNextDocumentHtml(
       canUseChunkCache &&
       chunkInsideWindow &&
       suppressAutolinkDepth === 0 &&
+      activePaint === null &&
       activeClaimedTags.size === 0 &&
       (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
     let stateKey = -1
