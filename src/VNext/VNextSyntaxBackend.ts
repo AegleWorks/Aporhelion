@@ -56,15 +56,18 @@ import {
 import type { VNextRenderOptions } from './VNextRenderer'
 
 function toSnapshotHandle(rev: VNextDocumentRevision): BackendSnapshotHandle {
+  // Consumers can keep handles after history eviction or disposal. A source
+  // slice must not keep the revision's syntax tree or token index alive.
+  const source = rev.source
   return {
     revisionId: rev.id,
     parentRevisionId: rev.parentRevisionId,
     historyBranchId: rev.historyBranchId,
-    utf16Length: rev.source.utf16Length,
+    utf16Length: source.utf16Length,
     nodeCount: rev.syntax.root.nodeCount,
     dialectConfig: rev.dialectConfig,
     sliceSource(start: Utf16Offset, end: Utf16Offset): string {
-      return rev.source.slice(start, end)
+      return source.slice(start, end)
     },
   }
 }

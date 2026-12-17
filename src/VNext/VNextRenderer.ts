@@ -95,11 +95,42 @@ function setCachedChunkHtml(chunk: VNextSyntaxChunk, entry: Omit<ChunkHtmlCacheE
   chunkHtmlCacheTotalChars += chars
 }
 
+type ChunkHtmlTree = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
+
 /** Evict all cached chunk HTML entries belonging to `snapshot` (returns estimated bytes freed). */
 export function evictChunkHtmlCacheFor(snapshot: VNextSyntaxSnapshot): number {
+  return evictChunkHtmlTree(snapshot.root)
+}
+
+/** Internal to a synchronous history cleanup, with no intervening cache writes. */
+export function beginChunkHtmlEvictionBatch(): (snapshot: VNextSyntaxSnapshot) => number {
+  let previous: VNextSyntaxSnapshot | undefined
+  return snapshot => {
+    // Full reparses use a new kind table. Don't pair their disjoint trees.
+    const prior = previous?.kinds === snapshot.kinds ? previous.root : undefined
+    const bytes = prior ? evictChunkHtmlDiff(snapshot.root, prior) : evictChunkHtmlCacheFor(snapshot)
+    previous = snapshot
+    return bytes
+  }
+}
+
+function evictChunkHtmlDiff(item: ChunkHtmlTree, prior?: ChunkHtmlTree): number {
+  if (item === prior || CHUNK_HTML_CACHE.size === 0) return 0
+  if (item.kind === 'container' && prior?.kind === 'container') {
+    return evictChunkHtmlDiff(item.body, prior.body)
+  }
+  if (item.kind === 'branch' && prior?.kind === 'branch' && item.height === prior.height) {
+    let bytes = 0
+    for (let i = 0; i < item.children.length; i++) bytes += evictChunkHtmlDiff(item.children[i], prior.children[i])
+    return bytes
+  }
+  return evictChunkHtmlTree(item)
+}
+
+function evictChunkHtmlTree(root: ChunkHtmlTree): number {
   if (CHUNK_HTML_CACHE.size === 0) return 0
   let freedChars = 0
-  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch) => {
+  const visit = (item: ChunkHtmlTree) => {
     if (item.kind === 'chunk') {
       const hit = CHUNK_HTML_CACHE.get(item)
       if (hit !== undefined) {
@@ -115,7 +146,7 @@ export function evictChunkHtmlCacheFor(snapshot: VNextSyntaxSnapshot): number {
     }
     for (let i = 0; i < item.children.length; i++) visit(item.children[i])
   }
-  visit(snapshot.root)
+  visit(root)
   return freedChars * 2
 }
 

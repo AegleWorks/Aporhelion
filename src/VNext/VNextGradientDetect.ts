@@ -11,49 +11,21 @@ const MIN_SEQUENCE_LENGTH = 3
 const SIGMOID_STEEPNESS = 6
 const SEQUENCE_CACHE_LIMIT = 1024
 
-interface GradientStop {
-  readonly color: string
-  readonly position: number
-}
-
 interface GradientMetrics {
   readonly uniformSpacing: boolean
   readonly monotonic: boolean
-  readonly plateauCount: number
   readonly maxPerceptualError: number
-  readonly stopCount: number
-  readonly maxStepDelta: number
-  readonly avgStepDelta: number
 }
 
-const stopsCache = new Map<string, GradientStop[]>()
-const metricsCache = new Map<string, GradientMetrics>()
+type Lab = ReturnType<typeof hexToOklabCached>
+const metricsCache = new Map<string, GradientMetrics | null>()
 
 function sigmoid(x: number, k: number): number {
   return 1 / (1 + Math.exp(-x * k))
 }
 
-function detectStops(colors: string[]): GradientStop[] {
-  const key = colors.join(',')
-  const cached = stopsCache.get(key)
-  if (cached !== undefined) return cached
-
+function detectStops(colors: string[], oklab: Lab[], deltas: number[], maxStops: number): number[] | null {
   const n = colors.length
-  if (n <= 2) {
-    return colors.map((c, i) => ({ color: c, position: n === 1 ? 0 : i / (n - 1) }))
-  }
-
-  const oklab = colors.map(c => hexToOklabCached(c))
-  const rgb = colors.map(h => {
-    const [r, g, b] = hexToRgb(h)
-    return [r / 255, g / 255, b / 255]
-  })
-
-  const deltas: number[] = []
-  for (let i = 1; i < n; i++) {
-    deltas.push(perceptualDistanceOklab(oklab[i - 1], oklab[i]))
-  }
-
   const detectedIndices = new Set<number>([0, n - 1])
   for (let i = 1; i < n - 1; i++) {
     const curr = deltas[i]
@@ -61,14 +33,27 @@ function detectStops(colors: string[]): GradientStop[] {
     if (curr > prev * 1.5 && curr > 0.08) detectedIndices.add(i)
   }
 
-  function checkChord(startIdx: number, endIdx: number): void {
-    if (endIdx - startIdx <= 1) return
+  if (detectedIndices.size > maxStops) return null
+
+  const rgb = colors.map(h => {
+    const [r, g, b] = hexToRgb(h)
+    return [r / 255, g / 255, b / 255]
+  })
+
+  // Depth-first subdivision; keep the deferred right chords off the call stack.
+  const pending = [0, n - 1]
+  while (pending.length > 0) {
+    const endIdx = pending.pop()!
+    const startIdx = pending.pop()!
+    if (endIdx - startIdx <= 1) continue
     const aR = rgb[startIdx], bR = rgb[endIdx]
     const abRLenSq = (bR[0] - aR[0]) ** 2 + (bR[1] - aR[1]) ** 2 + (bR[2] - aR[2]) ** 2
     const aO = oklab[startIdx], bO = oklab[endIdx]
     const abOLenSq = (bO[0] - aO[0]) ** 2 + (bO[1] - aO[1]) ** 2 + (bO[2] - aO[2]) ** 2
 
-    let maxDev = 0
+    // Chords only split above 1. A lower bound lets us skip the second
+    // distance whenever the first one already rules out this point.
+    let maxDev = 1
     let maxIdx = -1
     for (let i = startIdx + 1; i < endIdx; i++) {
       let dR = 0
@@ -78,6 +63,8 @@ function detectStops(colors: string[]): GradientStop[] {
       } else {
         dR = Math.hypot(rgb[i][0] - aR[0], rgb[i][1] - aR[1], rgb[i][2] - aR[2])
       }
+      const devR = dR / 0.05
+      if (devR <= maxDev) continue
       let dO = 0
       if (abOLenSq > 1e-7) {
         const tO = Math.max(0, Math.min(1, ((oklab[i][0] - aO[0]) * (bO[0] - aO[0]) + (oklab[i][1] - aO[1]) * (bO[1] - aO[1]) + (oklab[i][2] - aO[2]) * (bO[2] - aO[2])) / abOLenSq))
@@ -85,36 +72,39 @@ function detectStops(colors: string[]): GradientStop[] {
       } else {
         dO = Math.hypot(oklab[i][0] - aO[0], oklab[i][1] - aO[1], oklab[i][2] - aO[2])
       }
-      const dev = Math.min(dR / 0.05, dO / 0.08)
+      const dev = Math.min(devR, dO / 0.08)
       if (dev > maxDev) { maxDev = dev; maxIdx = i }
     }
-    if (maxDev > 1.0 && maxIdx !== -1) {
+    if (maxIdx !== -1) {
       detectedIndices.add(maxIdx)
-      checkChord(startIdx, maxIdx)
-      checkChord(maxIdx, endIdx)
+      // Additional subdivision can only add stops, never restore a valid ratio.
+      if (detectedIndices.size > maxStops) return null
+      pending.push(maxIdx, endIdx, startIdx, maxIdx)
     }
   }
 
-  checkChord(0, n - 1)
-  const sorted = Array.from(detectedIndices).sort((a, b) => a - b)
-  const stops = sorted.map(idx => ({ color: colors[idx], position: idx / (n - 1) }))
-  if (stopsCache.size >= SEQUENCE_CACHE_LIMIT) stopsCache.clear()
-  stopsCache.set(key, stops)
-  return stops
+  return Array.from(detectedIndices).sort((a, b) => a - b)
 }
 
-function buildMetrics(colors: string[], stops: GradientStop[]): GradientMetrics {
-  const key = colors.join(',')
-  const cached = metricsCache.get(key)
-  if (cached !== undefined) return cached
-
+function buildMetrics(colors: string[]): GradientMetrics | null {
   const n = colors.length
-  const oklabArray = colors.map(c => hexToOklabCached(c))
-  const pDiffs: number[] = []
-  for (let i = 1; i < n; i++) pDiffs.push(perceptualDistanceOklab(oklabArray[i - 1], oklabArray[i]))
-  const avgDiff = pDiffs.length > 0 ? pDiffs.reduce((a, b) => a + b, 0) / pDiffs.length : 0
-  const maxStepDelta = pDiffs.length > 0 ? Math.max(...pDiffs) : 0
-  const diffVariance = pDiffs.length > 0 ? pDiffs.reduce((s, d) => s + (d - avgDiff) ** 2, 0) / pDiffs.length : 0
+  const maxStep = n > 3 ? 0.45 : 0.40
+  const oklabArray = new Array<Lab>(n)
+  const pDiffs = new Array<number>(n - 1)
+  let sumDiff = 0
+  let maxStepDelta = 0
+  oklabArray[0] = hexToOklabCached(colors[0])
+  for (let i = 1; i < n; i++) {
+    const color = hexToOklabCached(colors[i])
+    const delta = perceptualDistanceOklab(oklabArray[i - 1], color)
+    if (delta > maxStep) return null
+    oklabArray[i] = color
+    pDiffs[i - 1] = delta
+    maxStepDelta = Math.max(maxStepDelta, delta)
+    sumDiff += delta
+  }
+  const avgDiff = sumDiff / (n - 1)
+  const diffVariance = pDiffs.reduce((sum, d) => sum + (d - avgDiff) ** 2, 0) / (n - 1)
 
   const first = oklabArray[0], last = oklabArray[n - 1]
   const totalDist = perceptualDistanceOklab(first, last)
@@ -139,28 +129,32 @@ function buildMetrics(colors: string[], stops: GradientStop[]): GradientMetrics 
   const monotonic = !isLoopOrBounce && (isShort ? violations === 0 && (lDir !== 0 || aDir !== 0 || bDir !== 0) : violations < n * 0.2)
   const uniformSpacing = diffVariance < 0.001 && avgDiff <= (isShort ? 0.28 : 0.25) && maxStepDelta <= (isShort ? 0.30 : 0.35) && (!isShort || monotonic)
 
-  let plateauCount = 0
-  for (let i = 0; i < pDiffs.length; i++) if (pDiffs[i] < 0.01) plateauCount++
+  if (n === 3 && !monotonic) return null
+
+  // The existing classifier requires (n - 1) / (stops - 1) >= 1.5,
+  // or exactly two stops for a three-color sequence.
+  const maxStops = n > 3 ? Math.floor(2 * (n - 1) / 3) + 1 : 2
+  const stops = detectStops(colors, oklabArray, pDiffs, maxStops)
+  if (!stops) return null
 
   let maxPerceptualError = 0
-  if (n >= 3 && stops.length >= 2) {
-    const stopOklabs = stops.map(s => hexToOklabCached(s.color))
-    for (let i = 0; i < n; i++) {
-      const t = n > 1 ? i / (n - 1) : 0
-      let segIdx = 0
-      while (segIdx < stops.length - 2 && stops[segIdx + 1].position < t) segIdx++
-      const s0 = stops[segIdx], s1 = stops[segIdx + 1]
-      const segSpan = s1.position - s0.position
-      const segT = segSpan > 0 ? Math.max(0, Math.min(1, (t - s0.position) / segSpan)) : 0
-      const ideal = mixOklabToHex(stopOklabs[segIdx], stopOklabs[segIdx + 1], segT)
-      maxPerceptualError = Math.max(maxPerceptualError, perceptualDistanceOklab(hexToOklabCached(ideal), oklabArray[i]))
-    }
+  const errorLimit = n > 3 ? 0.12 : 0.10
+  let segIdx = 0
+  for (let i = 0; i < n; i++) {
+    // Both positions and samples are in increasing order. Never revisit earlier segments.
+    while (segIdx < stops.length - 2 && stops[segIdx + 1] < i) segIdx++
+    const firstStop = stops[segIdx], lastStop = stops[segIdx + 1]
+    const t = i / (n - 1)
+    const start = firstStop / (n - 1)
+    const end = lastStop / (n - 1)
+    const segT = Math.max(0, Math.min(1, (t - start) / (end - start)))
+    const ideal = mixOklabToHex(oklabArray[firstStop], oklabArray[lastStop], segT)
+    const error = perceptualDistanceOklab(hexToOklabCached(ideal), oklabArray[i])
+    if (error >= errorLimit) return null
+    maxPerceptualError = Math.max(maxPerceptualError, error)
   }
 
-  const result: GradientMetrics = { uniformSpacing, monotonic, plateauCount, maxPerceptualError, stopCount: stops.length, maxStepDelta, avgStepDelta: avgDiff }
-  if (metricsCache.size >= SEQUENCE_CACHE_LIMIT) metricsCache.clear()
-  metricsCache.set(key, result)
-  return result
+  return { uniformSpacing, monotonic, maxPerceptualError }
 }
 
 export function isVNextCollapsibleColorSequence(
@@ -169,14 +163,14 @@ export function isVNextCollapsibleColorSequence(
   minConfidence = 0.6,
 ): boolean {
   if (colors.length < MIN_SEQUENCE_LENGTH) return false
-  const stops = detectStops(colors)
-  if (stops.length < 2) return false
-  const diag = buildMetrics(colors, stops)
-  const minCharsPerSegment = (colors.length - 1) / (stops.length - 1)
-  const valid = colors.length > 3
-    ? minCharsPerSegment >= 1.5 && diag.maxPerceptualError < 0.12 && diag.maxStepDelta <= 0.45
-    : stops.length === 2 && diag.monotonic && diag.maxPerceptualError < 0.10 && diag.maxStepDelta <= 0.40
-  if (!valid) return false
+  const key = colors.join(',')
+  let diag = metricsCache.get(key)
+  if (diag === undefined) {
+    diag = buildMetrics(colors)
+    if (metricsCache.size >= SEQUENCE_CACHE_LIMIT) metricsCache.clear()
+    metricsCache.set(key, diag)
+  }
+  if (!diag) return false
 
   let score = 0.25 // contiguousWrappers
   score += diag.uniformSpacing ? 0.30 : -0.15

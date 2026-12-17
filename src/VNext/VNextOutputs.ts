@@ -338,19 +338,16 @@ export function vNextRasterImageBBCode(url: string): string {
   return `[centre][img]${url}[/img][/centre]`
 }
 
-function newlineRunAt(source: string, at: number): number {
+function newlineRunAt(source: SourceSnapshot['reader'], at: number, limit: number): number {
   let count = 0
-  let i = at
-  for (;;) {
-    if (source.charCodeAt(i) === 13 && source.charCodeAt(i + 1) === 10) i += 2
-    else if (source.charCodeAt(i) === 10) i += 1
-    else return count
+  while (count < limit) {
+    const char = source.charCodeAt(at)
+    if (char === 13 && source.charCodeAt(at + 1) === 10) at += 2
+    else if (char === 10) at += 1
+    else break
     count++
   }
-}
-
-function eatenAfterClose(kind: string, run: number): number {
-  return Math.min(newlineRule(kind)?.afterClose ?? 0, run)
+  return count
 }
 
 /** Computes the `[centre][img]url[/img][/centre]` replacement preserving osu!'s newline budget. */
@@ -359,10 +356,15 @@ export function vNextRasterReplacementFor(
   node: VNextNodeView,
   url: string,
 ): string {
-  const source = rev.source.slice(0, rev.source.utf16Length)
-  const run = newlineRunAt(source, node.utf16End)
-  const owed = eatenAfterClose(RASTER_WRAPPER_KIND, run) - eatenAfterClose(node.kindName, run)
-  return vNextRasterImageBBCode(url) + '\n'.repeat(Math.max(0, owed))
+  const wrapperBudget = newlineRule(RASTER_WRAPPER_KIND)?.afterClose ?? 0
+  const originalBudget = newlineRule(node.kindName)?.afterClose ?? 0
+  const image = vNextRasterImageBBCode(url)
+  if (originalBudget >= wrapperBudget) return image
+
+  // Both sides stop eating at wrapperBudget. Read only that many newlines at the
+  // replacement boundary, without joining the edited source or walking its tail.
+  const run = newlineRunAt(rev.source.reader, node.utf16End, wrapperBudget)
+  return image + '\n'.repeat(Math.max(0, run - originalBudget))
 }
 
 /** Builds a `VNextEditPlan` splicing uploaded image URLs over every matched raster node. */

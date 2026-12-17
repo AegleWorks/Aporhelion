@@ -327,7 +327,9 @@ export function compressUtf8String(text: string): {
   const raw = SHARED_ENCODER.encode(text)
   const compressed = lz4CompressBlock(raw, raw.byteLength - 8)
   if (compressed) {
-    return { data: compressed, rawByteLen: raw.byteLength, compressed: true }
+    // The viewport cache retains this value; do not retain the raw-size
+    // compressor workspace through a short subarray.
+    return { data: compressed.slice(), rawByteLen: raw.byteLength, compressed: true }
   }
   return { data: raw, rawByteLen: raw.byteLength, compressed: false }
 }

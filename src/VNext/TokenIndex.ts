@@ -636,6 +636,28 @@ export class VNextTokenIndex {
   }
 
   /**
+   * Can a caller prove a local re-lex for an already-validated text edit?
+   * Reject inherited raw-code context or unmatched brackets, and check that
+   * independently lexing the old span gives exactly its retained summary.
+   */
+  canRelexPageSpan(source: SourceReader, start: number, end: number, limit: number): boolean {
+    if (this.root.summary.codeOpens !== 0 || this.root.summary.codeCloses !== 0) return false
+    const { spanStart, spanEnd, oldMonoid } = findTokenSpanByOffset(this.root, start, end)
+    if (spanEnd - spanStart > limit) return false
+    const text = source.slice(spanStart, spanEnd)
+    let depth = 0
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i)
+      if (c === 91) depth++
+      else if (c === 93 && --depth < 0) return false
+    }
+    if (depth !== 0) return false
+    const buf = scanVNextTokens(text, { pairing: this.pairing })
+    return buf.count === oldMonoid.tokenCount &&
+      tokenMonoidsEqual(summarizeTokenBuffer(buf, 0, buf.count), oldMonoid)
+  }
+
+  /**
    * Incremental CoW splice of the TokenIndex on a local edit.
    * - If `isSafeProse` is true: adjusts ONLY the single affected page's width in O(log P)
    *   with 0 tokens scanned and `boundaryMonoidUnchanged = true`!

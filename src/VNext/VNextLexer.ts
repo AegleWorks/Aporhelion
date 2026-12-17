@@ -287,6 +287,8 @@ const CHAR_CR = 13
 
 const NAME_LENGTH_MASK = 0x3fff_ffff
 const NAME_HAS_UPPER = 0x4000_0000
+// A malformed opener can be followed by an entire document-sized word.
+const NAME_PROBE_WIDTH = 12
 
 function isNameChar(c: number): boolean {
   return (
@@ -597,24 +599,28 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
 
       // ── Closing tag: [/tag] ──
       if (next === CHAR_SLASH) {
-        const closeBracket = firstClose(pos)
-        if (closeBracket !== -1) {
-          const nameStart = pos + 2
-          const scanned = scanNameChars(source, nameStart, closeBracket)
-          const nameLength = scanned & NAME_LENGTH_MASK
-          if (nameLength > 0 && nameStart + nameLength === closeBracket) {
-            const hasUpper = (scanned & NAME_HAS_UPPER) !== 0
-            const tagId = resolveTagId(buf, source, nameStart, nameLength, hasUpper)
-            if (count === cap) ensureCap()
-            kinds[count] = VNEXT_TOK_CLOSE
-            flags[count] = hasUpper ? VNEXT_TOK_FLAG_HAS_UPPER : 0
-            tagIds[count] = tagId
-            starts[count] = pos
-            ends[count] = closeBracket + 1
-            count++
-            pos = closeBracket + 1
-            continue
-          }
+        const nameStart = pos + 2
+        const probeEnd = nameStart + NAME_PROBE_WIDTH
+        let scanned = scanNameChars(source, nameStart, probeEnd)
+        let closeBracket = nameStart + (scanned & NAME_LENGTH_MASK)
+        if (closeBracket === probeEnd && source.charCodeAt(closeBracket) !== CHAR_BRACKET_CLOSE) {
+          closeBracket = firstClose(pos)
+          if (closeBracket !== -1) scanned = scanNameChars(source, nameStart, closeBracket)
+        }
+        const nameLength = scanned & NAME_LENGTH_MASK
+        if (nameLength > 0 && closeBracket === nameStart + nameLength &&
+            source.charCodeAt(closeBracket) === CHAR_BRACKET_CLOSE) {
+          const hasUpper = (scanned & NAME_HAS_UPPER) !== 0
+          const tagId = resolveTagId(buf, source, nameStart, nameLength, hasUpper)
+          if (count === cap) ensureCap()
+          kinds[count] = VNEXT_TOK_CLOSE
+          flags[count] = hasUpper ? VNEXT_TOK_FLAG_HAS_UPPER : 0
+          tagIds[count] = tagId
+          starts[count] = pos
+          ends[count] = closeBracket + 1
+          count++
+          pos = closeBracket + 1
+          continue
         }
         if (count === cap) ensureCap()
         kinds[count] = VNEXT_TOK_TEXT
@@ -629,8 +635,20 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
       }
 
       // ── Opening tag: [tag] or [tag=attrs] ──
-      const flatClose = isOsu && osuFlatAttrStart(source, pos) ? firstClose(pos) : -1
-      const closeBracket = flatClose !== -1 ? flatClose : (customMatch ? customMatch(pos) : findMatchingBracket(pos))
+      const nameStart = pos + 1
+      // A ']' immediately after the name needs no bracket search. Attributes
+      // and caller-supplied matching still use the general delimiter path.
+      const probeEnd = nameStart + NAME_PROBE_WIDTH
+      let scanned = customMatch === undefined ? scanNameChars(source, nameStart, probeEnd) : 0
+      const nameEnd = nameStart + (scanned & NAME_LENGTH_MASK)
+      let closeBracket = nameEnd
+      if (customMatch !== undefined || source.charCodeAt(closeBracket) !== CHAR_BRACKET_CLOSE) {
+        const flatClose = isOsu && osuFlatAttrStart(source, pos) ? firstClose(pos) : -1
+        closeBracket = flatClose !== -1 ? flatClose : (customMatch ? customMatch(pos) : findMatchingBracket(pos))
+        if (closeBracket !== -1 && (customMatch !== undefined || nameEnd === probeEnd)) {
+          scanned = scanNameChars(source, nameStart, closeBracket)
+        }
+      }
       if (closeBracket === -1) {
         if (count === cap) ensureCap()
         kinds[count] = VNEXT_TOK_TEXT
@@ -644,8 +662,6 @@ export function scanVNextTokens(source: string, options?: VNextScanOptions): VNe
         continue
       }
 
-      const nameStart = pos + 1
-      const scanned = scanNameChars(source, nameStart, closeBracket)
       const nameLen = scanned & NAME_LENGTH_MASK
 
       if (

@@ -6,9 +6,9 @@
  */
 
 import { scanVNextTokens, VNEXT_TOK_CLOSE, VNEXT_TOK_OPEN } from './VNextLexer'
-import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId } from './contracts'
+import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId, SourceSnapshot } from './contracts'
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
-import { extractSourceAttrText, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
+import { extractSourceAttrText, findAtOffset, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
 import { findPhysicalCloser } from './SourceSnapshot'
 import type { VNextSyntaxChunk, VNextContainerNode, VNextChildBranch } from './SyntaxSnapshot'
 
@@ -28,6 +28,38 @@ const BARE_URL_RE = /^(?:https?:\/\/|www\.)[^\s<>"'\[\]]+$/i
 const BARE_EMAIL_RE = /^[^\s@<>"'\[\]]+@[^\s@<>"'\[\]]+\.[^\s@<>"'\[\]]+$/
 const TITLE_CLAIM_BLOCK_TAGS = new Set(['box', 'boxw', 'spoilerbox', 'notice', 'centre', 'center', 'left', 'right', 'quote', 'list'])
 const LIST_CARRIER_KINDS = new Set(['box', 'spoilerbox', 'list'])
+const TITLE_CLOSER_PROBES = 8
+const CLOSING_TEXT = /^\[\/([a-z0-9_-]+)\]$/i
+
+/**
+ * Probe sparse physical closers without reconstructing the syntax in between.
+ * If candidates are dense, return the first unprobed offset for the linear
+ * tree walk. The probe budget never limits the number of claims.
+ */
+function probeTitleClosers(
+  { reader }: SourceSnapshot,
+  names: readonly string[],
+  start: number,
+  end: number,
+  visit: (at: number) => boolean,
+): number {
+  const closer = new RegExp(`\\[/(?:${names.join('|')})\\]`, 'gi')
+  const step = typeof reader === 'string' || reader.isMaterialized ? end - start : 1 << 16
+  const overlap = Math.max(...names.map(name => name.length)) + 2
+  let probes = 0
+  for (let at = start; at < end; at += step) {
+    const span = reader.slice(at, Math.min(end, at + step + overlap))
+    closer.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = closer.exec(span)) && match.index < step) {
+      const offset = at + match.index
+      if (probes++ === TITLE_CLOSER_PROBES) return offset
+      if (visit(offset)) return -1
+    }
+  }
+  return -1
+}
+
 
 /**
  * Pure implementation of DedicatedSemanticQueries over VNextDocumentRevision.
@@ -95,13 +127,9 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
     }
     if (remaining.length === 0) return result
 
-    const firstClose = findPhysicalCloser(rev.source, remaining, cursor.innerStart, cursor.utf16End)
-    if (firstClose === -1) return result
-
-    // 2) Walk the box body from its first possible claimed closer.
     const matchTextNode = (occId: OccurrenceId, text: string) => {
       if (remaining.length === 0) return
-      const m = /^\[\/([a-z0-9_-]+)\]$/i.exec(text.trim())
+      const m = CLOSING_TEXT.exec(text.trim())
       if (!m) return
       const closeTag = m[1].toLowerCase()
       const idx = remaining.lastIndexOf(closeTag)
@@ -111,8 +139,33 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
       }
     }
 
+    // The parser decides whether a physical closer is its own literal text
+    // node or belongs to a wrapper, raw block, or its attribute. Seek one code
+    // unit into the candidate so a shared caret boundary cannot hide that node.
+    let probedTextEnd = 0
+    const canProbe = hasParsedTokens(rev) && cursor.target.kind === 'container' &&
+      cursor.target.body.chunkCount >= TITLE_CLOSER_PROBES
+    const firstClose = canProbe
+      ? probeTitleClosers(rev.source, remaining, cursor.innerStart, cursor.innerEnd, (at) => {
+          // Several physical candidates can belong to one raw-text leaf.
+          if (at < probedTextEnd) return false
+          const found = findAtOffset(rev.syntax, at + 1)
+          if (found?.target.kind === 'chunk') this.telemetry.chunksInspected++
+          if (found?.kindName === 'text' && found.utf16Start >= cursor.innerStart && found.utf16End <= cursor.innerEnd) {
+            probedTextEnd = found.utf16End
+            const text = rev.source.slice(found.utf16Start, found.utf16End)
+            this.telemetry.bytesReconstructed += text.length
+            matchTextNode(found.occurrenceId, text)
+          }
+          return remaining.length === 0
+        })
+      : findPhysicalCloser(rev.source, remaining, cursor.innerStart, cursor.utf16End)
+    if (firstClose === -1) return result
+    const resumeAt = Math.max(firstClose, probedTextEnd)
+
+    // Dense candidates still get one sequential tree walk after the probes.
     const walkBody = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: number) => {
-      if (remaining.length === 0 || baseOff + item.utf16Width <= firstClose) return
+      if (remaining.length === 0 || baseOff + item.utf16Width <= resumeAt) return
       this.telemetry.chunksInspected++
       if (item.kind === 'chunk') {
         for (let s = 0; s < item.rowCount && remaining.length > 0; s++) {
@@ -120,7 +173,7 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
           if (k === 'text') {
             const st = baseOff + item.startDelta(s)
             const end = st + item.width(s)
-            if (end <= firstClose) continue
+            if (end <= resumeAt) continue
             const txt = rev.source.slice(st, end)
             this.telemetry.bytesReconstructed += txt.length
             matchTextNode(item.occurrenceId(s), txt)
@@ -147,7 +200,7 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
         if (rev.syntax.kinds[ch.kindId(s)] === 'text') {
           const st = chunkBase + ch.startDelta(s)
           const end = st + ch.width(s)
-          if (end <= firstClose) continue
+          if (end <= resumeAt) continue
           const txt = rev.source.slice(st, end)
           this.telemetry.bytesReconstructed += txt.length
           matchTextNode(ch.occurrenceId(s), txt)

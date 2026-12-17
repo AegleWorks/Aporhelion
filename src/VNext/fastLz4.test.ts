@@ -30,6 +30,7 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
       const packed = compressUtf8String(s)
       const restored = decompressUtf8String(packed.data, packed.rawByteLen, packed.compressed)
       expect(restored).toBe(s)
+      expect(packed.data.buffer.byteLength).toBe(packed.data.byteLength)
     }
 
     // Repetitive RLE input must compress aggressively
@@ -96,6 +97,22 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
       const tampered = archive.slice()
       tampered[tampered.byteLength - 7] ^= 0x40
       expect(() => deserializeVNextRevision(tampered)).toThrow(PersistenceCorruptionError)
+    } finally {
+      opened.dispose()
+    }
+  })
+
+  it('keeps byte-identical v2 archives when lazy chunks reference the same pool entry', () => {
+    const src = '[b]A calm introduction[/b]\r\n' +
+      '[quote]Tournament e\u0301 🐈 [i]日本語[/i][/quote]\r\n'.repeat(800)
+    const opened = VNextSyntaxBackend.open(src)
+    try {
+      const archive = serializeVNextRevision(opened.store.current)
+      const reopened = deserializeVNextRevision(archive, src)
+      const resaved = serializeVNextRevision(reopened)
+      expect(resaved).toEqual(archive)
+      expect(resaved.byteOffset).toBe(0)
+      expect(resaved.buffer.byteLength).toBe(resaved.byteLength)
     } finally {
       opened.dispose()
     }

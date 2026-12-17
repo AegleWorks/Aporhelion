@@ -32,7 +32,7 @@ import { VNextDiagnosticsOverlay, type DiagnosticsOverlayOptions, type Diagnosti
 import { exportVNextBBCode } from './VNextExporter'
 import { deserializeVNextRevision, evictViewportHtmlString, serializeVNextRevision, tryGetCachedViewportHtml } from './VNextPersistence'
 import { VNextPluginRegistry } from './VNextPlugins'
-import { evictChunkHtmlCacheFor, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { beginChunkHtmlEvictionBatch, evictChunkHtmlCacheFor, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
 
 export interface VNextHibernateResult {
   readonly chunksDehydrated: number
@@ -240,18 +240,19 @@ export class VNextDocumentStore {
     options?: { readonly retainRevisions?: number },
   ): VNextHibernateResult {
     const { chunksDehydrated, titlesDehydrated, bytesFreed } = this._current.syntax.dehydrate(keepRange)
-    const htmlCacheFreed = evictChunkHtmlCacheFor(this._current.syntax)
+    const retain = options?.retainRevisions ?? (keepRange ? this.maxHistoryRevisions : 8)
+    const evictHtml = this.revisions.size > retain ? beginChunkHtmlEvictionBatch() : evictChunkHtmlCacheFor
+    const htmlCacheFreed = evictHtml(this._current.syntax)
     const viewportHtmlFreed = keepRange ? 0 : evictViewportHtmlString(this._current)
     this.diagnosticsOverlay.clearCache()
 
     let revisionsPruned = 0
-    const retain = options?.retainRevisions ?? (keepRange ? this.maxHistoryRevisions : 8)
     if (this.revisions.size > retain) {
       const toRemove = this.revisions.size - retain
       for (const id of this.revisions.keys()) {
         if (id === this._current.id) continue
         const evicted = this.revisions.get(id)
-        if (evicted) evictChunkHtmlCacheFor(evicted.syntax)
+        if (evicted) evictHtml(evicted.syntax)
         this.revisions.delete(id)
         this.children.delete(id)
         this.preferredChild.delete(id)
@@ -269,8 +270,9 @@ export class VNextDocumentStore {
   }
 
   dispose(): void {
+    const evictHtml = this.revisions.size > 1 ? beginChunkHtmlEvictionBatch() : evictChunkHtmlCacheFor
     for (const rev of this.revisions.values()) {
-      evictChunkHtmlCacheFor(rev.syntax)
+      evictHtml(rev.syntax)
     }
     this.revisions.clear()
     this.children.clear()

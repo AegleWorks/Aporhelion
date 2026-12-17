@@ -288,10 +288,6 @@ class BinaryWriter {
   finish(): Uint8Array {
     return this.buf.subarray(0, this.pos)
   }
-
-  finishCopy(): Uint8Array {
-    return this.buf.slice(0, this.pos)
-  }
 }
 
 class BinaryReader {
@@ -628,7 +624,8 @@ function encodeCompactChunkPayload(item: VNextSyntaxChunk): Uint8Array {
     env.u8(0)
     env.raw(raw)
   }
-  return env.finishCopy()
+  // The archive writer copies this temporary view into its output.
+  return env.finish()
 }
 
 function decodeCompactChunkPayload(
@@ -861,7 +858,7 @@ function encodeTokenPagesV2(tokenIndex: VNextTokenIndex): Uint8Array {
     out.u8(0)
     out.raw(raw)
   }
-  return out.finishCopy()
+  return out.finish()
 }
 
 function decodeTokenPagesV2(

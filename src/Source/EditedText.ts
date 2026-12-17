@@ -620,9 +620,38 @@ export class EditedText {
           : makeLeaf([makePiece(new SourceBuffer(source, false), 0, source.length)])
         : source.root
 
+    const inserted = text.length > 0 ? makePiece(new SourceBuffer(text, true), 0, text.length) : null
+    if (baseRoot?.isLeaf && Number.isInteger(f) && Number.isInteger(t)) {
+      // Most typing edits touch a single leaf. Build its pieces once rather
+      // than constructing an intermediate prefix, remainder and suffix.
+      const pieces = baseRoot.pieces
+      let pos = 0
+      let i = 0
+      const out: Piece[] = []
+      for (; i < pieces.length; i++) {
+        const p = pieces[i]
+        if (pos + p.length > f) {
+          if (pos < f) out.push(makePiece(p.buf, p.from, p.from + f - pos))
+          break
+        }
+        out.push(p)
+        pos += p.length
+      }
+      if (inserted) appendPieceList(out, inserted)
+      for (; i < pieces.length; i++) {
+        const p = pieces[i]
+        if (pos + p.length > t) {
+          appendPieceList(out, pos < t ? makePiece(p.buf, p.from + t - pos, p.to) : p)
+        }
+        pos += p.length
+      }
+      const next = out.length <= LEAF_MAX ? makeLeaf(out) : wrapHeight(buildLeafNodes(out), 0)
+      return new EditedText(next, newLen)
+    }
+
     const [prefix, rest] = splitNode(baseRoot, f)
     const [, suffix] = splitNode(rest, t - f)
-    const mid = text.length > 0 ? makeLeaf([makePiece(new SourceBuffer(text, true), 0, text.length)]) : null
+    const mid = inserted ? makeLeaf([inserted]) : null
     const nextRoot = concatNodes(concatNodes(prefix, mid), suffix)
     if (nextRoot === null) return ''
     return new EditedText(nextRoot, newLen)

@@ -21,6 +21,7 @@ import {
   type VNextLayoutConfig,
 } from './contracts'
 import { hasPhysicalCloser, VNextSourceSnapshot } from './SourceSnapshot'
+import { findAtOffset } from './SyntaxCursor'
 import {
   allocateCompactChunkColumns,
   allocateCompactUintArray,
@@ -59,6 +60,7 @@ import {
   VNEXT_KIND_BOX,
   VNEXT_KIND_BOXW,
   VNEXT_KIND_SPOILERBOX,
+  VNEXT_FLAG_HAS_CROSSING,
   VNextNativeCollector,
   type VNextParseOptions,
 } from './VNextParser'
@@ -768,6 +770,15 @@ export function applyEditToRevision(
   edit: Utf16Edit,
   overrideBranchId?: HistoryBranchId,
 ): VNextDocumentRevision {
+  return repairEdit(prev, edit, overrideBranchId)!
+}
+
+function repairEdit(
+  prev: VNextDocumentRevision,
+  edit: Utf16Edit,
+  overrideBranchId: HistoryBranchId | undefined,
+  batchEdits?: readonly Utf16Edit[],
+): VNextDocumentRevision | null {
   const nextSource = prev.source.replace(edit.start, edit.end, edit.insertedText)
   const delta = edit.insertedText.length - (edit.end - edit.start)
   let kinds: readonly string[] = prev.syntax.kinds
@@ -829,6 +840,7 @@ export function applyEditToRevision(
     const span = findSpanForEdit(container.body, bodyStart, probeStart, edit.end)
 
     if (span.containerDescent) {
+      if (batchEdits) return null
       const target = span.containerDescent.container
       const targetStart = span.containerDescent.containerStart
       const updated = spliceContainer(target, targetStart, unsafeHere)
@@ -927,6 +939,17 @@ export function applyEditToRevision(
 
     // 2) Conservative local chunk repair (shared by quasar & osu!):
     // For osu!, ALSO requires tokenSplice.telemetry.boundaryMonoidUnchanged === true!
+    if (batchEdits) {
+      if (span.end - span.start + delta > MAX_WRAP_REPAIR_UTF16) return null
+      // Paragraph parsing labels only the first break in a run "spacing".
+      // Restarting inside that run would turn a blank line into another spacer.
+      const lineBreak = (at: number) => {
+        const c = prev.source.reader.charCodeAt(at)
+        return c === 10 || c === 13
+      }
+      if ((lineBreak(span.start - 1) && lineBreak(span.start)) ||
+          (lineBreak(span.end - 1) && lineBreak(span.end))) return null
+    }
     const oldSliceText = prev.source.slice(span.start, span.end)
     const newSliceText = nextSource.slice(span.start, span.end + delta)
     const atStart = span.start === bodyStart
@@ -952,7 +975,7 @@ export function applyEditToRevision(
     const scanned = openBox
       ? scanIsolatedEdit(oldSliceText.slice(chunk.leading(0)), newSliceText.slice(chunk.leading(0)), pairing, true, true, false)
       : scanIsolatedEdit(oldSliceText, newSliceText, pairing, atStart, atEnd, true)
-    const converged = !scanned && chunk && kindName === 'document' && pairing === 'quasar'
+    const converged = !batchEdits && !scanned && chunk && kindName === 'document' && pairing === 'quasar'
       ? reparseInlineFragment(prev, nextSource, edit, chunk, span.start, kinds)
       : undefined
     if (!scanned && !converged) return null
@@ -1018,6 +1041,7 @@ export function applyEditToRevision(
 
   const nextRoot = spliceContainer(prev.syntax.root, 0, false)
   if (!nextRoot) {
+    if (batchEdits) return null
     return fullReparseRevision(prev, nextSource, [edit], overrideBranchId, nonProseTokenSplice())
   }
 
@@ -1036,7 +1060,7 @@ export function applyEditToRevision(
     repairScope: metrics.repairScope,
     ...(metrics.tagBalanceUnchanged ? { tagBalanceUnchanged: true as const } : {}),
     ...(metrics.tagBalanceWindow ? { tagBalanceWindow: metrics.tagBalanceWindow } : {}),
-    utf16Edits: [edit],
+    utf16Edits: batchEdits ?? [edit],
     replacedChunkIds: metrics.replacedChunkIds,
     insertedChunkIds: metrics.insertedChunkIds,
     movedOccurrences: [],
@@ -1065,6 +1089,44 @@ export function applyEditToRevision(
   }
 }
 
+const MAX_WRAP_REPAIR_UTF16 = 1 << 14
+
+function tryRepairInlineWrap(
+  prev: VNextDocumentRevision,
+  edits: readonly Utf16Edit[],
+  originalEdits: readonly Utf16Edit[],
+  overrideBranchId: HistoryBranchId | undefined,
+): VNextDocumentRevision | null {
+  if (edits.length !== 2 || prev.source.utf16Length <= MAX_WRAP_REPAIR_UTF16 ||
+      prev.dialectConfig.pairing !== 'quasar' ||
+      (prev.syntax.root.flagsMask & VNEXT_FLAG_HAS_CROSSING) !== 0 || !hasParsedTokens(prev)) return null
+  const [close, open] = edits
+  if (open.start !== open.end || close.start !== close.end ||
+      !Number.isInteger(open.start) || !Number.isInteger(close.start) ||
+      open.start < 0 || close.start > prev.source.utf16Length || close.start <= open.start ||
+      close.start - open.start > MAX_WRAP_REPAIR_UTF16 || !/^\[[bius]\]$/.test(open.insertedText) ||
+      close.insertedText !== '[/' + open.insertedText[1] + ']') return null
+
+  // A source-backed top-level prose leaf has no live outer tag to affect.
+  const leaf = findAtOffset(prev.syntax, open.start)
+  if (!leaf || leaf.kindName !== 'text' || leaf.depth !== 1 || close.start > leaf.utf16End ||
+      leaf.utf16End - leaf.utf16Start > MAX_WRAP_REPAIR_UTF16 || leaf.syntheticText() !== undefined ||
+      leaf.target.kind !== 'chunk') return null
+  const parent = leaf.slot - leaf.target.parentDelta(leaf.slot)
+  if (parent === leaf.slot || leaf.target.parentDelta(parent) !== 0 ||
+      prev.syntax.kinds[leaf.target.kindId(parent)] !== 'paragraph' ||
+      /[\[\]]/.test(prev.source.slice(leaf.utf16Start, leaf.utf16End))) return null
+
+  // Bound the second, token-page rescan independently from the syntax chunk.
+  if (!prev.tokenIndex.canRelexPageSpan(prev.source.reader, open.start, close.start, MAX_WRAP_REPAIR_UTF16)) return null
+  const text = prev.source.slice(open.start, close.start)
+  return repairEdit(prev, {
+    start: open.start,
+    end: close.start,
+    insertedText: open.insertedText + text + close.insertedText,
+  }, overrideBranchId, originalEdits)
+}
+
 /**
  * Phase 7B.1 Front 3: Batched multi-edit consolidation.
  * Applies N validated, non-overlapping UTF-16 edits (sorted descending by start)
@@ -1079,6 +1141,14 @@ export function applyBatchEditsToRevision(
 ): VNextDocumentRevision {
   if (descendingEdits.length === 0) return fullReparseRevision(prev, prev.source, originalEdits, overrideBranchId)
   if (descendingEdits.length === 1) return applyEditToRevision(prev, descendingEdits[0], overrideBranchId)
+
+  const repaired = tryRepairInlineWrap(prev, descendingEdits, originalEdits, overrideBranchId)
+  if (repaired) {
+    // Preserve the batch callers' flat-source reads (notably Canvas edit).
+    // Only source is materialized; the cold token/syntax work stays local.
+    const text = repaired.source.slice(0, repaired.source.utf16Length)
+    return { ...repaired, source: VNextSourceSnapshot.fromString(text) }
+  }
 
   // A full reparse needs flat text anyway. Read the unchanged spans once.
   const { source } = prev

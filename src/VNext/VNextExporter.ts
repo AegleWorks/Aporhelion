@@ -24,6 +24,36 @@ export type VNextExportTarget = NonNullable<VNextExportOptions['target']>
 
 const TOKEN_REF_RE = /\$([\p{L}_][\p{L}\p{M}\p{N}_-]*)/gu
 
+type ExportSource = Pick<SourceSnapshot, 'slice'>
+
+/**
+ * A full export reads many nearby spans from the edited rope. Reuse a small
+ * local view so each text leaf does not traverse the whole piece tree again.
+ * Views only live for this export; the document reader stays unflattened.
+ */
+function sourceForExport(source: SourceSnapshot): ExportSource {
+  const reader = source.reader
+  if (typeof reader === 'string' || reader.isMaterialized) return source
+
+  const windowSize = 16_384
+  let start = 0
+  let end = 0
+  let text = ''
+  return {
+    slice(from: Utf16Offset, to: Utf16Offset): string {
+      if (from < 0 || to > source.utf16Length || to < from || to - from >= windowSize) {
+        return source.slice(from, to)
+      }
+      if (from < start || to > end) {
+        start = from
+        end = Math.min(source.utf16Length, from + windowSize)
+        text = source.slice(start, end)
+      }
+      return text.slice(from - start, to - start)
+    },
+  }
+}
+
 function expandTokenRefs(text: string, resolve: TokenResolverFn): string {
   if (text.indexOf('$') === -1) return text
   return text.replace(TOKEN_REF_RE, (match, name: string) => {
@@ -225,7 +255,7 @@ function richTitleSource(attrText: string | undefined, openingTag: string): stri
 function extractSlotPlainText(
   snapshot: VNextSyntaxSnapshot,
   chunk: VNextSyntaxChunk,
-  source: SourceSnapshot,
+  source: ExportSource,
   slot: number,
   baseOff: Utf16Offset,
 ): string {
@@ -263,7 +293,7 @@ function extractSlotPlainText(
 function extractItemPlainText(
   snapshot: VNextSyntaxSnapshot,
   item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
-  source: SourceSnapshot,
+  source: ExportSource,
   baseOff: Utf16Offset,
 ): string {
   if (item.kind === 'chunk') {
@@ -377,10 +407,11 @@ function formatElementForTarget(
 
 function serializeVNextSnapshotToBBCode(
   snapshot: VNextSyntaxSnapshot,
-  source: SourceSnapshot,
+  sourceSnapshot: SourceSnapshot,
   target: VNextExportTarget = 'miliastry',
   tokenResolver?: TokenResolverFn,
 ): string {
+  const source = sourceForExport(sourceSnapshot)
   const parts: string[] = []
   let activePaint: PaintState | null = null
 
