@@ -15,12 +15,56 @@ import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
 import { maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { isVNextCollapsibleColorSequence } from './VNextGradientDetect'
 import type { ChunkId, OccurrenceId, Utf16Offset, Utf16Span } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText } from './SyntaxCursor'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
+import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk } from './SyntaxSnapshot'
 import type { VNextPluginRegistry } from './VNextPlugins'
 import { CLOSING_NAME_RE, TagBalanceIndex, type TagBalanceShift } from './TagBalanceDiagnostics'
-import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_FLAG_HAS_COLOR, VNEXT_KIND_COLOR } from './VNextParser'
+import {
+  VNEXT_BUILTIN_KIND_NAMES,
+  VNEXT_EXT_HAS_BOX_MISSING_EQ,
+  VNEXT_EXT_HAS_CUSTOM,
+  VNEXT_EXT_HAS_DEEP_NEST,
+  VNEXT_EXT_HAS_DEPRECATED,
+  VNEXT_EXT_HAS_DIAG_ATTR,
+  VNEXT_EXT_HAS_EMAIL,
+  VNEXT_EXT_HAS_EMPTY_TAG,
+  VNEXT_EXT_HAS_FONT,
+  VNEXT_EXT_HAS_LITERAL_BRACKET,
+  VNEXT_EXT_HAS_QUOTE,
+  VNEXT_EXT_HAS_ROOT_COLOR,
+  VNEXT_EXT_HAS_UNBALANCED,
+  VNEXT_FLAG_HAS_CODE,
+  VNEXT_FLAG_HAS_COLOR,
+  VNEXT_FLAG_HAS_COLOR_RUN,
+  VNEXT_FLAG_HAS_CROSSING,
+  VNEXT_FLAG_HAS_DOLLAR,
+  VNEXT_FLAG_HAS_FONT_SIZE,
+  VNEXT_FLAG_HAS_SAME_NAME_NEST,
+  VNEXT_KIND_COLOR,
+} from './VNextParser'
+
+const DIAG_DIRTY_FLAGS =
+  VNEXT_FLAG_HAS_SAME_NAME_NEST |
+  VNEXT_FLAG_HAS_CROSSING |
+  VNEXT_FLAG_HAS_DOLLAR |
+  VNEXT_FLAG_HAS_COLOR_RUN |
+  VNEXT_FLAG_HAS_CODE |
+  VNEXT_FLAG_HAS_FONT_SIZE
+
+const DIAG_DIRTY_EXT =
+  VNEXT_EXT_HAS_UNBALANCED |
+  VNEXT_EXT_HAS_LITERAL_BRACKET |
+  VNEXT_EXT_HAS_EMPTY_TAG |
+  VNEXT_EXT_HAS_DEPRECATED |
+  VNEXT_EXT_HAS_FONT |
+  VNEXT_EXT_HAS_CUSTOM |
+  VNEXT_EXT_HAS_BOX_MISSING_EQ |
+  VNEXT_EXT_HAS_EMAIL |
+  VNEXT_EXT_HAS_QUOTE |
+  VNEXT_EXT_HAS_DEEP_NEST |
+  VNEXT_EXT_HAS_DIAG_ATTR |
+  VNEXT_EXT_HAS_ROOT_COLOR
 
 export type VNextDiagnosticSeverity = 'error' | 'warning' | 'info' | 'hint'
 export type DiagnosticRuleTier = 'local' | 'contextual' | 'global'
@@ -330,6 +374,37 @@ export class VNextDiagnosticsOverlay {
   }
 
   analyze(rev: VNextDocumentRevision, options: DiagnosticsOverlayOptions = {}): DiagnosticsRunResult {
+    const canPruneClean = hasParsedTokens(rev)
+    const rootClean = canPruneClean &&
+      (rev.syntax.root.flagsMask & DIAG_DIRTY_FLAGS) === 0 &&
+      (rev.syntax.root.extFlagsMask & DIAG_DIRTY_EXT) === 0
+
+    // O(1) fast-exit when the entire document is provably free of all 17 local/contextual/balance rules!
+    if (rootClean) {
+      const outClean: VNextDiagnostic[] = []
+      let gCount = 0
+      if (options.maxDocumentUtf16 !== undefined && rev.source.utf16Length > options.maxDocumentUtf16) {
+        gCount = 1
+        outClean.push({
+          code: 'document-length-limit',
+          tier: 'global',
+          severity: 'warning',
+          message: `Document length (${rev.source.utf16Length}) exceeds limit (${options.maxDocumentUtf16})`,
+          occurrenceId: rev.syntax.root.occurrenceId,
+          start: 0,
+          end: rev.source.utf16Length,
+        })
+      }
+      return {
+        diagnostics: outClean,
+        localChunksReused: 0,
+        localChunksAnalyzed: 0,
+        contextualChunksReused: 0,
+        contextualChunksAnalyzed: 0,
+        tierCounts: { local: 0, contextual: 0, global: gCount },
+      }
+    }
+
     const dialect = rev.dialectConfig.dialect
     const pluginVer = options.pluginRegistry?.version ?? rev.dialectConfig.tagRegistryVersion
     const pass = ++this.scan
@@ -587,7 +662,22 @@ export class VNextDiagnosticsOverlay {
       containerRunBox: { current: ActiveColorRun | null },
     ) => {
       const n = chunk.rowCount
+      const cols = readChunkColumnsInternal(chunk)
+      const cKindIds = cols.kindIds
+      const cStartDelta = cols.startDelta
+      const cWidth = cols.width
+      const cLeading = cols.leading
+      const cTrailing = cols.trailing
+      const cParentDelta = cols.parentDelta
+      const cSubtreeSize = cols.subtreeSize
+      const cRootSlots = cols.rootSlots
+      const cOccIds = cols.occIds
+      const cAttrTexts = cols.attrTexts
+      const occMin = chunk.occMin
+      const occContig = chunk.occContiguous
       const hasColors = (chunk.flagsMask & VNEXT_FLAG_HAS_COLOR) !== 0
+      const hasUnbalanced = (chunk.extFlagsMask & VNEXT_EXT_HAS_UNBALANCED) !== 0
+      const hasLiteralBrackets = (chunk.extFlagsMask & VNEXT_EXT_HAS_LITERAL_BRACKET) !== 0
       const localKey = `${chunk.chunkId as ChunkId}:${configKey}`
       let localEntry = cacheLocal ? this.localCache.get(localKey, pass) : undefined
 
@@ -602,40 +692,42 @@ export class VNextDiagnosticsOverlay {
           const cl = localEntry.literalClosers[i]
           literalClosers.push({ occId: cl.occId, tagName: cl.tagName, start: baseOff + cl.relStart, end: baseOff + cl.relEnd, nameStart: baseOff + cl.relNameStart, nameEnd: baseOff + cl.relNameEnd })
         }
-        // Only walk chunk rows for TagBalance if TagBalance is NOT cached!
-        if (newTagBalance) {
+        // Only walk chunk rows for TagBalance if TagBalance is NOT cached AND this chunk has unbalanced tags!
+        if (newTagBalance && hasUnbalanced) {
           const inCodeSlot = inCodeWork.length >= n ? inCodeWork : (inCodeWork = new Uint8Array(n))
           for (let slot = 0; slot < n; slot++) {
-            const kind = kinds[chunk.kindId(slot)]
-            const pDelta = chunk.parentDelta(slot)
+            const kind = kinds[cKindIds[slot]]
+            const pDelta = cParentDelta[slot]
             const parentInCode = pDelta === 0 ? 0 : inCodeSlot[slot - pDelta]
             inCodeSlot[slot] = parentInCode || (kind === 'code' || kind === 'inline_code' ? 1 : 0)
             if (parentInCode === 0) {
-              const l = chunk.leading(slot)
-              const t = chunk.trailing(slot)
+              const l = cLeading[slot]
+              const t = cTrailing[slot]
               if (kind === 'discarded_tag' || (l > 0 && t === 0)) {
-                newTagBalance.record(rev.source, kind, chunk.occurrenceId(slot), baseOff + chunk.startDelta(slot), chunk.width(slot), l, t)
+                const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
+                newTagBalance.record(rev.source, kind, occId, baseOff + cStartDelta[slot], cWidth[slot], l, t)
               }
             }
           }
         }
         // Cross-chunk direct-child color runs: iterate ONLY chunk.rootCount (top-level roots), NOT all chunk.rowCount!
-        if (hasColors || containerRunBox.current !== null) {
+        if ((chunk.extFlagsMask & VNEXT_EXT_HAS_ROOT_COLOR) !== 0 || containerRunBox.current !== null) {
           for (let r = 0; r < chunk.rootCount; r++) {
-            const slot = chunk.rootSlot(r)
-            const kid = chunk.kindId(slot)
+            const slot = cRootSlots[r]
+            const kid = cKindIds[slot]
             const kind = kinds[kid]
-            const absStart = baseOff + chunk.startDelta(slot)
-            const w = chunk.width(slot)
+            const absStart = baseOff + cStartDelta[slot]
+            const w = cWidth[slot]
             if (kid === VNEXT_KIND_COLOR || kind === 'color') {
-              const rawAttr = chunk.attrText(slot) ?? extractSourceAttrText(source, absStart, chunk.leading(slot))
+              const rawAttr = cAttrTexts?.get(slot) ?? extractSourceAttrText(source, absStart, cLeading[slot])
               const hex = rawAttr ? (rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr).trim().toLowerCase() : ''
               if (/^#[0-9a-f]{6}$/.test(hex)) {
                 if (containerRunBox.current) {
                   containerRunBox.current.hexes.push(hex)
                   containerRunBox.current.lastAbsEnd = absStart + w
                 } else {
-                  containerRunBox.current = { hexes: [hex], firstOccId: chunk.occurrenceId(slot), firstAbsStart: absStart, lastAbsEnd: absStart + w }
+                  const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
+                  containerRunBox.current = { hexes: [hex], firstOccId: occId, firstAbsStart: absStart, lastAbsEnd: absStart + w }
                 }
               } else {
                 containerRunBox.current = flushAbsColorRun(containerRunBox.current)
@@ -651,18 +743,21 @@ export class VNextDiagnosticsOverlay {
         const list: RelativeDiagnostic[] = []
         let chunkLitOpen: RelativeLiteralTag[] | null = null
         let chunkLitClose: RelativeLiteralTag[] | null = null
-        const inCodeSlot = inCodeWork.length >= n ? inCodeWork : (inCodeWork = new Uint8Array(n))
+        const needInCode = hasLiteralBrackets || (newTagBalance !== undefined && hasUnbalanced)
+        const inCodeSlot = needInCode ? (inCodeWork.length >= n ? inCodeWork : (inCodeWork = new Uint8Array(n))) : inCodeWork
         let siblingColorRuns: Map<number, { hexes: string[]; firstSlot: number; firstRelStart: number; lastRelEnd: number }> | null = null
         const flushColorRun = (pSlot: number) => {
           const run = siblingColorRuns?.get(pSlot)
           if (!run) return
           if (run.hexes.length >= 3 && isVNextCollapsibleColorSequence(run.hexes, false, 0.6)) {
+            const firstSlot = run.firstSlot
+            const occId = (occContig || cOccIds === null ? occMin + firstSlot : cOccIds[firstSlot]) as OccurrenceId
             list.push({
               code: 'collapsible-gradient',
               tier: 'local',
               severity: 'info',
               message: `Sequence of ${run.hexes.length} colors can be collapsed into [gradient]`,
-              occurrenceId: chunk.occurrenceId(run.firstSlot),
+              occurrenceId: occId,
               relStart: run.firstRelStart,
               relEnd: run.lastRelEnd,
               nodeKind: 'color',
@@ -672,50 +767,50 @@ export class VNextDiagnosticsOverlay {
         }
 
         for (let slot = 0; slot < n; slot++) {
-          const kid = chunk.kindId(slot)
+          const kid = cKindIds[slot]
           const kind = kinds[kid]
-          const s = chunk.startDelta(slot)
-          const w = chunk.width(slot)
-          const l = chunk.leading(slot)
-          const t = chunk.trailing(slot)
+          const s = cStartDelta[slot]
+          const w = cWidth[slot]
+          const l = cLeading[slot]
+          const t = cTrailing[slot]
           const absStart = baseOff + s
-          const pDelta = chunk.parentDelta(slot)
+          const pDelta = cParentDelta[slot]
           const pSlot = pDelta === 0 ? -1 : slot - pDelta
-          const parentInCode = pDelta === 0 ? 0 : inCodeSlot[pSlot]
-          inCodeSlot[slot] = parentInCode || (kind === 'code' || kind === 'inline_code' ? 1 : 0)
-
-          if (parentInCode === 0) {
-            if (kind === 'text' && w >= 3 && w <= 64) {
-              const c0 = source.charCodeAt(absStart)
-              if (c0 === 91 /* [ */ || c0 <= 32) {
-                const raw = source.slice(absStart, absStart + w)
-                const om = c0 === 91 ? LITERAL_OPEN_RE.exec(raw) : null
-                if (om && !options.pluginRegistry?.hasTag(om[1])) {
-                  const occId = chunk.occurrenceId(slot)
-                  const tagName = om[1].toLowerCase()
-                  ;(chunkLitOpen ??= []).push({ occId, tagName, relStart: s, relEnd: s + w, relNameStart: s + 1, relNameEnd: s + 1 + om[1].length })
-                  literalOpeners.push({ occId, tagName, start: absStart, end: absStart + w, nameStart: absStart + 1, nameEnd: absStart + 1 + om[1].length })
-                } else {
-                  const cm = CLOSING_NAME_RE.exec(raw.trim())
-                  if (cm) {
-                    const trimLead = raw.indexOf('[')
-                    const relCStart = s + (trimLead >= 0 ? trimLead : 0)
-                    const occId = chunk.occurrenceId(slot)
-                    const tagName = cm[1].toLowerCase()
-                    ;(chunkLitClose ??= []).push({ occId, tagName, relStart: relCStart, relEnd: relCStart + cm[0].length, relNameStart: relCStart + 2, relNameEnd: relCStart + 2 + cm[1].length })
-                    literalClosers.push({ occId, tagName, start: baseOff + relCStart, end: baseOff + relCStart + cm[0].length, nameStart: baseOff + relCStart + 2, nameEnd: baseOff + relCStart + 2 + cm[1].length })
+          const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
+          if (needInCode) {
+            const parentInCode = pDelta === 0 ? 0 : inCodeSlot[pSlot]
+            inCodeSlot[slot] = parentInCode || (kind === 'code' || kind === 'inline_code' ? 1 : 0)
+            if (parentInCode === 0) {
+              if (hasLiteralBrackets && kind === 'text' && w >= 3 && w <= 64) {
+                const c0 = source.charCodeAt(absStart)
+                if (c0 === 91 /* [ */ || c0 <= 32) {
+                  const raw = source.slice(absStart, absStart + w)
+                  const om = c0 === 91 ? LITERAL_OPEN_RE.exec(raw) : null
+                  if (om && !options.pluginRegistry?.hasTag(om[1])) {
+                    const tagName = om[1].toLowerCase()
+                    ;(chunkLitOpen ??= []).push({ occId, tagName, relStart: s, relEnd: s + w, relNameStart: s + 1, relNameEnd: s + 1 + om[1].length })
+                    literalOpeners.push({ occId, tagName, start: absStart, end: absStart + w, nameStart: absStart + 1, nameEnd: absStart + 1 + om[1].length })
+                  } else {
+                    const cm = CLOSING_NAME_RE.exec(raw.trim())
+                    if (cm) {
+                      const trimLead = raw.indexOf('[')
+                      const relCStart = s + (trimLead >= 0 ? trimLead : 0)
+                      const tagName = cm[1].toLowerCase()
+                      ;(chunkLitClose ??= []).push({ occId, tagName, relStart: relCStart, relEnd: relCStart + cm[0].length, relNameStart: relCStart + 2, relNameEnd: relCStart + 2 + cm[1].length })
+                      literalClosers.push({ occId, tagName, start: baseOff + relCStart, end: baseOff + relCStart + cm[0].length, nameStart: baseOff + relCStart + 2, nameEnd: baseOff + relCStart + 2 + cm[1].length })
+                    }
                   }
                 }
+              } else if (newTagBalance && hasUnbalanced && (kind === 'discarded_tag' || (l > 0 && t === 0))) {
+                newTagBalance.record(rev.source, kind, occId, absStart, w, l, t)
               }
-            } else if (newTagBalance && (kind === 'discarded_tag' || (l > 0 && t === 0))) {
-              newTagBalance.record(rev.source, kind, chunk.occurrenceId(slot), absStart, w, l, t)
             }
           }
 
           // Short text cannot trigger [font] (the only local rule on text).
-          const colorVal = kind === 'text' && (dialect !== 'osu' || w < 4) ? undefined : runLocalNode(
-            kind, kid, chunk.occurrenceId(slot), s, w, l, t,
-            absStart, chunk.attrText(slot), list,
+          const colorVal = kind === 'text' && (dialect !== 'osu' || w < 4 || !hasLiteralBrackets) ? undefined : runLocalNode(
+            kind, kid, occId, s, w, l, t,
+            absStart, cAttrTexts?.get(slot), list,
           )
 
           // Reuse `colorVal` extracted ONCE in `runLocalNode` for both cross-chunk & chunk-internal gradient runs!
@@ -727,7 +822,7 @@ export class VNextDiagnosticsOverlay {
                   containerRunBox.current.hexes.push(hex)
                   containerRunBox.current.lastAbsEnd = absStart + w
                 } else {
-                  containerRunBox.current = { hexes: [hex], firstOccId: chunk.occurrenceId(slot), firstAbsStart: absStart, lastAbsEnd: absStart + w }
+                  containerRunBox.current = { hexes: [hex], firstOccId: occId, firstAbsStart: absStart, lastAbsEnd: absStart + w }
                 }
               } else {
                 containerRunBox.current = flushAbsColorRun(containerRunBox.current)
@@ -775,7 +870,6 @@ export class VNextDiagnosticsOverlay {
       } else {
         contextualChunksAnalyzed++
         const list: RelativeDiagnostic[] = []
-        const n = chunk.rowCount
         if (!contextWork || contextWork.depth.length < n) {
           contextWork = { depth: new Uint16Array(n), quote: new Uint16Array(n), fmt: new Uint8Array(n),
             struct: new Uint8Array(n), inline: new Uint8Array(n) }
@@ -788,14 +882,14 @@ export class VNextDiagnosticsOverlay {
         const incInline = incomingCtx.insideInline ? 1 : 0
         const isOsuDialect = dialect === 'osu'
         for (let slot = 0; slot < n; slot++) {
-          const pd = chunk.parentDelta(slot)
+          const pd = cParentDelta[slot]
           const pSlot = pd === 0 ? -1 : slot - pd
           const depth = pSlot < 0 ? incDepth : sDepth[pSlot]
           const qDepth = pSlot < 0 ? incQuote : sQuote[pSlot]
           const fmtMask = pSlot < 0 ? incFmt : sFmt[pSlot]
           const structMask = pSlot < 0 ? incStruct : sStruct[pSlot]
           const inInline = pSlot < 0 ? incInline : sInline[pSlot]
-          const kid = chunk.kindId(slot)
+          const kid = cKindIds[slot]
           const fBit = kid < BUILTIN_KIND_COUNT ? FMT_BIT_BY_KIND[kid] : (FMT_BIT[kinds[kid]] ?? 0)
           const sBit = kid < BUILTIN_KIND_COUNT ? STRUCT_BIT_BY_KIND[kid] : (STRUCT_BIT[kinds[kid]] ?? 0)
           const isBlockInInline = isOsuDialect && inInline === 1 && (kid < BUILTIN_KIND_COUNT ? BLOCK_IN_INLINE_BY_KIND[kid] === 1 : BLOCK_IN_INLINE_KINDS.has(kinds[kid]))
@@ -806,13 +900,14 @@ export class VNextDiagnosticsOverlay {
             depth > 16 ||
             (qDepth >= 3 && kinds[kid] === 'quote')
           ) {
+            const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
             runContextualNode(
-              kinds[kid], chunk.occurrenceId(slot), chunk.startDelta(slot), chunk.width(slot),
+              kinds[kid], occId, cStartDelta[slot], cWidth[slot],
               { depth, quoteDepth: qDepth, activeFormattingMask: fmtMask, activeStructureMask: structMask, insideInline: inInline === 1 },
               list,
             )
           }
-          if (chunk.subtreeSize(slot) > 1) {
+          if (cSubtreeSize[slot] > 1) {
             sDepth[slot] = depth + 1
             sQuote[slot] = qDepth + (kinds[kid] === 'quote' ? 1 : 0)
             sFmt[slot] = fmtMask | fBit
@@ -842,6 +937,20 @@ export class VNextDiagnosticsOverlay {
       ctx: AncestorContext,
       parentColorRun: { current: ActiveColorRun | null },
     ) => {
+      // Exact O(1) monoidal subtree prune when incoming context is clean and no color run is open!
+      if (
+        canPruneClean &&
+        parentColorRun.current === null &&
+        ctx.depth === 0 &&
+        ctx.quoteDepth === 0 &&
+        ctx.activeFormattingMask === 0 &&
+        ctx.activeStructureMask === 0 &&
+        !ctx.insideInline &&
+        (item.flagsMask & DIAG_DIRTY_FLAGS) === 0 &&
+        (item.extFlagsMask & DIAG_DIRTY_EXT) === 0
+      ) {
+        return
+      }
       if (item.kind === 'chunk') {
         analyzeChunk(item, baseOff, ctx, parentColorRun)
       } else if (item.kind === 'container') {

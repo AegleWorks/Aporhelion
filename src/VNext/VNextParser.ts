@@ -13,6 +13,7 @@
  */
 
 import {
+  VNEXT_BUILTIN_TAG_NAMES,
   VNEXT_FIRST_DYNAMIC_TAG_ID,
   VNEXT_TAG_ABBR,
   VNEXT_TAG_AESTHETIC,
@@ -118,9 +119,11 @@ import {
   VNEXT_TAG_ZALGO,
   VNEXT_TOK_CLOSE,
   VNEXT_TOK_FLAG_DEMOTED,
+  VNEXT_TOK_FLAG_FAST_HEX_COLOR,
   VNEXT_TOK_FLAG_HAS_ATTR,
   VNEXT_TOK_FLAG_HAS_UPPER,
   VNEXT_TOK_FLAG_RAW,
+  VNEXT_TOK_FLAG_TEXT_BRACKET,
   VNEXT_TOK_NEWLINE,
   VNEXT_TOK_OPEN,
   VNEXT_TOK_TEXT,
@@ -149,15 +152,45 @@ export const VNEXT_FLAG_HAS_STRIKE = 65536
 export const VNEXT_FLAG_HAS_URL = 131072
 export const VNEXT_FLAG_HAS_NOTICE = 262144
 export const VNEXT_FLAG_HAS_INLINE_CODE = 524288
-const VNEXT_FLAG_HAS_CENTER = 1 << 20
-const VNEXT_FLAG_HAS_LEFT = 1 << 21
-const VNEXT_FLAG_HAS_RIGHT = 1 << 22
-const VNEXT_FLAG_HAS_HEADING = 1 << 23
-const VNEXT_FLAG_HAS_SPOILER = 1 << 24
-const VNEXT_FLAG_HAS_LIST = 1 << 25
-const VNEXT_FLAG_HAS_CODE = 1 << 26
-const VNEXT_FLAG_HAS_FONT_SIZE = 1 << 27
+export const VNEXT_FLAG_HAS_CENTER = 1 << 20
+export const VNEXT_FLAG_HAS_LEFT = 1 << 21
+export const VNEXT_FLAG_HAS_RIGHT = 1 << 22
+export const VNEXT_FLAG_HAS_HEADING = 1 << 23
+export const VNEXT_FLAG_HAS_SPOILER = 1 << 24
+export const VNEXT_FLAG_HAS_LIST = 1 << 25
+export const VNEXT_FLAG_HAS_CODE = 1 << 26
+export const VNEXT_FLAG_HAS_FONT_SIZE = 1 << 27
 export const VNEXT_EXPORT_FLAGS_MASK = VNEXT_FLAG_NON_CANONICAL_EXPORT | VNEXT_FLAG_HAS_DOLLAR
+
+// ─── Extended Chunk/Branch Presence Monoid Bits (0 bytes/row, 4 bytes/chunk) ──
+
+export const VNEXT_EXT_HAS_IMAGEMAP = 1 << 0
+export const VNEXT_EXT_HAS_IMAGE = 1 << 1
+export const VNEXT_EXT_HAS_VIDEO = 1 << 2
+export const VNEXT_EXT_HAS_AUDIO = 1 << 3
+export const VNEXT_EXT_HAS_GRADIENT = 1 << 4
+export const VNEXT_EXT_HAS_EFFECT = 1 << 5
+export const VNEXT_EXT_HAS_OSU_CARD = 1 << 6
+export const VNEXT_EXT_HAS_UNBALANCED = 1 << 7
+export const VNEXT_EXT_HAS_LITERAL_BRACKET = 1 << 8
+export const VNEXT_EXT_HAS_SYNTHETIC = 1 << 9
+export const VNEXT_EXT_HAS_QUOTE = 1 << 10
+export const VNEXT_EXT_HAS_BOX = 1 << 11
+export const VNEXT_EXT_HAS_EMAIL = 1 << 12
+export const VNEXT_EXT_HAS_FONT = 1 << 13
+export const VNEXT_EXT_HAS_CUSTOM = 1 << 14
+export const VNEXT_EXT_HAS_DEPRECATED = 1 << 15
+export const VNEXT_EXT_HAS_EMPTY_TAG = 1 << 16
+export const VNEXT_EXT_HAS_COMPOSITION = 1 << 17
+export const VNEXT_EXT_HAS_BOX_MISSING_EQ = 1 << 18
+export const VNEXT_EXT_HAS_RICH_TITLE = 1 << 19
+export const VNEXT_EXT_HAS_OSU_UNWRAP = 1 << 20
+export const VNEXT_EXT_HAS_SYMBOL_CANDIDATE = 1 << 21
+export const VNEXT_EXT_HAS_TABLE = 1 << 22
+export const VNEXT_EXT_HAS_DEEP_NEST = 1 << 23
+export const VNEXT_EXT_HAS_DIAG_ATTR = 1 << 24
+export const VNEXT_EXT_HAS_ROOT_COLOR = 1 << 25
+export const VNEXT_EXT_ALL_MASK = 0x03ff_ffff
 
 export const VNEXT_MAX_NESTING_DEPTH = 256
 
@@ -297,9 +330,14 @@ export function vNextKindPresenceMask(kinds: ReadonlySet<string>): number {
 export const VNEXT_KIND_IS_COUNTED_BLOCK = new Uint8Array(BUILTIN_KIND_COUNT)
 export const VNEXT_KIND_IS_LANDMARK = new Uint8Array(BUILTIN_KIND_COUNT)
 export const VNEXT_KIND_BREAKS_PARAGRAPH = new Uint8Array(BUILTIN_KIND_COUNT)
-const VNEXT_KIND_SAME_NAME_FLAG = new Uint32Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_SAME_NAME_FLAG = new Uint32Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_EXT_FLAG = new Uint32Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_EMPTY_CHECK = new Uint8Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_NO_CLOSE_REQUIRED = new Uint8Array(BUILTIN_KIND_COUNT)
 const VNEXT_KIND_CANON_TAG_ID = new Uint16Array(BUILTIN_KIND_COUNT)
 const VNEXT_KIND_ALLOWS_CANON_ATTR = new Uint8Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_IS_BLOCK_DIAG_TARGET = new Uint8Array(BUILTIN_KIND_COUNT)
+export const VNEXT_KIND_IS_INLINE_DIAG_PARENT = new Uint8Array(BUILTIN_KIND_COUNT)
 
 for (const k of [
   VNEXT_KIND_NOTICE, VNEXT_KIND_WNOTICE, VNEXT_KIND_SPOILERBOX, VNEXT_KIND_BOX, VNEXT_KIND_BOXW,
@@ -321,9 +359,100 @@ VNEXT_KIND_BREAKS_PARAGRAPH[VNEXT_KIND_DISCARDED_TAG] = 1
 
 for (const k of [
   VNEXT_KIND_BOX, VNEXT_KIND_BOXW, VNEXT_KIND_SPOILERBOX,
-  VNEXT_KIND_QUOTE, VNEXT_KIND_NOTICE, VNEXT_KIND_HEADING, VNEXT_KIND_IMAGEMAP,
+  VNEXT_KIND_QUOTE, VNEXT_KIND_NOTICE, VNEXT_KIND_HEADING, VNEXT_KIND_IMAGEMAP, VNEXT_KIND_COMPOSITION,
 ]) {
   VNEXT_KIND_IS_LANDMARK[k] = 1
+}
+
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_IMAGEMAP] = VNEXT_EXT_HAS_IMAGEMAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_IMAGE] = VNEXT_EXT_HAS_IMAGE
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_VIDEO] = VNEXT_EXT_HAS_VIDEO
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_AUDIO] = VNEXT_EXT_HAS_AUDIO
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_GRADIENT] = VNEXT_EXT_HAS_GRADIENT | VNEXT_EXT_HAS_EFFECT
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_GROW] = VNEXT_EXT_HAS_EFFECT
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_SINEWAVE] = VNEXT_EXT_HAS_EFFECT
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_RAINBOW] = VNEXT_EXT_HAS_EFFECT
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_PAINT] = VNEXT_EXT_HAS_EFFECT
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_PROFILECARD] = VNEXT_EXT_HAS_OSU_CARD | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_BEATMAP] = VNEXT_EXT_HAS_OSU_CARD | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_SCORE] = VNEXT_EXT_HAS_OSU_CARD | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_PROGRESS] = VNEXT_EXT_HAS_OSU_CARD | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_DISCARDED_TAG] = VNEXT_EXT_HAS_UNBALANCED
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_DISCARDED_BOX_CLOSE] = VNEXT_EXT_HAS_UNBALANCED
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_QUOTE] = VNEXT_EXT_HAS_QUOTE
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_BOX] = VNEXT_EXT_HAS_BOX
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_BOXW] = VNEXT_EXT_HAS_BOX | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_SPOILERBOX] = VNEXT_EXT_HAS_BOX | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_EMAIL] = VNEXT_EXT_HAS_EMAIL
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_FONT] = VNEXT_EXT_HAS_FONT | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_CUSTOM] = VNEXT_EXT_HAS_CUSTOM
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_COMPOSITION] = VNEXT_EXT_HAS_COMPOSITION | VNEXT_EXT_HAS_OSU_UNWRAP
+VNEXT_KIND_EXT_FLAG[VNEXT_KIND_TABLES] = VNEXT_EXT_HAS_TABLE | VNEXT_EXT_HAS_OSU_UNWRAP
+for (const k of [
+  VNEXT_KIND_ZALGO, VNEXT_KIND_AESTHETIC, VNEXT_KIND_SPARKLE, VNEXT_KIND_BUBBLE, VNEXT_KIND_FLOWER,
+  VNEXT_KIND_SVG, VNEXT_KIND_GROUP, VNEXT_KIND_DIVIDER, VNEXT_KIND_PANE, VNEXT_KIND_WNOTICE,
+  VNEXT_KIND_TABLE_ROW, VNEXT_KIND_TABLE_COL, VNEXT_KIND_TABLE_TH, VNEXT_KIND_GALLERY, VNEXT_KIND_COLUMNS,
+  VNEXT_KIND_SEPARATOR, VNEXT_KIND_SCROLL, VNEXT_KIND_SUP, VNEXT_KIND_SUB, VNEXT_KIND_ABBR,
+  VNEXT_KIND_MARK, VNEXT_KIND_KBD, VNEXT_KIND_TOOLTIP, VNEXT_KIND_FLIP, VNEXT_KIND_RAW,
+  VNEXT_KIND_PLAIN, VNEXT_KIND_GUILD, VNEXT_KIND_MAP, VNEXT_KIND_ALIGN, VNEXT_KIND_EFFECT,
+  VNEXT_KIND_ANIM, VNEXT_KIND_CONTAINER, VNEXT_KIND_STYLE_TAG,
+]) {
+  VNEXT_KIND_EXT_FLAG[k] |= VNEXT_EXT_HAS_OSU_UNWRAP
+}
+for (const k of [
+  VNEXT_KIND_BOLD, VNEXT_KIND_ITALIC, VNEXT_KIND_UNDERLINE, VNEXT_KIND_STRIKETHROUGH,
+  VNEXT_KIND_COLOR, VNEXT_KIND_FONT_SIZE, VNEXT_KIND_SPOILER, VNEXT_KIND_HEADING,
+  VNEXT_KIND_NOTICE, VNEXT_KIND_LIST_ITEM,
+]) {
+  VNEXT_KIND_EMPTY_CHECK[k] = 1
+}
+for (const k of [
+  VNEXT_KIND_DOCUMENT, VNEXT_KIND_PARAGRAPH, VNEXT_KIND_TEXT, VNEXT_KIND_SPACING,
+  VNEXT_KIND_EMPTY_LINE, VNEXT_KIND_LIST_ITEM, VNEXT_KIND_SEPARATOR, VNEXT_KIND_DISCARDED_TAG,
+  VNEXT_KIND_DISCARDED_BOX_CLOSE, VNEXT_KIND_DIVIDER, VNEXT_KIND_ERROR, VNEXT_KIND_SCORE,
+]) {
+  VNEXT_KIND_NO_CLOSE_REQUIRED[k] = 1
+}
+for (const k of [
+  VNEXT_KIND_BOX, VNEXT_KIND_BOXW, VNEXT_KIND_SPOILERBOX,
+  VNEXT_KIND_QUOTE, VNEXT_KIND_LIST, VNEXT_KIND_NOTICE, VNEXT_KIND_HEADING,
+]) {
+  VNEXT_KIND_IS_BLOCK_DIAG_TARGET[k] = 1
+}
+for (const k of [
+  VNEXT_KIND_BOLD, VNEXT_KIND_ITALIC, VNEXT_KIND_UNDERLINE, VNEXT_KIND_STRIKETHROUGH,
+  VNEXT_KIND_COLOR, VNEXT_KIND_FONT_SIZE, VNEXT_KIND_URL, VNEXT_KIND_EMAIL,
+]) {
+  VNEXT_KIND_IS_INLINE_DIAG_PARENT[k] = 1
+}
+
+/**
+ * Exact O(1) presence check over `(flagsMask, extFlagsMask)` for a queried kind set.
+ * Returns `{ flagMask, extMask }` where non-zero masks can prune branches/chunks in O(1).
+ */
+export function vNextKindExtPresenceMask(kinds: ReadonlySet<string>): { readonly flagMask: number; readonly extMask: number; readonly exact: boolean } {
+  let flagMask = 0
+  let extMask = 0
+  for (const kind of kinds) {
+    const id = KIND_NAME_TO_ID.get(kind)
+    if (id === undefined) return { flagMask: 0, extMask: 0, exact: false }
+    const eb = VNEXT_KIND_EXT_FLAG[id]
+    if (eb !== 0) {
+      extMask |= eb
+      continue
+    }
+    const fb = VNEXT_KIND_SAME_NAME_FLAG[id]
+    if (fb !== 0) {
+      flagMask |= fb
+      continue
+    }
+    if (VNEXT_KIND_IS_LANDMARK[id]) {
+      flagMask |= VNEXT_FLAG_HAS_LANDMARK
+      continue
+    }
+    return { flagMask: 0, extMask: 0, exact: false }
+  }
+  return { flagMask, extMask, exact: true }
 }
 
 VNEXT_KIND_SAME_NAME_FLAG[VNEXT_KIND_BOLD] = VNEXT_FLAG_HAS_BOLD
@@ -521,25 +650,59 @@ for (let i = 1; i < VNEXT_FIRST_DYNAMIC_TAG_ID; i++) {
     i === VNEXT_TAG_SPOILERBOX ? 10 : 0
 }
 
-// ─── Native SoA Postorder Collector ────────────────────────────
+export function resolveVNextTagKindIdByName(
+  tagName: string,
+  dialect: 'osu' | 'miliastry' | 'lyne',
+): number {
+  const table =
+    dialect === 'osu' ? OSU_TAG_TO_KIND :
+    dialect === 'lyne' ? LYNE_TAG_TO_KIND :
+    MILIASTRY_TAG_TO_KIND
+  for (let i = 1; i < VNEXT_FIRST_DYNAMIC_TAG_ID; i++) {
+    if (VNEXT_BUILTIN_TAG_NAMES[i] === tagName) return table[i]
+  }
+  return VNEXT_KIND_CUSTOM
+}
+
+export function getVNextDialectTagTable(dialect: 'osu' | 'miliastry' | 'lyne'): Uint16Array {
+  return dialect === 'osu' ? OSU_TAG_TO_KIND : dialect === 'lyne' ? LYNE_TAG_TO_KIND : MILIASTRY_TAG_TO_KIND
+}
+
+export function isKnownVNextTagId(tagId: number, dialect: 'osu' | 'miliastry' | 'lyne'): boolean {
+  if (tagId >= VNEXT_FIRST_DYNAMIC_TAG_ID) return false
+  const table = dialect === 'osu' ? OSU_TAG_TO_KIND : dialect === 'lyne' ? LYNE_TAG_TO_KIND : MILIASTRY_TAG_TO_KIND
+  return table[tagId] !== VNEXT_KIND_CUSTOM
+}
+
+// ─── Native Cache-Line-Aligned AoS Postorder Collector ─────────
+// Single flat `Uint32Array` with 16 u32 fields (64 bytes = 1 L1d cache line) per node.
+// Eliminates 14-way L1d set-associativity cache thrashing and reduces V8 TurboFan
+// live array pointers from 14 down to 1 across both parsing and chunk packing.
+
+export const COL_NODE_STRIDE = 16
+export const COL_KIND = 0
+export const COL_WIDTH = 1
+export const COL_LEADING = 2
+export const COL_TRAILING = 3
+export const COL_FIRST_CHILD = 4
+export const COL_CHILD_COUNT = 5
+export const COL_SIZE = 6
+export const COL_BLOCKS = 7
+export const COL_LANDMARKS = 8
+export const COL_FLAGS = 9
+export const COL_EXT_FLAGS = 10
+export const COL_MAX_LT = 11
+export const COL_ATTR_START = 12
+export const COL_ATTR_END = 13
 
 export class VNextNativeCollector {
-  readonly source: string
-  readonly kinds: string[]
+  source: string
+  kinds: string[]
   private customKindIndex: Map<string, number> | null = null
 
-  kindIds: Uint16Array
-  widths: Uint32Array
-  leading: Uint32Array
-  trailing: Uint32Array
-  firstChild: Uint32Array
-  childCounts: Uint32Array
-  sizes: Uint32Array
-  blocks: Uint32Array
-  landmarks: Uint32Array
-  flags: Uint32Array
-  attrStarts: Uint32Array
-  attrEnds: Uint32Array
+  /** Interleaved 64-byte-per-node buffer (`base = row << 4`, fields `COL_KIND..COL_ATTR_END`). */
+  nodes: Uint32Array
+  capacity: number
   syntheticAttrs: Map<number, string> | null = null
   children: Uint32Array
   childrenCount = 0
@@ -550,23 +713,39 @@ export class VNextNativeCollector {
     this.kinds = existingKinds && existingKinds.length >= BUILTIN_KIND_COUNT
       ? existingKinds.slice()
       : VNEXT_BUILTIN_KIND_NAMES.slice()
-    const cap = Math.max(64, estimatedNodes ?? Math.min(Math.max(128, source.length >> 3), 1 << 20))
-    this.kindIds = new Uint16Array(cap)
-    this.widths = new Uint32Array(cap)
-    this.leading = new Uint32Array(cap)
-    this.trailing = new Uint32Array(cap)
-    this.firstChild = new Uint32Array(cap)
-    this.childCounts = new Uint32Array(cap)
-    this.sizes = new Uint32Array(cap)
-    this.blocks = new Uint32Array(cap)
-    this.landmarks = new Uint32Array(cap)
-    this.flags = new Uint32Array(cap)
-    this.attrStarts = new Uint32Array(cap)
-    this.attrEnds = new Uint32Array(cap)
+    const cap = Math.max(64, ((estimatedNodes ?? Math.min(Math.max(128, (source.length >> 3) + (source.length >> 5)), 1 << 23)) + 63) & ~63)
+    this.capacity = cap
+    this.nodes = new Uint32Array(cap << 4)
     this.children = new Uint32Array(cap)
   }
 
-  private growChildren(minCap: number): void {
+  reset(source: string, existingKinds?: readonly string[], minCap?: number): void {
+    this.source = source
+    this.count = 0
+    this.childrenCount = 0
+    if (this.syntheticAttrs !== null) this.syntheticAttrs.clear()
+    if (existingKinds && existingKinds.length > BUILTIN_KIND_COUNT) {
+      this.kinds = existingKinds.slice()
+      this.customKindIndex = null
+    } else if (this.kinds.length > BUILTIN_KIND_COUNT) {
+      this.kinds.length = BUILTIN_KIND_COUNT
+      this.customKindIndex = null
+    }
+    if (minCap !== undefined && minCap > this.capacity) {
+      const nextCap = (Math.max(minCap, (this.capacity * 3) >> 1) + 63) & ~63
+      this.capacity = nextCap
+      this.nodes = new Uint32Array(nextCap << 4)
+      if (this.children.length < nextCap) this.children = new Uint32Array(nextCap)
+    }
+  }
+
+  /** Return an immutable kind table safe to attach to a long-lived VNextSyntaxSnapshot. */
+  snapshotKinds(): readonly string[] {
+    return this.kinds.length === BUILTIN_KIND_COUNT ? VNEXT_BUILTIN_KIND_NAMES : this.kinds.slice()
+  }
+
+  /** @internal */
+  growChildren(minCap: number): void {
     let nextCap = this.children.length * 2
     while (nextCap < minCap) nextCap *= 2
     const next = new Uint32Array(nextCap)
@@ -574,20 +753,13 @@ export class VNextNativeCollector {
     this.children = next
   }
 
-  private grow(newCap: number): void {
-    const growU32 = (a: Uint32Array) => { const n = new Uint32Array(newCap); n.set(a); return n }
-    const nKind = new Uint16Array(newCap); nKind.set(this.kindIds); this.kindIds = nKind
-    this.widths = growU32(this.widths)
-    this.leading = growU32(this.leading)
-    this.trailing = growU32(this.trailing)
-    this.firstChild = growU32(this.firstChild)
-    this.childCounts = growU32(this.childCounts)
-    this.sizes = growU32(this.sizes)
-    this.blocks = growU32(this.blocks)
-    this.landmarks = growU32(this.landmarks)
-    this.flags = growU32(this.flags)
-    this.attrStarts = growU32(this.attrStarts)
-    this.attrEnds = growU32(this.attrEnds)
+  /** @internal */
+  grow(newCap: number): void {
+    const cap = (newCap + 63) & ~63
+    const next = new Uint32Array(cap << 4)
+    next.set(this.nodes.subarray(0, this.count << 4))
+    this.nodes = next
+    this.capacity = cap
   }
 
   internKind(kind: string): number {
@@ -607,8 +779,9 @@ export class VNextNativeCollector {
   attrTextOf(row: number): string {
     const syn = this.syntheticAttrs?.get(row)
     if (syn !== undefined) return syn
-    const s = this.attrStarts[row]
-    const e = this.attrEnds[row]
+    const b = row << 4
+    const s = this.nodes[b + COL_ATTR_START]
+    const e = this.nodes[b + COL_ATTR_END]
     return e > s ? this.source.slice(s, e) : ''
   }
 
@@ -616,24 +789,33 @@ export class VNextNativeCollector {
   attrHasBracket(row: number): boolean {
     const syn = this.syntheticAttrs?.get(row)
     if (syn !== undefined) return syn.indexOf('[') !== -1
-    const s = this.attrStarts[row]
-    const e = this.attrEnds[row]
+    const b = row << 4
+    const s = this.nodes[b + COL_ATTR_START]
+    const e = this.nodes[b + COL_ATTR_END]
     if (e <= s) return false
     const idx = this.source.indexOf('[', s)
     return idx !== -1 && idx < e
   }
 
-  appendLeaf(kindId: number, width: number, nodeFlags: number, srcStart: number, srcEnd: number): number {
+  appendLeaf(kindId: number, width: number, nodeFlags: number, srcStart: number, srcEnd: number, leafExtFlags = 0): number {
     const idx = this.count++
-    if (idx === this.widths.length) this.grow(idx * 2)
-    this.kindIds[idx] = kindId
-    this.widths[idx] = width
-    this.sizes[idx] = 1
-    this.blocks[idx] = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
-    this.landmarks[idx] = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
-    this.flags[idx] = nodeFlags
-    this.attrStarts[idx] = srcStart
-    this.attrEnds[idx] = srcEnd
+    if (idx === this.capacity) this.grow(idx * 2)
+    const nodes = this.nodes
+    const b = idx << 4
+    const isBuiltin = kindId < BUILTIN_KIND_COUNT
+    nodes[b + COL_KIND] = kindId
+    nodes[b + COL_WIDTH] = width
+    nodes[b + COL_LEADING] = 0
+    nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0
+    nodes[b + COL_SIZE] = 1
+    nodes[b + COL_BLOCKS] = isBuiltin ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
+    nodes[b + COL_LANDMARKS] = isBuiltin ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
+    nodes[b + COL_FLAGS] = nodeFlags
+    nodes[b + COL_EXT_FLAGS] = (isBuiltin ? VNEXT_KIND_EXT_FLAG[kindId] : 0) | leafExtFlags
+    nodes[b + COL_MAX_LT] = 0
+    nodes[b + COL_ATTR_START] = srcStart
+    nodes[b + COL_ATTR_END] = srcEnd
     return idx
   }
 
@@ -646,32 +828,121 @@ export class VNextNativeCollector {
     attrStart: number,
     attrEnd: number,
     syntheticAttr?: string,
+    selfExtFlags = 0,
+    hasAnyDollar = true,
   ): number {
     const first = this.childrenCount
     let width = leading + trailing
     let size = 1
-    const isBlock = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
+    const isBuiltin = kindId < BUILTIN_KIND_COUNT
+    const isBlock = isBuiltin ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
     let blocks = isBlock
-    let landmarks = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
+    let landmarks = isBuiltin ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
     let childFlags = 0
+    let childExt = (isBuiltin ? VNEXT_KIND_EXT_FLAG[kindId] : 0) | selfExtFlags
+    let maxLT = leading > trailing ? leading : trailing
     let colors = 0
     const len = children.length
     if (first + len > this.children.length) this.growChildren(first + len)
     const dst = this.children
+    const nodes = this.nodes
     for (let i = 0; i < len; i++) {
       const c = children[i]
       dst[first + i] = c
-      width += this.widths[c]
-      size += this.sizes[c]
-      blocks += this.blocks[c]
-      landmarks += this.landmarks[c]
-      childFlags |= this.flags[c]
-      if (colors < 3 && this.kindIds[c] === VNEXT_KIND_COLOR) colors++
+      const cb = c << 4
+      width += nodes[cb + COL_WIDTH]
+      size += nodes[cb + COL_SIZE]
+      blocks += nodes[cb + COL_BLOCKS]
+      landmarks += nodes[cb + COL_LANDMARKS]
+      childFlags |= nodes[cb + COL_FLAGS]
+      childExt |= nodes[cb + COL_EXT_FLAGS]
+      const m = nodes[cb + COL_MAX_LT]
+      if (m > maxLT) maxLT = m
+      if (colors < 3 && nodes[cb + COL_KIND] === VNEXT_KIND_COLOR) colors++
     }
     this.childrenCount = first + len
+    return this.finishNode(
+      kindId, first, len, width, size, blocks, landmarks, childFlags, childExt, maxLT,
+      colors, isBlock, leading, trailing, selfExportFlags, attrStart, attrEnd, syntheticAttr, hasAnyDollar,
+    )
+  }
 
+  /** Zero-allocation node emission reading children directly from a flat Uint32Array slice. */
+  appendNodeFromStack(
+    kindId: number,
+    srcStack: Uint32Array,
+    srcStart: number,
+    len: number,
+    leading: number,
+    trailing: number,
+    selfExportFlags: number,
+    attrStart: number,
+    attrEnd: number,
+    syntheticAttr?: string,
+    selfExtFlags = 0,
+    hasAnyDollar = true,
+    openTokFlags = -1,
+  ): number {
+    const first = this.childrenCount
+    let width = leading + trailing
+    let size = 1
+    const isBuiltin = kindId < BUILTIN_KIND_COUNT
+    const isBlock = isBuiltin ? VNEXT_KIND_IS_COUNTED_BLOCK[kindId] : 0
+    let blocks = isBlock
+    let landmarks = isBuiltin ? VNEXT_KIND_IS_LANDMARK[kindId] : 0
+    let childFlags = 0
+    let childExt = (isBuiltin ? VNEXT_KIND_EXT_FLAG[kindId] : 0) | selfExtFlags
+    let maxLT = leading > trailing ? leading : trailing
+    let colors = 0
+    if (first + len > this.children.length) this.growChildren(first + len)
+    const dst = this.children
+    const nodes = this.nodes
+    for (let i = 0; i < len; i++) {
+      const c = srcStack[srcStart + i]
+      dst[first + i] = c
+      const cb = c << 4
+      width += nodes[cb + COL_WIDTH]
+      size += nodes[cb + COL_SIZE]
+      blocks += nodes[cb + COL_BLOCKS]
+      landmarks += nodes[cb + COL_LANDMARKS]
+      childFlags |= nodes[cb + COL_FLAGS]
+      childExt |= nodes[cb + COL_EXT_FLAGS]
+      const m = nodes[cb + COL_MAX_LT]
+      if (m > maxLT) maxLT = m
+      if (colors < 3 && nodes[cb + COL_KIND] === VNEXT_KIND_COLOR) colors++
+    }
+    this.childrenCount = first + len
+    return this.finishNode(
+      kindId, first, len, width, size, blocks, landmarks, childFlags, childExt, maxLT,
+      colors, isBlock, leading, trailing, selfExportFlags, attrStart, attrEnd, syntheticAttr, hasAnyDollar, openTokFlags,
+    )
+  }
+
+  private finishNode(
+    kindId: number,
+    first: number,
+    len: number,
+    width: number,
+    size: number,
+    blocks: number,
+    landmarks: number,
+    childFlags: number,
+    childExt: number,
+    maxLT: number,
+    colors: number,
+    isBlock: number,
+    leading: number,
+    trailing: number,
+    selfExportFlags: number,
+    attrStart: number,
+    attrEnd: number,
+    syntheticAttr: string | undefined,
+    hasAnyDollar: boolean,
+    openTokFlags = -1,
+  ): number {
+    const isBuiltin = kindId < BUILTIN_KIND_COUNT
     const selfExport = selfExportFlags < 0
-      ? defaultNodeExportFlags(kindId, this.source, attrStart, attrEnd, syntheticAttr)
+      ? defaultNodeExportFlags(kindId, this.source, attrStart, attrEnd, syntheticAttr, hasAnyDollar)
       : selfExportFlags & VNEXT_EXPORT_FLAGS_MASK
 
     let summary = childFlags | selfExport | computeNodeStructuralFlags(
@@ -684,34 +955,133 @@ export class VNextNativeCollector {
       attrStart,
       attrEnd,
       syntheticAttr,
+      openTokFlags,
     )
     if (trailing > 0 && len > 0) {
-      const last = children[len - 1]
-      if (this.leading[last] > 0 && this.trailing[last] === 0) {
+      const lb = this.children[first + len - 1] << 4
+      if (this.nodes[lb + COL_LEADING] > 0 && this.nodes[lb + COL_TRAILING] === 0) {
         summary |= VNEXT_FLAG_HAS_CROSSING
       }
     }
+    if (leading > 0 && trailing === 0 && (!isBuiltin || VNEXT_KIND_NO_CLOSE_REQUIRED[kindId] === 0)) {
+      childExt |= VNEXT_EXT_HAS_UNBALANCED
+    }
+    if (isBuiltin && VNEXT_KIND_EMPTY_CHECK[kindId] === 1 && leading > 0 && width === leading + trailing) {
+      childExt |= VNEXT_EXT_HAS_EMPTY_TAG
+    }
+    if ((kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_SPOILERBOX) && leading > 0) {
+      if (attrEnd <= attrStart) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+    }
+    if ((kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_BOXW || kindId === VNEXT_KIND_SPOILERBOX) && attrEnd > attrStart) {
+      if (openTokFlags === -1 || (openTokFlags & 256) !== 0) {
+        const idx = this.source.indexOf('[', attrStart)
+        if (idx !== -1 && idx < attrEnd) childExt |= VNEXT_EXT_HAS_RICH_TITLE
+      }
+    }
+    if (kindId === VNEXT_KIND_COLOR && leading > 0) {
+      const aLen = attrEnd - attrStart
+      const src = this.source
+      const fastHex = syntheticAttr === undefined &&
+        (aLen === 8 || aLen === 5) &&
+        src.charCodeAt(attrStart) === 61 &&
+        src.charCodeAt(attrStart + 1) === 35 &&
+        isHexDigit(src.charCodeAt(attrStart + 2)) &&
+        isHexDigit(src.charCodeAt(attrStart + 3)) &&
+        isHexDigit(src.charCodeAt(attrStart + 4)) &&
+        (aLen === 5 || (
+          isHexDigit(src.charCodeAt(attrStart + 5)) &&
+          isHexDigit(src.charCodeAt(attrStart + 6)) &&
+          isHexDigit(src.charCodeAt(attrStart + 7))
+        ))
+      if (!fastHex) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    } else if (kindId === VNEXT_KIND_URL && leading > 0) {
+      const aLen = attrEnd - attrStart
+      const src = this.source
+      // Fast check for `=https://x` or `=http://x` (guaranteed valid protocol & non-empty)
+      let fastUrl = false
+      if (syntheticAttr === undefined && aLen >= 9 && src.charCodeAt(attrStart) === 61) {
+        const c1 = src.charCodeAt(attrStart + 1) | 32
+        const c2 = src.charCodeAt(attrStart + 2) | 32
+        const c3 = src.charCodeAt(attrStart + 3) | 32
+        const c4 = src.charCodeAt(attrStart + 4) | 32
+        if (c1 === 104 && c2 === 116 && c3 === 116 && c4 === 112) {
+          const c5 = src.charCodeAt(attrStart + 5) | 32
+          if (c5 === 58 && src.charCodeAt(attrStart + 6) === 47 && src.charCodeAt(attrStart + 7) === 47) {
+            fastUrl = aLen > 8
+          } else if (c5 === 115 && aLen > 9 && src.charCodeAt(attrStart + 6) === 58 && src.charCodeAt(attrStart + 7) === 47 && src.charCodeAt(attrStart + 8) === 47) {
+            fastUrl = true
+          }
+        }
+      }
+      if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    }
 
     const idx = this.count++
-    if (idx === this.widths.length) this.grow(idx * 2)
-    this.kindIds[idx] = kindId
-    this.widths[idx] = width
-    this.leading[idx] = leading
-    this.trailing[idx] = trailing
-    this.firstChild[idx] = first
-    this.childCounts[idx] = len
-    this.sizes[idx] = size
-    this.blocks[idx] = blocks
-    this.landmarks[idx] = landmarks
-    this.flags[idx] = summary
-    this.attrStarts[idx] = attrStart
-    this.attrEnds[idx] = attrEnd
+    if (idx === this.capacity) this.grow(idx * 2)
+    const nodes = this.nodes
+    const b = idx << 4
+    nodes[b + COL_KIND] = kindId
+    nodes[b + COL_WIDTH] = width
+    nodes[b + COL_LEADING] = leading
+    nodes[b + COL_TRAILING] = trailing
+    nodes[b + COL_FIRST_CHILD] = first
+    nodes[b + COL_CHILD_COUNT] = len
+    nodes[b + COL_SIZE] = size
+    nodes[b + COL_BLOCKS] = blocks
+    nodes[b + COL_LANDMARKS] = landmarks
+    nodes[b + COL_FLAGS] = summary
+    nodes[b + COL_EXT_FLAGS] = childExt
+    nodes[b + COL_MAX_LT] = maxLT
+    nodes[b + COL_ATTR_START] = attrStart
+    nodes[b + COL_ATTR_END] = attrEnd
     if (syntheticAttr !== undefined) {
       (this.syntheticAttrs ??= new Map()).set(idx, syntheticAttr)
     }
     return idx
   }
 }
+
+let pooledCollector: VNextNativeCollector | null = null
+let pooledCollectorInUse = false
+
+/** Acquire a reusable pre-faulted collector for synchronous top-level parsing. */
+export function acquireScratchCollector(source: string, existingKinds?: readonly string[], estimatedNodes?: number): VNextNativeCollector {
+  if (!pooledCollectorInUse) {
+    pooledCollectorInUse = true
+    if (pooledCollector === null) {
+      pooledCollector = new VNextNativeCollector(source, existingKinds, estimatedNodes)
+    } else {
+      pooledCollector.reset(source, existingKinds, estimatedNodes)
+    }
+    return pooledCollector
+  }
+  return new VNextNativeCollector(source, existingKinds, estimatedNodes)
+}
+
+export function releaseScratchCollector(col: VNextNativeCollector): void {
+  if (col === pooledCollector) {
+    col.source = ''
+    col.count = 0
+    col.childrenCount = 0
+    if (col.syntheticAttrs !== null) col.syntheticAttrs.clear()
+    pooledCollectorInUse = false
+  }
+}
+
+let pooledChildStack: Uint32Array | null = null
+let pooledChildStackInUse = false
+const POOLED_MAX_ST = VNEXT_MAX_NESTING_DEPTH + 16
+const pooledStTagId = new Uint16Array(POOLED_MAX_ST)
+const pooledStKindId = new Uint16Array(POOLED_MAX_ST)
+const pooledStOpenFlags = new Uint16Array(POOLED_MAX_ST)
+const pooledStAttrStart = new Uint32Array(POOLED_MAX_ST)
+const pooledStAttrEnd = new Uint32Array(POOLED_MAX_ST)
+const pooledStLeading = new Uint32Array(POOLED_MAX_ST)
+const pooledStChildBase = new Uint32Array(POOLED_MAX_ST)
+const pooledStBodyClosed = new Uint8Array(POOLED_MAX_ST)
+const pooledStPreClosed = new Uint8Array(POOLED_MAX_ST)
+const pooledStCarried = new Uint8Array(POOLED_MAX_ST)
+const pooledStSelfExt = new Uint32Array(POOLED_MAX_ST)
 
 // ─── Zero-Slice Flag Helpers ───────────────────────────────────
 
@@ -736,11 +1106,12 @@ function defaultNodeExportFlags(
   attrStart: number,
   attrEnd: number,
   syntheticAttr?: string,
+  hasAnyDollar = true,
 ): number {
   if (kindId === VNEXT_KIND_DOCUMENT || kindId === VNEXT_KIND_PARAGRAPH) return 0
   const hasDollar = syntheticAttr !== undefined
     ? syntheticAttr.indexOf('$') !== -1
-    : (attrEnd > attrStart && spanHasChar(source, attrStart, attrEnd, 36 /* $ */))
+    : (hasAnyDollar && attrEnd > attrStart && spanHasChar(source, attrStart, attrEnd, 36 /* $ */))
   return hasDollar
     ? VNEXT_FLAG_NON_CANONICAL_EXPORT | VNEXT_FLAG_HAS_DOLLAR
     : VNEXT_FLAG_NON_CANONICAL_EXPORT
@@ -756,6 +1127,7 @@ function computeNodeStructuralFlags(
   attrStart: number,
   attrEnd: number,
   syntheticAttr?: string,
+  openTokFlags = -1,
 ): number {
   const tagBit = kindId < BUILTIN_KIND_COUNT ? VNEXT_KIND_SAME_NAME_FLAG[kindId] : 0
   let flags = tagBit !== 0 && (childFlags & tagBit) !== 0 ? tagBit | VNEXT_FLAG_HAS_SAME_NAME_NEST : tagBit
@@ -764,14 +1136,15 @@ function computeNodeStructuralFlags(
     if (syntheticAttr.length > 0 && (syntheticAttr.indexOf('\n') !== -1 || syntheticAttr.indexOf('\r') !== -1)) {
       flags |= VNEXT_FLAG_HAS_NEWLINE
     }
-  } else if (attrEnd > attrStart && spanHasNewline(source, attrStart, attrEnd)) {
-    flags |= VNEXT_FLAG_HAS_NEWLINE
+  } else if (attrEnd > attrStart) {
+    if (openTokFlags === -1 || (openTokFlags & 512) !== 0) {
+      if (spanHasNewline(source, attrStart, attrEnd)) flags |= VNEXT_FLAG_HAS_NEWLINE
+    }
   }
   if (directColors >= 3) flags |= VNEXT_FLAG_HAS_COLOR_RUN
 
   switch (kindId) {
     case VNEXT_KIND_DOCUMENT:
-      flags |= VNEXT_FLAG_LINT_UNCLEAN
       break
     case VNEXT_KIND_PARAGRAPH:
       if (childCount === 0) flags |= VNEXT_FLAG_LINT_UNCLEAN
@@ -834,8 +1207,10 @@ function computeNodeStructuralFlags(
       break
     case VNEXT_KIND_URL:
       flags |= VNEXT_FLAG_HAS_URL | VNEXT_FLAG_LINT_UNCLEAN
-      if (attrEnd > attrStart && spanHasChar(source, attrStart, attrEnd, 35 /* # */)) {
-        flags |= VNEXT_FLAG_HAS_FRAGMENT_URL
+      if (attrEnd > attrStart && (openTokFlags === -1 || (openTokFlags & 1024) === 0)) {
+        if (spanHasChar(source, attrStart, attrEnd, 35 /* # */)) {
+          flags |= VNEXT_FLAG_HAS_FRAGMENT_URL
+        }
       }
       break
     default:
@@ -863,9 +1238,11 @@ function frameExportFlagsNative(
   leadingWidth: number,
   trailingWidth: number,
   source: string,
+  hasAnyDollar: boolean,
+  openTokFlags = -1,
 ): number {
   const attrLen = attrEnd - attrStart
-  const flags = attrLen > 0 && spanHasChar(source, attrStart, attrEnd, 36 /* $ */) ? VNEXT_FLAG_HAS_DOLLAR : 0
+  const flags = hasAnyDollar && attrLen > 0 && spanHasChar(source, attrStart, attrEnd, 36 /* $ */) ? VNEXT_FLAG_HAS_DOLLAR : 0
   if (trailingWidth <= 0 || openHasUpper || closeHasUpper || kindId >= BUILTIN_KIND_COUNT) {
     return flags | VNEXT_FLAG_NON_CANONICAL_EXPORT
   }
@@ -1080,7 +1457,7 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
   const attrEnds = buf.attrEnds
 
   const aux: OsuPairingAux = {}
-  const hasBoxAttrs = source.includes('[box=') || source.includes('[boxw=') || source.includes('[spoilerbox=')
+  const hasBoxAttrs = buf.hasBoxAttrs
   let titleTags: Map<number, TitleTagBuckets> | null = null
 
   // Pass 1: Demote neverSeal (`center`, `colour`) and collect box-title block tags
@@ -1129,7 +1506,7 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
 
   // Pass 2: `imagemap` content protection + newline collapsing
   let collapsed: Uint8Array | null = null
-  if (source.indexOf('imagemap') !== -1) {
+  if (buf.hasImagemap) {
     collapsed = new Uint8Array(n)
     const closers: number[] = []
     for (let j = 0; j < n; j++) {
@@ -1594,6 +1971,14 @@ function findVNextListCarriers(
 
 // ─── Native Parser Entry Point ─────────────────────────────────
 
+function isWhitespaceSpan(source: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = source.charCodeAt(i)
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return false
+  }
+  return true
+}
+
 export interface VNextParseOptions {
   readonly dialect?: 'osu' | 'miliastry' | 'lyne'
   readonly pairing?: 'quasar' | 'osu'
@@ -1604,31 +1989,866 @@ export interface VNextParseOptions {
   readonly parseStateOut?: {
     stackDepthAtEnd: number
     endAutoClosed: readonly string[] | null
+    topOpenTagId?: number
   }
 }
 
-interface ParserFrame {
-  tagId: number
-  kindId: number
-  openHasUpper: boolean
-  attrStart: number
-  attrEnd: number
-  syntheticAttr?: string
-  children: number[]
-  leadingWidth: number
-  bodyClosed?: boolean
-  tailChildren?: number[]
-  preClosed?: number
-  carrier?: VNextOsuListCarrier
-  carried?: boolean
+/**
+ * Zero-closure, register-allocated flat hot-loop parser for standard Quasar/Miliastry/Lyne mode
+ * (`!isOsu && !strictMode && extraTags === undefined`).
+ * Pre-sizes collector arrays once before the loop so EVERY array pointer is `const` and ZERO
+ * nested closures exist (zero V8 Context slots, zero per-token grow checks, zero 20-arg spills).
+ */
+export function computeDirectCloseFlags(
+  kindId: number,
+  tagId: number,
+  openTokFlags: number,
+  closeHasUpper: boolean,
+  aStart: number,
+  aEnd: number,
+  leadW: number,
+  closeWidth: number,
+  len: number,
+  childFlags: number,
+  colors: number,
+  isBlock: number,
+  source: string,
+): number {
+  const selfExport = frameExportFlagsNative(
+    kindId, tagId, (openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0, closeHasUpper,
+    aStart, aEnd, leadW, closeWidth, source, false, openTokFlags,
+  ) & VNEXT_EXPORT_FLAGS_MASK
+  return childFlags | selfExport | computeNodeStructuralFlags(
+    kindId, len, childFlags, colors, isBlock, source, aStart, aEnd, undefined, openTokFlags,
+  )
 }
 
-function isWhitespaceSpan(source: string, start: number, end: number): boolean {
-  for (let i = start; i < end; i++) {
-    const c = source.charCodeAt(i)
-    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return false
+/** Lookup table marking tagIds that need special open handling (`*`, self-closing leaves, Lyne effect/anim/container aliases). */
+export const VNEXT_TAG_IS_SPECIAL_OPEN = new Uint8Array(VNEXT_FIRST_DYNAMIC_TAG_ID)
+VNEXT_TAG_IS_SPECIAL_OPEN[VNEXT_TAG_STAR] = 1
+VNEXT_TAG_IS_SPECIAL_OPEN[VNEXT_TAG_HR] = 1
+VNEXT_TAG_IS_SPECIAL_OPEN[VNEXT_TAG_SEPARATOR] = 1
+VNEXT_TAG_IS_SPECIAL_OPEN[VNEXT_TAG_SCORE] = 1
+VNEXT_TAG_IS_SPECIAL_OPEN[VNEXT_TAG_DIVIDER] = 1
+for (let t = 1; t < VNEXT_FIRST_DYNAMIC_TAG_ID; t++) {
+  const k = LYNE_TAG_TO_KIND[t]
+  if (k === VNEXT_KIND_EFFECT || k === VNEXT_KIND_ANIM || k === VNEXT_KIND_CONTAINER ||
+      k === VNEXT_KIND_SEPARATOR || k === VNEXT_KIND_SCORE || k === VNEXT_KIND_DIVIDER) {
+    VNEXT_TAG_IS_SPECIAL_OPEN[t] = 1
   }
-  return true
+}
+
+interface QuasarColdState {
+  sp: number
+  childTop: number
+  colCount: number
+  colChildrenCount: number
+  nextDollar: number
+  autoClosed: Set<number> | null
+  overflow: Map<number, number> | null
+  stSyntheticAttr: (string | undefined)[] | null
+}
+
+function handleOpenColdQuasar(
+  st: QuasarColdState,
+  buf: VNextTokenBuffer,
+  col: VNextNativeCollector,
+  source: string,
+  srcLen: number,
+  hasAnyDollar: boolean,
+  depthLimit: number,
+  tagId: number,
+  kindId: number,
+  tokStart: number,
+  tokEnd: number,
+  as: number,
+  ae: number,
+  openTokFlags: number,
+  childStack: Uint32Array,
+  stTagId: Uint16Array,
+  stKindId: Uint16Array,
+  stOpenFlags: Uint16Array,
+  stAttrStart: Uint32Array,
+  stAttrEnd: Uint32Array,
+  stLeading: Uint32Array,
+  stChildBase: Uint32Array,
+  stSelfExt: Uint32Array,
+): void {
+  const nodes = col.nodes
+  if (kindId === VNEXT_KIND_CUSTOM) {
+    const w = tokEnd - tokStart
+    let tf = 0
+    let ext = 0
+    if (hasAnyDollar) {
+      if (st.nextDollar < tokStart) { st.nextDollar = source.indexOf('$', tokStart); if (st.nextDollar === -1) st.nextDollar = srcLen }
+      if (st.nextDollar < tokEnd) tf = VNEXT_FLAG_HAS_DOLLAR
+    }
+    if (w >= 3 && source.charCodeAt(tokStart) === 91) {
+      ext = VNEXT_EXT_HAS_LITERAL_BRACKET
+      if (source.charCodeAt(tokEnd - 1) === 93) tf |= VNEXT_FLAG_LINT_UNCLEAN
+    }
+    const idx = st.colCount++
+    const b = idx << 4
+    nodes[b + COL_KIND] = VNEXT_KIND_TEXT; nodes[b + COL_WIDTH] = w; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+    nodes[b + COL_FLAGS] = tf; nodes[b + COL_EXT_FLAGS] = ext; nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+    childStack[st.childTop++] = idx
+    return
+  }
+
+  if (tagId === VNEXT_TAG_STAR) {
+    if (st.sp > 0 && stTagId[st.sp - 1] === VNEXT_TAG_STAR) {
+      col.count = st.colCount; col.childrenCount = st.colChildrenCount
+      const closed = emitCloseFrameQuasarFast(
+        col, source, hasAnyDollar, childStack, stTagId, stKindId, stOpenFlags,
+        stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt, st.stSyntheticAttr,
+        st.overflow, --st.sp, st.childTop, 0, false,
+      )
+      st.childTop = stChildBase[st.sp]
+      st.colCount = col.count; st.colChildrenCount = col.childrenCount
+      childStack[st.childTop++] = closed
+    }
+    if (st.sp >= depthLimit) {
+      st.overflow ??= new Map()
+      st.overflow.set(tagId, (st.overflow.get(tagId) ?? 0) + 1)
+      const idx = st.colCount++
+      const b = idx << 4
+      nodes[b + COL_KIND] = VNEXT_KIND_TEXT; nodes[b + COL_WIDTH] = tokEnd - tokStart; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+      nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+      nodes[b + COL_FLAGS] = VNEXT_FLAG_LINT_UNCLEAN; nodes[b + COL_EXT_FLAGS] = VNEXT_EXT_HAS_LITERAL_BRACKET
+      nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+      childStack[st.childTop++] = idx
+      return
+    }
+    if (st.autoClosed !== null && st.autoClosed.size > 0) st.autoClosed.delete(tagId)
+    const fIdx = st.sp++
+    stTagId[fIdx] = tagId; stKindId[fIdx] = kindId; stOpenFlags[fIdx] = openTokFlags
+    stAttrStart[fIdx] = as; stAttrEnd[fIdx] = ae; stLeading[fIdx] = tokEnd - tokStart
+    stChildBase[fIdx] = st.childTop; stSelfExt[fIdx] = 0
+    return
+  }
+
+  if (kindId === VNEXT_KIND_SEPARATOR || kindId === VNEXT_KIND_SCORE || kindId === VNEXT_KIND_DIVIDER) {
+    const lf = defaultNodeExportFlags(kindId, source, as, ae, undefined, hasAnyDollar) |
+      computeNodeStructuralFlags(kindId, 0, 0, 0, VNEXT_KIND_IS_COUNTED_BLOCK[kindId], source, as, ae, undefined, openTokFlags)
+    const idx = st.colCount++
+    const b = idx << 4
+    nodes[b + COL_KIND] = kindId; nodes[b + COL_WIDTH] = tokEnd - tokStart; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0
+    nodes[b + COL_BLOCKS] = VNEXT_KIND_IS_COUNTED_BLOCK[kindId]; nodes[b + COL_LANDMARKS] = VNEXT_KIND_IS_LANDMARK[kindId]
+    nodes[b + COL_FLAGS] = lf; nodes[b + COL_EXT_FLAGS] = VNEXT_KIND_EXT_FLAG[kindId]
+    nodes[b + COL_ATTR_START] = as; nodes[b + COL_ATTR_END] = ae
+    childStack[st.childTop++] = idx
+    return
+  }
+
+  let synAttr: string | undefined
+  if (kindId === VNEXT_KIND_EFFECT || kindId === VNEXT_KIND_ANIM || kindId === VNEXT_KIND_CONTAINER) {
+    const canonicalTag = kindId === VNEXT_KIND_EFFECT ? VNEXT_TAG_EFFECT : kindId === VNEXT_KIND_ANIM ? VNEXT_TAG_ANIM : VNEXT_TAG_CONTAINER
+    if (tagId !== canonicalTag) {
+      const tagName = buf.tagNameOf(tagId)
+      const rawA = ae > as ? source.slice(as, ae) : ''
+      const param = rawA.startsWith('=') ? rawA.slice(1) : rawA
+      synAttr = param ? `=${tagName}:${param}` : `=${tagName}`
+    }
+  }
+
+  if (st.sp >= depthLimit) {
+    st.overflow ??= new Map()
+    st.overflow.set(tagId, (st.overflow.get(tagId) ?? 0) + 1)
+    const w = tokEnd - tokStart
+    let tf = w >= 3 && source.charCodeAt(tokStart) === 91 && source.charCodeAt(tokEnd - 1) === 93 ? VNEXT_FLAG_LINT_UNCLEAN : 0
+    if (hasAnyDollar) {
+      if (st.nextDollar < tokStart) { st.nextDollar = source.indexOf('$', tokStart); if (st.nextDollar === -1) st.nextDollar = srcLen }
+      if (st.nextDollar < tokEnd) tf |= VNEXT_FLAG_HAS_DOLLAR
+    }
+    const idx = st.colCount++
+    const b = idx << 4
+    nodes[b + COL_KIND] = VNEXT_KIND_TEXT; nodes[b + COL_WIDTH] = w; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+    nodes[b + COL_FLAGS] = tf; nodes[b + COL_EXT_FLAGS] = w >= 3 && source.charCodeAt(tokStart) === 91 ? VNEXT_EXT_HAS_LITERAL_BRACKET : 0
+    nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+    childStack[st.childTop++] = idx
+    return
+  }
+
+  if (st.autoClosed !== null && st.autoClosed.size > 0) st.autoClosed.delete(tagId)
+  let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+  if (st.sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
+  if (st.sp > 0 && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
+    for (let s = st.sp - 1; s >= 0; s--) {
+      if (VNEXT_KIND_IS_INLINE_DIAG_PARENT[stKindId[s]] === 1) { selfExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
+    }
+  }
+  const fIdx = st.sp++
+  stTagId[fIdx] = tagId; stKindId[fIdx] = kindId; stOpenFlags[fIdx] = openTokFlags
+  stAttrStart[fIdx] = as; stAttrEnd[fIdx] = ae; stLeading[fIdx] = tokEnd - tokStart
+  stChildBase[fIdx] = st.childTop; stSelfExt[fIdx] = selfExt
+  if (synAttr !== undefined) {
+    st.stSyntheticAttr ??= new Array(VNEXT_MAX_NESTING_DEPTH + 16)
+    st.stSyntheticAttr[fIdx] = synAttr
+  }
+}
+
+function handleCloseColdQuasar(
+  st: QuasarColdState,
+  col: VNextNativeCollector,
+  source: string,
+  srcLen: number,
+  hasAnyDollar: boolean,
+  tagId: number,
+  tokStart: number,
+  tokEnd: number,
+  closeWidth: number,
+  closeHasUpper: boolean,
+  childStack: Uint32Array,
+  stTagId: Uint16Array,
+  stKindId: Uint16Array,
+  stOpenFlags: Uint16Array,
+  stAttrStart: Uint32Array,
+  stAttrEnd: Uint32Array,
+  stLeading: Uint32Array,
+  stChildBase: Uint32Array,
+  stSelfExt: Uint32Array,
+): void {
+  const nodes = col.nodes
+  if (st.overflow !== null && st.overflow.size > 0) {
+    const owed = st.overflow.get(tagId)
+    if (owed !== undefined) {
+      if (owed > 1) st.overflow.set(tagId, owed - 1)
+      else st.overflow.delete(tagId)
+      const idx = st.colCount++
+      const b = idx << 4
+      nodes[b + COL_KIND] = VNEXT_KIND_TEXT; nodes[b + COL_WIDTH] = closeWidth; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+      nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+      nodes[b + COL_FLAGS] = closeWidth >= 3 && source.charCodeAt(tokStart) === 91 && source.charCodeAt(tokEnd - 1) === 93 ? VNEXT_FLAG_LINT_UNCLEAN : 0
+      nodes[b + COL_EXT_FLAGS] = closeWidth >= 3 && source.charCodeAt(tokStart) === 91 ? VNEXT_EXT_HAS_LITERAL_BRACKET : 0
+      nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+      childStack[st.childTop++] = idx
+      return
+    }
+  }
+
+  if (st.autoClosed !== null && st.autoClosed.size > 0 && st.autoClosed.has(tagId)) {
+    st.autoClosed.delete(tagId)
+    let df = VNEXT_FLAG_NON_CANONICAL_EXPORT | VNEXT_FLAG_LINT_UNCLEAN
+    if (hasAnyDollar) {
+      if (st.nextDollar < tokStart) { st.nextDollar = source.indexOf('$', tokStart); if (st.nextDollar === -1) st.nextDollar = srcLen }
+      if (st.nextDollar < tokEnd) df |= VNEXT_FLAG_HAS_DOLLAR
+    }
+    if (spanHasNewline(source, tokStart, tokEnd)) df |= VNEXT_FLAG_HAS_NEWLINE
+    const idx = st.colCount++
+    const b = idx << 4
+    nodes[b + COL_KIND] = VNEXT_KIND_DISCARDED_TAG; nodes[b + COL_WIDTH] = closeWidth; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+    nodes[b + COL_FLAGS] = df; nodes[b + COL_EXT_FLAGS] = VNEXT_EXT_HAS_UNBALANCED; nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+    childStack[st.childTop++] = idx
+    return
+  }
+
+  let found = -1
+  for (let j = st.sp - 1; j >= 0; j--) {
+    if (stTagId[j] === tagId) { found = j; break }
+  }
+  if (found !== -1) {
+    const autoClosedHere: number[] = []
+    col.count = st.colCount; col.childrenCount = st.colChildrenCount
+    while (st.sp - 1 > found) {
+      autoClosedHere.push(stTagId[st.sp - 1])
+      const inner = emitCloseFrameQuasarFast(
+        col, source, hasAnyDollar, childStack, stTagId, stKindId, stOpenFlags,
+        stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt, st.stSyntheticAttr,
+        st.overflow, --st.sp, st.childTop, 0, false,
+      )
+      st.childTop = stChildBase[st.sp]
+      childStack[st.childTop++] = inner
+    }
+    const closed = emitCloseFrameQuasarFast(
+      col, source, hasAnyDollar, childStack, stTagId, stKindId, stOpenFlags,
+      stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt, st.stSyntheticAttr,
+      st.overflow, --st.sp, st.childTop, closeWidth, closeHasUpper,
+    )
+    st.childTop = stChildBase[st.sp]
+    st.colCount = col.count; st.colChildrenCount = col.childrenCount
+    childStack[st.childTop++] = closed
+    for (let k2 = 0; k2 < autoClosedHere.length; k2++) (st.autoClosed ??= new Set()).add(autoClosedHere[k2])
+  } else {
+    let tf = closeWidth >= 3 && source.charCodeAt(tokStart) === 91 && source.charCodeAt(tokEnd - 1) === 93 ? VNEXT_FLAG_LINT_UNCLEAN : 0
+    if (hasAnyDollar) {
+      if (st.nextDollar < tokStart) { st.nextDollar = source.indexOf('$', tokStart); if (st.nextDollar === -1) st.nextDollar = srcLen }
+      if (st.nextDollar < tokEnd) tf |= VNEXT_FLAG_HAS_DOLLAR
+    }
+    const idx = st.colCount++
+    const b = idx << 4
+    nodes[b + COL_KIND] = VNEXT_KIND_TEXT; nodes[b + COL_WIDTH] = closeWidth; nodes[b + COL_LEADING] = 0; nodes[b + COL_TRAILING] = 0
+    nodes[b + COL_CHILD_COUNT] = 0; nodes[b + COL_SIZE] = 1; nodes[b + COL_MAX_LT] = 0; nodes[b + COL_BLOCKS] = 0; nodes[b + COL_LANDMARKS] = 0
+    nodes[b + COL_FLAGS] = tf; nodes[b + COL_EXT_FLAGS] = closeWidth >= 3 && source.charCodeAt(tokStart) === 91 ? VNEXT_EXT_HAS_LITERAL_BRACKET : 0
+    nodes[b + COL_ATTR_START] = tokStart; nodes[b + COL_ATTR_END] = tokEnd
+    childStack[st.childTop++] = idx
+  }
+}
+
+function parseVNextTokensQuasarFast(
+  buf: VNextTokenBuffer,
+  dialectTable: Uint16Array,
+  normalizeParagraphs: boolean,
+  col: VNextNativeCollector,
+  depthLimit: number,
+  parseStateOut: VNextParseOptions['parseStateOut'],
+): number {
+  const source = buf.source
+  const n = buf.count
+  const kinds = buf.kinds
+  const flags = buf.flags
+  const tagIds = buf.tagIds
+  const starts = buf.starts
+  const ends = buf.ends
+  const attrStarts = buf.attrStarts
+  const attrEnds = buf.attrEnds
+
+  const srcLen = source.length
+  let nextDollar = source.indexOf('$')
+  const hasAnyDollar = nextDollar !== -1
+  if (!hasAnyDollar) nextDollar = srcLen
+  let nextHash = source.indexOf('#')
+  const hasAnyHash = nextHash !== -1
+  if (!hasAnyHash) nextHash = srcLen
+  const hasAttrBracket = buf.hasAttrBracket
+  const hasAttrNewline = buf.hasAttrNewline
+  const docAttrFlags = (hasAttrBracket ? 256 : 0) | (hasAttrNewline ? 512 : 0)
+  const fastCleanCloseEnv = !hasAnyDollar && !hasAttrNewline
+
+  const minNodes = col.count + n + (n >> 1) + 64
+  if (col.capacity < minNodes) {
+    col.grow(Math.max(minNodes, (col.capacity * 3) >> 1))
+  }
+  if (col.children.length < minNodes) {
+    col.growChildren(minNodes)
+  }
+
+  const MAX_ST = VNEXT_MAX_NESTING_DEPTH + 16
+  const initChildCap = Math.max(256, n + 64)
+  let ownsPooledChildStack = false
+  let childStack: Uint32Array
+  let stTagId: Uint16Array
+  let stKindId: Uint16Array
+  let stOpenFlags: Uint16Array
+  let stAttrStart: Uint32Array
+  let stAttrEnd: Uint32Array
+  let stLeading: Uint32Array
+  let stChildBase: Uint32Array
+  let stSelfExt: Uint32Array
+  if (!pooledChildStackInUse) {
+    pooledChildStackInUse = true
+    ownsPooledChildStack = true
+    if (pooledChildStack === null || pooledChildStack.length < initChildCap) {
+      pooledChildStack = new Uint32Array(initChildCap)
+    }
+    childStack = pooledChildStack
+    stTagId = pooledStTagId
+    stKindId = pooledStKindId
+    stOpenFlags = pooledStOpenFlags
+    stAttrStart = pooledStAttrStart
+    stAttrEnd = pooledStAttrEnd
+    stLeading = pooledStLeading
+    stChildBase = pooledStChildBase
+    stSelfExt = pooledStSelfExt
+  } else {
+    childStack = new Uint32Array(initChildCap)
+    stTagId = new Uint16Array(MAX_ST)
+    stKindId = new Uint16Array(MAX_ST)
+    stOpenFlags = new Uint16Array(MAX_ST)
+    stAttrStart = new Uint32Array(MAX_ST)
+    stAttrEnd = new Uint32Array(MAX_ST)
+    stLeading = new Uint32Array(MAX_ST)
+    stChildBase = new Uint32Array(MAX_ST)
+    stSelfExt = new Uint32Array(MAX_ST)
+  }
+
+  let stSyntheticAttr: (string | undefined)[] | null = null
+  let sp = 0
+  let childTop = 0
+  let autoClosed: Set<number> | null = null
+  let overflow: Map<number, number> | null = null
+  let hasColdState = false
+
+  const nodes = col.nodes
+  const cChildren = col.children
+  let colCount = col.count
+  let colChildrenCount = col.childrenCount
+
+  let i = 0
+  while (i < n) {
+    const k = kinds[i]
+    const f = flags[i]
+
+    if (k === VNEXT_TOK_TEXT) {
+      const s = starts[i]
+      const e = ends[i]
+      const w = e - s
+      let tf = 0
+      let ext = 0
+      if (hasAnyDollar) {
+        if (nextDollar < s) { nextDollar = source.indexOf('$', s); if (nextDollar === -1) nextDollar = srcLen }
+        if (nextDollar < e) tf = VNEXT_FLAG_HAS_DOLLAR
+      }
+      if ((f & (VNEXT_TOK_FLAG_RAW | VNEXT_TOK_FLAG_TEXT_BRACKET)) !== 0) {
+        if ((f & VNEXT_TOK_FLAG_RAW) !== 0 && spanHasNewline(source, s, e)) tf |= VNEXT_FLAG_HAS_NEWLINE
+        if (w >= 3) {
+          const c0 = source.charCodeAt(s)
+          if (c0 === 91 /* [ */) {
+            ext = VNEXT_EXT_HAS_LITERAL_BRACKET
+            if (source.charCodeAt(e - 1) === 93 /* ] */) tf |= VNEXT_FLAG_LINT_UNCLEAN
+          } else if ((f & VNEXT_TOK_FLAG_RAW) !== 0 && c0 <= 32 && w <= 64) {
+            const bi = source.indexOf('[', s)
+            if (bi !== -1 && bi < e) ext = VNEXT_EXT_HAS_LITERAL_BRACKET
+          }
+        }
+      }
+      const idx = colCount++
+      const b = idx << 4
+      nodes[b + COL_KIND] = VNEXT_KIND_TEXT
+      nodes[b + COL_WIDTH] = w
+      nodes[b + COL_LEADING] = 0
+      nodes[b + COL_TRAILING] = 0
+      nodes[b + COL_CHILD_COUNT] = 0
+      nodes[b + COL_SIZE] = 1
+      nodes[b + COL_BLOCKS] = 0
+      nodes[b + COL_LANDMARKS] = 0
+      nodes[b + COL_FLAGS] = tf
+      nodes[b + COL_EXT_FLAGS] = ext
+      nodes[b + COL_MAX_LT] = 0
+      nodes[b + COL_ATTR_START] = s
+      nodes[b + COL_ATTR_END] = e
+      childStack[childTop++] = idx
+      i++
+      continue
+    }
+
+    if (k === VNEXT_TOK_NEWLINE) {
+      let firstNl = true
+      while (i < n && kinds[i] === VNEXT_TOK_NEWLINE) {
+        const s = starts[i]
+        const e = ends[i]
+        const w = e - s
+        const idx = colCount++
+        const b = idx << 4
+        nodes[b + COL_KIND] = firstNl ? VNEXT_KIND_SPACING : VNEXT_KIND_EMPTY_LINE
+        nodes[b + COL_WIDTH] = w
+        nodes[b + COL_LEADING] = 0
+        nodes[b + COL_TRAILING] = 0
+        nodes[b + COL_CHILD_COUNT] = 0
+        nodes[b + COL_SIZE] = 1
+        nodes[b + COL_BLOCKS] = 0
+        nodes[b + COL_LANDMARKS] = 0
+        nodes[b + COL_FLAGS] = w === 1 ? VNEXT_FLAG_HAS_NEWLINE : (VNEXT_FLAG_HAS_NEWLINE | VNEXT_FLAG_NON_CANONICAL_EXPORT)
+        nodes[b + COL_EXT_FLAGS] = 0
+        nodes[b + COL_MAX_LT] = 0
+        nodes[b + COL_ATTR_START] = s
+        nodes[b + COL_ATTR_END] = e
+        childStack[childTop++] = idx
+        firstNl = false
+        i++
+      }
+      continue
+    }
+
+    if (k === VNEXT_TOK_OPEN) {
+      const tagId = tagIds[i]
+      const tokStart = starts[i]
+      const tokEnd = ends[i]
+      const as = attrStarts[i]
+      const ae = attrEnds[i]
+      let openTokFlags = f | docAttrFlags
+      const kindId = tagId < VNEXT_FIRST_DYNAMIC_TAG_ID ? dialectTable[tagId] : VNEXT_KIND_CUSTOM
+
+      if (kindId === VNEXT_KIND_CUSTOM || VNEXT_TAG_IS_SPECIAL_OPEN[tagId] !== 0 || sp >= depthLimit) {
+        const st: QuasarColdState = { sp, childTop, colCount, colChildrenCount, nextDollar, autoClosed, overflow, stSyntheticAttr }
+        handleOpenColdQuasar(
+          st, buf, col, source, srcLen, hasAnyDollar, depthLimit,
+          tagId, kindId, tokStart, tokEnd, as, ae, openTokFlags,
+          childStack, stTagId, stKindId, stOpenFlags, stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt,
+        )
+        sp = st.sp; childTop = st.childTop; colCount = st.colCount; colChildrenCount = st.colChildrenCount
+        nextDollar = st.nextDollar; autoClosed = st.autoClosed; overflow = st.overflow; stSyntheticAttr = st.stSyntheticAttr
+        hasColdState = (autoClosed !== null && autoClosed.size > 0) || (overflow !== null && overflow.size > 0) || stSyntheticAttr !== null
+        i++
+        continue
+      }
+
+      if (hasColdState && autoClosed !== null && autoClosed.size > 0) autoClosed.delete(tagId)
+      if (kindId === VNEXT_KIND_URL && ae > as) {
+        if (!hasAnyHash) {
+          openTokFlags |= 1024
+        } else {
+          if (nextHash < as) { nextHash = source.indexOf('#', as); if (nextHash === -1) nextHash = srcLen }
+          if (nextHash >= ae) openTokFlags |= 1024
+        }
+      }
+
+      let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+      if (sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
+      if (sp > 0 && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
+        for (let s = sp - 1; s >= 0; s--) {
+          if (VNEXT_KIND_IS_INLINE_DIAG_PARENT[stKindId[s]] === 1) { selfExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
+        }
+      }
+      const fIdx = sp++
+      stTagId[fIdx] = tagId
+      stKindId[fIdx] = kindId
+      stOpenFlags[fIdx] = openTokFlags
+      stAttrStart[fIdx] = as
+      stAttrEnd[fIdx] = ae
+      stLeading[fIdx] = tokEnd - tokStart
+      stChildBase[fIdx] = childTop
+      stSelfExt[fIdx] = selfExt
+      i++
+      continue
+    }
+
+    if (k === VNEXT_TOK_CLOSE) {
+      const tagId = tagIds[i]
+      const tokStart = starts[i]
+      const tokEnd = ends[i]
+      const closeWidth = tokEnd - tokStart
+      const closeHasUpper = (f & VNEXT_TOK_FLAG_HAS_UPPER) !== 0
+
+      if (sp > 0 && stTagId[sp - 1] === tagId && !hasColdState) {
+        const fIdx = --sp
+        const fKindId = stKindId[fIdx]
+        const openTokFlags = stOpenFlags[fIdx]
+        const aStart = stAttrStart[fIdx]
+        const aEnd = stAttrEnd[fIdx]
+        const leadW = stLeading[fIdx]
+        const base = stChildBase[fIdx]
+        const len = childTop - base
+        childTop = base
+        const first = colChildrenCount
+        let width = leadW + closeWidth
+        let size = 1
+        const isBlock = VNEXT_KIND_IS_COUNTED_BLOCK[fKindId]
+        let blocks = isBlock
+        let landmarks = VNEXT_KIND_IS_LANDMARK[fKindId]
+        let childFlags = 0
+        let childExt = VNEXT_KIND_EXT_FLAG[fKindId] | stSelfExt[fIdx]
+        let maxLT = leadW > closeWidth ? leadW : closeWidth
+        let colors = 0
+        for (let ci = 0; ci < len; ci++) {
+          const c = childStack[base + ci]
+          cChildren[first + ci] = c
+          const cb = c << 4
+          width += nodes[cb + COL_WIDTH]
+          size += nodes[cb + COL_SIZE]
+          blocks += nodes[cb + COL_BLOCKS]
+          landmarks += nodes[cb + COL_LANDMARKS]
+          childFlags |= nodes[cb + COL_FLAGS]
+          childExt |= nodes[cb + COL_EXT_FLAGS]
+          const m = nodes[cb + COL_MAX_LT]
+          if (m > maxLT) maxLT = m
+          if (colors < 3 && nodes[cb + COL_KIND] === VNEXT_KIND_COLOR) colors++
+        }
+        colChildrenCount = first + len
+
+        let summary = childFlags
+        const openHasUpper = (openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0
+        // Ultra-fast inline flag computation for the highest-frequency canonical tags
+        // (eliminates 11-arg frameExportFlagsNative + 10-arg computeNodeStructuralFlags calls!)
+        if (fastCleanCloseEnv && !openHasUpper && !closeHasUpper && fKindId === VNEXT_KIND_BOX) {
+          summary |= VNEXT_FLAG_HAS_LANDMARK
+          if ((childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0) summary |= VNEXT_FLAG_HAS_MULTILINE_BLOCK
+          if (colors >= 3) summary |= VNEXT_FLAG_HAS_COLOR_RUN
+          const aLen = aEnd - aStart
+          if (aLen === 0) {
+            summary |= VNEXT_FLAG_LINT_UNCLEAN
+            if (leadW !== 5 || closeWidth !== 6) summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT
+            if (leadW > 0) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+          } else {
+            if (len === 0 || aLen <= 1 || source.charCodeAt(aStart) !== 61) {
+              summary |= VNEXT_FLAG_LINT_UNCLEAN | VNEXT_FLAG_NON_CANONICAL_EXPORT
+            } else if (leadW !== 5 + aLen || closeWidth !== 6) {
+              summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT
+            } else {
+              const c1 = source.charCodeAt(aStart + 1)
+              if (c1 === 34 || c1 === 39) {
+                summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT
+              } else {
+                for (let j = aStart + 1; j < aEnd; j++) {
+                  const cj = source.charCodeAt(j)
+                  if (cj === 58 || cj === 91) { summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT; break }
+                }
+              }
+            }
+            if ((openTokFlags & 256) !== 0) {
+              const bi = source.indexOf('[', aStart)
+              if (bi !== -1 && bi < aEnd) childExt |= VNEXT_EXT_HAS_RICH_TITLE
+            }
+          }
+          if (len > 0) {
+            const lb = cChildren[first + len - 1] << 4
+            if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
+          }
+        } else if (fastCleanCloseEnv && !openHasUpper && !closeHasUpper && fKindId === VNEXT_KIND_URL) {
+          if ((childFlags & VNEXT_FLAG_HAS_URL) !== 0) summary |= VNEXT_FLAG_HAS_SAME_NAME_NEST
+          summary |= VNEXT_FLAG_HAS_URL | VNEXT_FLAG_LINT_UNCLEAN
+          if (colors >= 3) summary |= VNEXT_FLAG_HAS_COLOR_RUN
+          const aLen = aEnd - aStart
+          const c0 = aLen > 0 ? source.charCodeAt(aStart) : 0
+          if (aLen <= 1 || c0 !== 61 || leadW !== 5 + aLen || closeWidth !== 6) {
+            summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT
+          } else {
+            const c1 = source.charCodeAt(aStart + 1)
+            if (c1 === 34 || c1 === 39 || c1 === 32 || source.charCodeAt(aEnd - 1) === 32) {
+              summary |= VNEXT_FLAG_NON_CANONICAL_EXPORT
+            }
+          }
+          if (aLen > 0 && (openTokFlags & 1024) === 0 && spanHasChar(source, aStart, aEnd, 35)) {
+            summary |= VNEXT_FLAG_HAS_FRAGMENT_URL
+          }
+          let fastUrl = false
+          if (aLen >= 9 && c0 === 61 &&
+              (source.charCodeAt(aStart + 1) | 32) === 104 &&
+              (source.charCodeAt(aStart + 2) | 32) === 116 &&
+              (source.charCodeAt(aStart + 3) | 32) === 116 &&
+              (source.charCodeAt(aStart + 4) | 32) === 112) {
+            const c5 = source.charCodeAt(aStart + 5) | 32
+            if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
+              fastUrl = aLen > 8
+            } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
+              fastUrl = true
+            }
+          }
+          if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          if (len > 0) {
+            const lb = cChildren[first + len - 1] << 4
+            if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
+          }
+        } else if (fastCleanCloseEnv && !openHasUpper && !closeHasUpper && fKindId === VNEXT_KIND_COLOR && (openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) !== 0 && closeWidth === 8) {
+          if ((childFlags & VNEXT_FLAG_HAS_COLOR) !== 0) summary |= VNEXT_FLAG_HAS_SAME_NAME_NEST
+          summary |= VNEXT_FLAG_HAS_COLOR
+          if (len === 0) {
+            summary |= VNEXT_FLAG_LINT_UNCLEAN
+            childExt |= VNEXT_EXT_HAS_EMPTY_TAG
+          } else {
+            if (colors >= 3) summary |= VNEXT_FLAG_HAS_COLOR_RUN
+            const lb = cChildren[first + len - 1] << 4
+            if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
+          }
+        } else if (fastCleanCloseEnv && !openHasUpper && !closeHasUpper && fKindId >= VNEXT_KIND_BOLD && fKindId <= VNEXT_KIND_UNDERLINE && leadW === 3 && closeWidth === 4) {
+          const selfBit = fKindId === VNEXT_KIND_BOLD ? VNEXT_FLAG_HAS_BOLD : fKindId === VNEXT_KIND_ITALIC ? VNEXT_FLAG_HAS_ITALIC : VNEXT_FLAG_HAS_UNDERLINE
+          if ((childFlags & selfBit) !== 0) summary |= VNEXT_FLAG_HAS_SAME_NAME_NEST | VNEXT_FLAG_LINT_UNCLEAN
+          summary |= selfBit
+          if (colors >= 3) summary |= VNEXT_FLAG_HAS_COLOR_RUN
+          if (len === 0) {
+            summary |= VNEXT_FLAG_LINT_UNCLEAN
+            childExt |= VNEXT_EXT_HAS_EMPTY_TAG
+          } else {
+            const lb = cChildren[first + len - 1] << 4
+            if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
+          }
+        } else {
+          const selfExport = frameExportFlagsNative(
+            fKindId, tagId, openHasUpper, closeHasUpper,
+            aStart, aEnd, leadW, closeWidth, source, hasAnyDollar, openTokFlags,
+          ) & VNEXT_EXPORT_FLAGS_MASK
+
+          summary |= selfExport | computeNodeStructuralFlags(
+            fKindId, len, childFlags, colors, isBlock, source, aStart, aEnd, undefined, openTokFlags,
+          )
+          if (len > 0) {
+            const lb = cChildren[first + len - 1] << 4
+            if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
+          }
+          if (VNEXT_KIND_EMPTY_CHECK[fKindId] === 1 && leadW > 0 && width === leadW + closeWidth) {
+            childExt |= VNEXT_EXT_HAS_EMPTY_TAG
+          }
+          if (fKindId === VNEXT_KIND_BOX || fKindId === VNEXT_KIND_SPOILERBOX || fKindId === VNEXT_KIND_BOXW) {
+            if (fKindId !== VNEXT_KIND_BOXW && leadW > 0 && aEnd <= aStart) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+            if (aEnd > aStart && (openTokFlags & 256) !== 0) {
+              const bi = source.indexOf('[', aStart)
+              if (bi !== -1 && bi < aEnd) childExt |= VNEXT_EXT_HAS_RICH_TITLE
+            }
+          } else if (fKindId === VNEXT_KIND_COLOR && leadW > 0) {
+            if ((openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) === 0) {
+              const aLen = aEnd - aStart
+              const fastHex =
+                (aLen === 8 || aLen === 5) &&
+                source.charCodeAt(aStart) === 61 &&
+                source.charCodeAt(aStart + 1) === 35 &&
+                isHexDigit(source.charCodeAt(aStart + 2)) &&
+                isHexDigit(source.charCodeAt(aStart + 3)) &&
+                isHexDigit(source.charCodeAt(aStart + 4)) &&
+                (aLen === 5 || (
+                  isHexDigit(source.charCodeAt(aStart + 5)) &&
+                  isHexDigit(source.charCodeAt(aStart + 6)) &&
+                  isHexDigit(source.charCodeAt(aStart + 7))
+                ))
+              if (!fastHex) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+            }
+          } else if (fKindId === VNEXT_KIND_URL && leadW > 0) {
+            const aLen = aEnd - aStart
+            let fastUrl = false
+            if (aLen >= 9 && source.charCodeAt(aStart) === 61 &&
+                (source.charCodeAt(aStart + 1) | 32) === 104 &&
+                (source.charCodeAt(aStart + 2) | 32) === 116 &&
+                (source.charCodeAt(aStart + 3) | 32) === 116 &&
+                (source.charCodeAt(aStart + 4) | 32) === 112) {
+              const c5 = source.charCodeAt(aStart + 5) | 32
+              if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
+                fastUrl = aLen > 8
+              } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
+                fastUrl = true
+              }
+            }
+            if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          }
+        }
+
+        const nIdx = colCount++
+        const nb = nIdx << 4
+        nodes[nb + COL_KIND] = fKindId
+        nodes[nb + COL_WIDTH] = width
+        nodes[nb + COL_LEADING] = leadW
+        nodes[nb + COL_TRAILING] = closeWidth
+        nodes[nb + COL_FIRST_CHILD] = first
+        nodes[nb + COL_CHILD_COUNT] = len
+        nodes[nb + COL_SIZE] = size
+        nodes[nb + COL_BLOCKS] = blocks
+        nodes[nb + COL_LANDMARKS] = landmarks
+        nodes[nb + COL_FLAGS] = summary
+        nodes[nb + COL_EXT_FLAGS] = childExt
+        nodes[nb + COL_MAX_LT] = maxLT
+        nodes[nb + COL_ATTR_START] = aStart
+        nodes[nb + COL_ATTR_END] = aEnd
+        childStack[childTop++] = nIdx
+        i++
+        continue
+      }
+
+      const st: QuasarColdState = { sp, childTop, colCount, colChildrenCount, nextDollar, autoClosed, overflow, stSyntheticAttr }
+      handleCloseColdQuasar(
+        st, col, source, srcLen, hasAnyDollar,
+        tagId, tokStart, tokEnd, closeWidth, closeHasUpper,
+        childStack, stTagId, stKindId, stOpenFlags, stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt,
+      )
+      sp = st.sp; childTop = st.childTop; colCount = st.colCount; colChildrenCount = st.colChildrenCount
+      nextDollar = st.nextDollar; autoClosed = st.autoClosed; overflow = st.overflow; stSyntheticAttr = st.stSyntheticAttr
+      hasColdState = (autoClosed !== null && autoClosed.size > 0) || (overflow !== null && overflow.size > 0) || stSyntheticAttr !== null
+      i++
+      continue
+    }
+
+    i++
+  }
+
+  if (parseStateOut !== undefined) {
+    const finalAutoClosed = autoClosed as Set<number> | null
+    parseStateOut.stackDepthAtEnd = sp
+    parseStateOut.topOpenTagId = sp > 0 ? stTagId[sp - 1] : 0
+    parseStateOut.endAutoClosed = finalAutoClosed !== null && finalAutoClosed.size > 0
+      ? Array.from(finalAutoClosed, tid => buf.tagNameOf(tid))
+      : null
+  }
+
+  col.count = colCount
+  col.childrenCount = colChildrenCount
+  while (sp > 0) {
+    const closed = emitCloseFrameQuasarFast(
+      col, source, hasAnyDollar, childStack, stTagId, stKindId, stOpenFlags,
+      stAttrStart, stAttrEnd, stLeading, stChildBase, stSelfExt, stSyntheticAttr,
+      overflow, --sp, childTop, 0, false,
+    )
+    childTop = stChildBase[sp]
+    childStack[childTop++] = closed
+  }
+
+  let docRow: number
+  if (!normalizeParagraphs) {
+    docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, childTop, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
+  } else {
+    const rootCount = childTop
+    let needsPara = false
+    for (let r = 0; r < rootCount; r++) {
+      const ck = nodes[(childStack[r] << 4) + COL_KIND]
+      if (ck >= BUILTIN_KIND_COUNT || VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 0) {
+        needsPara = true
+        break
+      }
+    }
+    if (!needsPara) {
+      docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, rootCount, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
+    } else {
+      let writeIdx = 0
+      let paraStart = -1
+      for (let r = 0; r < rootCount; r++) {
+        const child = childStack[r]
+        const ck = nodes[(child << 4) + COL_KIND]
+        if (ck < BUILTIN_KIND_COUNT && VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 1) {
+          if (paraStart !== -1) {
+            childStack[writeIdx++] = col.appendNodeFromStack(
+              VNEXT_KIND_PARAGRAPH, childStack, paraStart, r - paraStart, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar,
+            )
+            paraStart = -1
+          }
+          childStack[writeIdx++] = child
+        } else if (paraStart === -1) {
+          paraStart = r
+        }
+      }
+      if (paraStart !== -1) {
+        childStack[writeIdx++] = col.appendNodeFromStack(
+          VNEXT_KIND_PARAGRAPH, childStack, paraStart, rootCount - paraStart, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar,
+        )
+      }
+      docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, writeIdx, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
+    }
+  }
+  if (ownsPooledChildStack) pooledChildStackInUse = false
+  return docRow
+}
+
+function emitCloseFrameQuasarFast(
+  col: VNextNativeCollector,
+  source: string,
+  hasAnyDollar: boolean,
+  childStack: Uint32Array,
+  stTagId: Uint16Array,
+  stKindId: Uint16Array,
+  stOpenFlags: Uint16Array,
+  stAttrStart: Uint32Array,
+  stAttrEnd: Uint32Array,
+  stLeading: Uint32Array,
+  stChildBase: Uint32Array,
+  stSelfExt: Uint32Array,
+  stSyntheticAttr: (string | undefined)[] | null,
+  overflow: Map<number, number> | null,
+  fIdx: number,
+  childTop: number,
+  trailingWidth: number,
+  closeHasUpper: boolean,
+): number {
+  if (overflow !== null && overflow.size > 0) overflow.clear()
+  const fTagId = stTagId[fIdx]
+  const fKindId = stKindId[fIdx]
+  const openTokFlags = stOpenFlags[fIdx]
+  const openHasUpper = (openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0
+  const aStart = stAttrStart[fIdx]
+  const aEnd = stAttrEnd[fIdx]
+  const leadW = stLeading[fIdx]
+  const base = stChildBase[fIdx]
+  let selfExt = stSelfExt[fIdx]
+  if (fTagId === VNEXT_TAG_STRIKE || fTagId === VNEXT_TAG_COLOUR) selfExt |= VNEXT_EXT_HAS_DEPRECATED
+  let synAttr: string | undefined
+  if (stSyntheticAttr !== null) {
+    synAttr = stSyntheticAttr[fIdx]
+    stSyntheticAttr[fIdx] = undefined
+  }
+  const len = childTop - base
+  const selfFlags = synAttr !== undefined
+    ? (VNEXT_FLAG_NON_CANONICAL_EXPORT | (synAttr.indexOf('$') !== -1 ? VNEXT_FLAG_HAS_DOLLAR : 0))
+    : frameExportFlagsNative(fKindId, fTagId, openHasUpper, closeHasUpper, aStart, aEnd, leadW, trailingWidth, source, hasAnyDollar)
+  return col.appendNodeFromStack(
+    fKindId, childStack, base, len, leadW, trailingWidth, selfFlags, aStart, aEnd, synAttr, selfExt, hasAnyDollar, openTokFlags,
+  )
 }
 
 export function parseVNextTokens(
@@ -1658,6 +2878,10 @@ export function parseVNextTokens(
     dialect === 'lyne' ? LYNE_TAG_TO_KIND :
     MILIASTRY_TAG_TO_KIND
 
+  if (!isOsu && !strictMode && extraTags === undefined) {
+    return parseVNextTokensQuasarFast(buf, dialectTable, normalizeParagraphs, col, depthLimit, options.parseStateOut)
+  }
+
   // In-place osu! pairing (zero token array copy!)
   let titleEvents: Map<number, VNextOsuTitleEvent[]> | undefined
   let listCarriers: Map<number, VNextOsuListCarrier> | undefined
@@ -1669,140 +2893,287 @@ export function parseVNextTokens(
     listHeadItems = aux.listHeadItems
   }
 
-  // Amortized O(1) monotonic `$` cursor for text leaves
+  // Amortized O(1) monotonic `$` cursor for text leaves & attributes
   const srcLen = source.length
   let nextDollar = source.indexOf('$')
-  if (nextDollar === -1) nextDollar = srcLen
+  const hasAnyDollar = nextDollar !== -1
+  if (!hasAnyDollar) nextDollar = srcLen
+  const docAttrFlags = (buf.hasAttrBracket ? 256 : 0) | (buf.hasAttrNewline ? 512 : 0)
+
+  // Flat typed parser stacks (pooled alongside childStack — zero TypedArray allocations per edit!)
+  const MAX_ST = VNEXT_MAX_NESTING_DEPTH + 16
+  const initChildCap = Math.max(256, Math.min((n >> 2) + 64, 1 << 21))
+  let ownsPooledChildStack = false
+  let childStack: Uint32Array
+  let stTagId: Uint16Array
+  let stKindId: Uint16Array
+  let stOpenFlags: Uint16Array
+  let stAttrStart: Uint32Array
+  let stAttrEnd: Uint32Array
+  let stLeading: Uint32Array
+  let stChildBase: Uint32Array
+  let stBodyClosed: Uint8Array
+  let stPreClosed: Uint8Array
+  let stCarried: Uint8Array
+  let stSelfExt: Uint32Array
+  if (!pooledChildStackInUse) {
+    pooledChildStackInUse = true
+    ownsPooledChildStack = true
+    if (pooledChildStack === null || pooledChildStack.length < initChildCap) {
+      pooledChildStack = new Uint32Array(initChildCap)
+    }
+    childStack = pooledChildStack
+    stTagId = pooledStTagId
+    stKindId = pooledStKindId
+    stOpenFlags = pooledStOpenFlags
+    stAttrStart = pooledStAttrStart
+    stAttrEnd = pooledStAttrEnd
+    stLeading = pooledStLeading
+    stChildBase = pooledStChildBase
+    stBodyClosed = pooledStBodyClosed
+    stPreClosed = pooledStPreClosed
+    stCarried = pooledStCarried
+    stSelfExt = pooledStSelfExt
+  } else {
+    childStack = new Uint32Array(initChildCap)
+    stTagId = new Uint16Array(MAX_ST)
+    stKindId = new Uint16Array(MAX_ST)
+    stOpenFlags = new Uint16Array(MAX_ST)
+    stAttrStart = new Uint32Array(MAX_ST)
+    stAttrEnd = new Uint32Array(MAX_ST)
+    stLeading = new Uint32Array(MAX_ST)
+    stChildBase = new Uint32Array(MAX_ST)
+    stBodyClosed = new Uint8Array(MAX_ST)
+    stPreClosed = new Uint8Array(MAX_ST)
+    stCarried = new Uint8Array(MAX_ST)
+    stSelfExt = new Uint32Array(MAX_ST)
+  }
+  let stSyntheticAttr: (string | undefined)[] | null = null
+  let stCarrier: (VNextOsuListCarrier | undefined)[] | null = null
+  let stTailChildren: (number[] | undefined)[] | null = null
+  let sp = 0
+  let childStackCap = childStack.length
+  let childTop = 0
+
+  let autoClosed: Set<number> | null = null
+  let overflow: Map<number, number> | null = null
+
+  function pushChild(nodeRow: number): void {
+    if (sp > 0 && stBodyClosed[sp - 1] === 1) {
+      stTailChildren![sp - 1]!.push(nodeRow)
+      return
+    }
+    if (childTop === childStackCap) {
+      childStackCap <<= 1
+      const next = new Uint32Array(childStackCap)
+      next.set(childStack)
+      childStack = next
+      if (ownsPooledChildStack) pooledChildStack = next
+    }
+    childStack[childTop++] = nodeRow
+  }
 
   function emitTextLeaf(start: number, end: number, isRaw: boolean): number {
     const width = end - start
-    if (nextDollar < start) {
+    if (hasAnyDollar && nextDollar < start) {
       nextDollar = source.indexOf('$', start)
       if (nextDollar === -1) nextDollar = srcLen
     }
-    let f = nextDollar < end ? VNEXT_FLAG_HAS_DOLLAR : 0
+    let f = hasAnyDollar && nextDollar < end ? VNEXT_FLAG_HAS_DOLLAR : 0
+    let ext = 0
     if (isRaw && spanHasNewline(source, start, end)) f |= VNEXT_FLAG_HAS_NEWLINE
-    if (width >= 3 && source.charCodeAt(start) === 91 && source.charCodeAt(end - 1) === 93) {
-      f |= VNEXT_FLAG_LINT_UNCLEAN
+    if (width >= 3) {
+      const c0 = source.charCodeAt(start)
+      if (c0 === 91 /* [ */) {
+        ext |= VNEXT_EXT_HAS_LITERAL_BRACKET
+        if (source.charCodeAt(end - 1) === 93 /* ] */) f |= VNEXT_FLAG_LINT_UNCLEAN
+      } else if (c0 <= 32 && width <= 64) {
+        // Possible leading whitespace before a literal closer (` [/tag]`)
+        const idx = source.indexOf('[', start)
+        if (idx !== -1 && idx < end) ext |= VNEXT_EXT_HAS_LITERAL_BRACKET
+      }
     }
-    return col.appendLeaf(VNEXT_KIND_TEXT, width, f, start, end)
+    return col.appendLeaf(VNEXT_KIND_TEXT, width, f, start, end, ext)
   }
 
   function emitDiscardedLeaf(kindId: number, start: number, end: number): number {
     const width = end - start
-    if (nextDollar < start) {
+    if (hasAnyDollar && nextDollar < start) {
       nextDollar = source.indexOf('$', start)
       if (nextDollar === -1) nextDollar = srcLen
     }
     let f = VNEXT_FLAG_NON_CANONICAL_EXPORT | VNEXT_FLAG_LINT_UNCLEAN
-    if (nextDollar < end) f |= VNEXT_FLAG_HAS_DOLLAR
+    if (hasAnyDollar && nextDollar < end) f |= VNEXT_FLAG_HAS_DOLLAR
     if (spanHasNewline(source, start, end)) f |= VNEXT_FLAG_HAS_NEWLINE
-    return col.appendLeaf(kindId, width, f, start, end)
+    return col.appendLeaf(kindId, width, f, start, end, VNEXT_EXT_HAS_UNBALANCED)
   }
 
-  const root: number[] = []
-  const stack: ParserFrame[] = []
-  const autoClosed = new Set<number>()
-  let overflow: Map<number, number> | null = null
-
-  function currentBucket(): number[] {
-    if (stack.length === 0) return root
-    const top = stack[stack.length - 1]
-    return top.bodyClosed ? top.tailChildren! : top.children
-  }
-
-  function addToParent(node: number): void {
-    currentBucket().push(node)
-  }
-
-  function closeFrame(frame: ParserFrame, trailingWidth: number, closeHasUpper = false): number {
+  function closeTopFrame(trailingWidth: number, closeHasUpper = false): number {
+    const idx = --sp
     if (overflow !== null && overflow.size > 0) overflow.clear()
-    const hasTail = frame.bodyClosed === true && frame.tailChildren !== undefined && frame.tailChildren.length > 0
-    const children = hasTail
-      ? [...frame.children, col.appendNode(VNEXT_KIND_BOX_TAIL, frame.tailChildren!, 0, 0, -1, 0, 0)]
-      : frame.children
-    const selfFlags = hasTail || frame.bodyClosed === true || frame.syntheticAttr !== undefined
+    const tagId = stTagId[idx]
+    const kindId = stKindId[idx]
+    const openTokFlags = stOpenFlags[idx]
+    const openHasUpper = (openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0
+    const attrStart = stAttrStart[idx]
+    const attrEnd = stAttrEnd[idx]
+    const leadingWidth = stLeading[idx]
+    const bodyClosed = stBodyClosed[idx] === 1
+    const base = stChildBase[idx]
+    let selfExt = stSelfExt[idx]
+    if (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) {
+      selfExt |= VNEXT_EXT_HAS_DEPRECATED
+    }
+    let syntheticAttr: string | undefined
+    if (stSyntheticAttr !== null) {
+      syntheticAttr = stSyntheticAttr[idx]
+      stSyntheticAttr[idx] = undefined
+    }
+    if (stCarrier !== null) stCarrier[idx] = undefined
+    let tailArr: number[] | undefined
+    if (bodyClosed && stTailChildren !== null) {
+      tailArr = stTailChildren[idx]
+      stTailChildren[idx] = undefined
+    }
+    stBodyClosed[idx] = 0
+    stPreClosed[idx] = 0
+    stCarried[idx] = 0
+
+    const hasTail = bodyClosed && tailArr !== undefined && tailArr.length > 0
+    if (hasTail) {
+      const tailNode = col.appendNode(VNEXT_KIND_BOX_TAIL, tailArr!, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
+      if (childTop === childStackCap) {
+        childStackCap <<= 1
+        const next = new Uint32Array(childStackCap)
+        next.set(childStack)
+        childStack = next
+      }
+      childStack[childTop++] = tailNode
+    }
+    const len = childTop - base
+    childTop = base
+
+    const selfFlags = hasTail || bodyClosed || syntheticAttr !== undefined
       ? VNEXT_FLAG_NON_CANONICAL_EXPORT | (
-          frame.syntheticAttr !== undefined
-            ? (frame.syntheticAttr.indexOf('$') !== -1 ? VNEXT_FLAG_HAS_DOLLAR : 0)
-            : (frame.attrEnd > frame.attrStart && spanHasChar(source, frame.attrStart, frame.attrEnd, 36) ? VNEXT_FLAG_HAS_DOLLAR : 0)
+          syntheticAttr !== undefined
+            ? (syntheticAttr.indexOf('$') !== -1 ? VNEXT_FLAG_HAS_DOLLAR : 0)
+            : (hasAnyDollar && attrEnd > attrStart && spanHasChar(source, attrStart, attrEnd, 36) ? VNEXT_FLAG_HAS_DOLLAR : 0)
         )
       : frameExportFlagsNative(
-          frame.kindId,
-          frame.tagId,
-          frame.openHasUpper,
+          kindId,
+          tagId,
+          openHasUpper,
           closeHasUpper,
-          frame.attrStart,
-          frame.attrEnd,
-          frame.leadingWidth,
+          attrStart,
+          attrEnd,
+          leadingWidth,
           trailingWidth,
           source,
+          hasAnyDollar,
         )
-    return col.appendNode(
-      frame.kindId,
-      children,
-      frame.leadingWidth,
+    return col.appendNodeFromStack(
+      kindId,
+      childStack,
+      base,
+      len,
+      leadingWidth,
       trailingWidth,
       selfFlags,
-      frame.attrStart,
-      frame.attrEnd,
-      frame.syntheticAttr,
+      attrStart,
+      attrEnd,
+      syntheticAttr,
+      selfExt,
+      hasAnyDollar,
+      openTokFlags,
     )
   }
 
-  function availableDivUnits(frame: ParserFrame): number {
-    const tid = frame.tagId
+  function availableDivUnits(idx: number): number {
+    const tid = stTagId[idx]
     if (tid >= VNEXT_FIRST_DYNAMIC_TAG_ID) return 0
     const total = DIV_UNITS_BY_TAG[tid]
     if (total === 0) return 0
-    return total - (frame.preClosed ?? 0) - (frame.bodyClosed ? 1 : 0)
+    return total - stPreClosed[idx] - stBodyClosed[idx]
   }
 
   function closeDivUnits(tagId: number, closeWidth: number, tokStart: number, tokEnd: number, closeHasUpper: boolean, titlePhase = false): void {
     const needed = DIV_UNITS_BY_TAG[tagId]
     let anyAvailable = false
-    for (let j = stack.length - 1; j >= 0; j--) {
-      if (availableDivUnits(stack[j]) > 0) { anyAvailable = true; break }
+    for (let j = sp - 1; j >= 0; j--) {
+      if (availableDivUnits(j) > 0) { anyAvailable = true; break }
     }
     if (!anyAvailable) {
-      currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_BOX_CLOSE, tokStart, tokEnd))
+      pushChild(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_BOX_CLOSE, tokStart, tokEnd))
       return
     }
 
-    const top0 = stack[stack.length - 1]
-    const clean = !titlePhase && top0.tagId === tagId && availableDivUnits(top0) === needed
+    const top0Idx = sp - 1
+    const clean = !titlePhase && stTagId[top0Idx] === tagId && availableDivUnits(top0Idx) === needed
     let remaining = needed
-    while (remaining > 0 && stack.length > 0) {
-      const top = stack[stack.length - 1]
-      const avail = availableDivUnits(top)
+    while (remaining > 0 && sp > 0) {
+      const topIdx = sp - 1
+      const avail = availableDivUnits(topIdx)
       if (avail === 0) {
-        const inner = stack.pop()!
-        currentBucket().push(closeFrame(inner, 0))
-        autoClosed.add(inner.tagId)
+        const innerTid = stTagId[topIdx]
+        pushChild(closeTopFrame(0))
+        ;(autoClosed ??= new Set()).add(innerTid)
         continue
       }
       const take = avail < remaining ? avail : remaining
       remaining -= take
       if (take === avail) {
-        stack.pop()
-        const isCleanTop = clean && top === top0
-        currentBucket().push(closeFrame(top, isCleanTop ? closeWidth : 0, isCleanTop && closeHasUpper))
+        const isCleanTop = clean && topIdx === top0Idx
+        pushChild(closeTopFrame(isCleanTop ? closeWidth : 0, isCleanTop && closeHasUpper))
       } else if (titlePhase) {
-        top.preClosed = (top.preClosed ?? 0) + take
+        stPreClosed[topIdx] += take
       } else {
-        top.bodyClosed = true
-        top.tailChildren = []
+        stBodyClosed[topIdx] = 1
+        stTailChildren ??= new Array(MAX_ST)
+        stTailChildren[topIdx] = []
       }
     }
     if (!clean && !titlePhase) {
-      currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
+      pushChild(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
     }
   }
 
   function keepTooDeep(tagId: number, tokStart: number, tokEnd: number): void {
-    currentBucket().push(emitTextLeaf(tokStart, tokEnd, false))
+    pushChild(emitTextLeaf(tokStart, tokEnd, false))
     overflow ??= new Map()
     overflow.set(tagId, (overflow.get(tagId) ?? 0) + 1)
+  }
+
+  function pushFrame(
+    tagId: number,
+    kindId: number,
+    openFlags: number,
+    attrStart: number,
+    attrEnd: number,
+    leadingWidth: number,
+    selfExt: number,
+    syntheticAttr?: string,
+    carrier?: VNextOsuListCarrier,
+  ): void {
+    const idx = sp++
+    stTagId[idx] = tagId
+    stKindId[idx] = kindId
+    stOpenFlags[idx] = openFlags
+    stAttrStart[idx] = attrStart
+    stAttrEnd[idx] = attrEnd
+    stLeading[idx] = leadingWidth
+    stChildBase[idx] = childTop
+    stBodyClosed[idx] = 0
+    stPreClosed[idx] = 0
+    stCarried[idx] = 0
+    stSelfExt[idx] = selfExt
+    if (syntheticAttr !== undefined) {
+      stSyntheticAttr ??= new Array(MAX_ST)
+      stSyntheticAttr[idx] = syntheticAttr
+    }
+    if (carrier !== undefined) {
+      stCarrier ??= new Array(MAX_ST)
+      stCarrier[idx] = carrier
+    }
   }
 
   function onOpen(i: number): void {
@@ -1811,7 +3182,7 @@ export function parseVNextTokens(
     const tokEnd = ends[i]
     const as = attrStarts[i]
     const ae = attrEnds[i]
-    const openHasUpper = (flags[i] & VNEXT_TOK_FLAG_HAS_UPPER) !== 0
+    const openTokFlags = flags[i] | docAttrFlags
 
     let kindId = tagId < VNEXT_FIRST_DYNAMIC_TAG_ID ? dialectTable[tagId] : VNEXT_KIND_CUSTOM
     if (kindId === VNEXT_KIND_CUSTOM) {
@@ -1822,84 +3193,79 @@ export function parseVNextTokens(
         }
       }
       if (kindId === VNEXT_KIND_CUSTOM) {
-        currentBucket().push(emitTextLeaf(tokStart, tokEnd, false))
+        pushChild(emitTextLeaf(tokStart, tokEnd, false))
         return
       }
     }
 
     if (tagId === VNEXT_TAG_STAR) {
-      if (stack.length > 0 && stack[stack.length - 1].tagId === VNEXT_TAG_STAR) {
-        addToParent(closeFrame(stack.pop()!, 0))
+      if (sp > 0 && stTagId[sp - 1] === VNEXT_TAG_STAR) {
+        pushChild(closeTopFrame(0))
       }
-      if (stack.length >= depthLimit) {
+      if (sp >= depthLimit) {
         keepTooDeep(tagId, tokStart, tokEnd)
         return
       }
-      autoClosed.delete(tagId)
-      const parent = stack[stack.length - 1]
+      if (autoClosed !== null && autoClosed.size > 0) autoClosed.delete(tagId)
+      const parentIdx = sp - 1
       const headBody = listHeadItems?.get(tokStart)
-      if (headBody !== undefined && stack.length + 1 < depthLimit) {
-        autoClosed.delete(VNEXT_TAG_LIST)
-        const bucket = currentBucket()
-        const absorbed: number[] = []
-        while (bucket.length > 0) {
-          const last = bucket[bucket.length - 1]
-          const lk = col.kindIds[last]
-          if (lk !== VNEXT_KIND_SPACING && lk !== VNEXT_KIND_EMPTY_LINE &&
-              !(lk === VNEXT_KIND_TEXT && isWhitespaceSpan(source, col.attrStarts[last], col.attrEnds[last]))) break
-          absorbed.push(bucket.pop()!)
+      if (headBody !== undefined && sp + 1 < depthLimit) {
+        if (autoClosed !== null && autoClosed.size > 0) autoClosed.delete(VNEXT_TAG_LIST)
+        if (sp > 0 && stBodyClosed[sp - 1] === 1) {
+          const bucket = stTailChildren![sp - 1]!
+          const absorbed: number[] = []
+          while (bucket.length > 0) {
+            const last = bucket[bucket.length - 1]
+            const lb = last << 4
+            const lk = col.nodes[lb + COL_KIND]
+            if (lk !== VNEXT_KIND_SPACING && lk !== VNEXT_KIND_EMPTY_LINE &&
+                !(lk === VNEXT_KIND_TEXT && isWhitespaceSpan(source, col.nodes[lb + COL_ATTR_START], col.nodes[lb + COL_ATTR_END]))) break
+            absorbed.push(bucket.pop()!)
+          }
+          pushFrame(VNEXT_TAG_LIST, VNEXT_KIND_LIST, 0, 0, 0, 0, 0, headBody.ordered ? '=1' : '')
+          for (let a = absorbed.length - 1; a >= 0; a--) pushChild(absorbed[a])
+        } else {
+          const floor = sp > 0 ? stChildBase[sp - 1] : 0
+          let keep = childTop
+          while (keep > floor) {
+            const last = childStack[keep - 1]
+            const lb = last << 4
+            const lk = col.nodes[lb + COL_KIND]
+            if (lk !== VNEXT_KIND_SPACING && lk !== VNEXT_KIND_EMPTY_LINE &&
+                !(lk === VNEXT_KIND_TEXT && isWhitespaceSpan(source, col.nodes[lb + COL_ATTR_START], col.nodes[lb + COL_ATTR_END]))) break
+            keep--
+          }
+          const idx = sp++
+          stTagId[idx] = VNEXT_TAG_LIST
+          stKindId[idx] = VNEXT_KIND_LIST
+          stOpenFlags[idx] = 0
+          stAttrStart[idx] = 0
+          stAttrEnd[idx] = 0
+          stLeading[idx] = 0
+          stChildBase[idx] = keep
+          stBodyClosed[idx] = 0
+          stPreClosed[idx] = 0
+          stCarried[idx] = 0
+          stSelfExt[idx] = 0
+          stSyntheticAttr ??= new Array(MAX_ST)
+          stSyntheticAttr[idx] = headBody.ordered ? '=1' : ''
         }
-        absorbed.reverse()
-        stack.push({
-          tagId: VNEXT_TAG_LIST,
-          kindId: VNEXT_KIND_LIST,
-          openHasUpper: false,
-          attrStart: 0,
-          attrEnd: 0,
-          syntheticAttr: headBody.ordered ? '=1' : '',
-          children: absorbed,
-          leadingWidth: 0,
-        })
       }
-      stack.push({
-        tagId,
-        kindId,
-        openHasUpper,
-        attrStart: as,
-        attrEnd: ae,
-        children: [],
-        leadingWidth: tokEnd - tokStart,
-      })
-      if (headBody === undefined && stack.length + 2 <= depthLimit && parent !== undefined &&
-          parent.tagId === VNEXT_TAG_LIST && parent.carrier !== undefined && !parent.carried) {
-        parent.carried = true
-        stack.push({
-          tagId: VNEXT_TAG_LIST,
-          kindId: VNEXT_KIND_LIST,
-          openHasUpper: false,
-          attrStart: 0,
-          attrEnd: 0,
-          syntheticAttr: parent.carrier.ordered ? '=1' : '',
-          children: [],
-          leadingWidth: 0,
-        })
-        stack.push({
-          tagId: VNEXT_TAG_STAR,
-          kindId: VNEXT_KIND_LIST_ITEM,
-          openHasUpper: false,
-          attrStart: 0,
-          attrEnd: 0,
-          children: [],
-          leadingWidth: 0,
-        })
+      pushFrame(tagId, kindId, openTokFlags, as, ae, tokEnd - tokStart, 0)
+      if (headBody === undefined && sp + 2 <= depthLimit && parentIdx >= 0 &&
+          stTagId[parentIdx] === VNEXT_TAG_LIST && stCarrier !== null && stCarrier[parentIdx] !== undefined && stCarried[parentIdx] === 0) {
+        stCarried[parentIdx] = 1
+        const carrier = stCarrier[parentIdx]!
+        pushFrame(VNEXT_TAG_LIST, VNEXT_KIND_LIST, 0, 0, 0, 0, 0, carrier.ordered ? '=1' : '')
+        pushFrame(VNEXT_TAG_STAR, VNEXT_KIND_LIST_ITEM, 0, 0, 0, 0, 0)
       }
       return
     }
 
     if (kindId === VNEXT_KIND_SEPARATOR || kindId === VNEXT_KIND_SCORE || kindId === VNEXT_KIND_DIVIDER) {
-      const f = defaultNodeExportFlags(kindId, source, as, ae) |
-        computeNodeStructuralFlags(kindId, 0, 0, 0, VNEXT_KIND_IS_COUNTED_BLOCK[kindId], source, as, ae)
-      currentBucket().push(col.appendLeaf(kindId, tokEnd - tokStart, f, as, ae))
+      const f = defaultNodeExportFlags(kindId, source, as, ae, undefined, hasAnyDollar) |
+        computeNodeStructuralFlags(kindId, 0, 0, 0, VNEXT_KIND_IS_COUNTED_BLOCK[kindId], source, as, ae, undefined, openTokFlags)
+      pushChild(col.appendLeaf(kindId, tokEnd - tokStart, f, as, ae))
       return
     }
 
@@ -1914,42 +3280,51 @@ export function parseVNextTokens(
       }
     }
 
-    if (stack.length >= depthLimit) {
+    if (sp >= depthLimit) {
       keepTooDeep(tagId, tokStart, tokEnd)
       return
     }
 
-    if (autoClosed.size > 0) autoClosed.delete(tagId)
-    stack.push({
+    if (autoClosed !== null && autoClosed.size > 0) autoClosed.delete(tagId)
+    let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+    if (sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
+    if (sp > 0 && (
+      kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_BOXW || kindId === VNEXT_KIND_SPOILERBOX ||
+      kindId === VNEXT_KIND_QUOTE || kindId === VNEXT_KIND_LIST || kindId === VNEXT_KIND_NOTICE || kindId === VNEXT_KIND_HEADING
+    )) {
+      for (let s = sp - 1; s >= 0; s--) {
+        const sk = stKindId[s]
+        if (sk === VNEXT_KIND_BOLD || sk === VNEXT_KIND_ITALIC || sk === VNEXT_KIND_UNDERLINE ||
+            sk === VNEXT_KIND_STRIKETHROUGH || sk === VNEXT_KIND_COLOR || sk === VNEXT_KIND_FONT_SIZE ||
+            sk === VNEXT_KIND_URL || sk === VNEXT_KIND_EMAIL) {
+          selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          break
+        }
+      }
+    }
+    pushFrame(
       tagId,
       kindId,
-      openHasUpper,
-      attrStart: as,
-      attrEnd: ae,
+      openTokFlags,
+      as,
+      ae,
+      tokEnd - tokStart,
+      selfExt,
       syntheticAttr,
-      children: [],
-      leadingWidth: tokEnd - tokStart,
-      carrier: listCarriers?.get(tokStart),
-    })
+      listCarriers?.get(tokStart),
+    )
 
-    const events = titleEvents?.get(tokStart)
-    if (events !== undefined) {
-      for (let e = 0; e < events.length; e++) {
-        const ev = events[e]
-        if (!ev.open) {
-          closeDivUnits(ev.tagId, 0, tokStart, tokEnd, false, true)
-          continue
+    if (titleEvents !== undefined) {
+      const events = titleEvents.get(tokStart)
+      if (events !== undefined) {
+        for (let e = 0; e < events.length; e++) {
+          const ev = events[e]
+          if (!ev.open) {
+            closeDivUnits(ev.tagId, 0, tokStart, tokEnd, false, true)
+            continue
+          }
+          pushFrame(ev.tagId, VNEXT_KIND_TITLE_DIV, 0, 0, 0, 0, 0, buf.tagNameOf(ev.tagId))
         }
-        stack.push({
-          tagId: ev.tagId,
-          kindId: VNEXT_KIND_TITLE_DIV,
-          openHasUpper: false,
-          attrStart: 0,
-          attrEnd: 0,
-          syntheticAttr: buf.tagNameOf(ev.tagId),
-          children: [],
-          leadingWidth: 0,
-        })
       }
     }
   }
@@ -1966,60 +3341,61 @@ export function parseVNextTokens(
       if (owed !== undefined) {
         if (owed > 1) overflow.set(tagId, owed - 1)
         else overflow.delete(tagId)
-        currentBucket().push(emitTextLeaf(tokStart, tokEnd, false))
+        pushChild(emitTextLeaf(tokStart, tokEnd, false))
         return
       }
     }
 
     if (strictMode) {
-      if (stack.length > 0 && stack[stack.length - 1].tagId === VNEXT_TAG_STAR && tagId === VNEXT_TAG_LIST) {
-        addToParent(closeFrame(stack.pop()!, 0))
+      if (sp > 0 && stTagId[sp - 1] === VNEXT_TAG_STAR && tagId === VNEXT_TAG_LIST) {
+        pushChild(closeTopFrame(0))
       }
-      if (stack.length > 0 && stack[stack.length - 1].tagId === tagId) {
-        addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
+      if (sp > 0 && stTagId[sp - 1] === tagId) {
+        pushChild(closeTopFrame(closeWidth, closeHasUpper))
       } else {
-        const expected = stack.length > 0 ? buf.tagNameOf(stack[stack.length - 1].tagId) : 'nothing'
+        const expected = sp > 0 ? buf.tagNameOf(stTagId[sp - 1]) : 'nothing'
         const errMsg = `Syntax Error: Expected /${expected}, got /${buf.tagNameOf(tagId)}`
         const child = emitTextLeaf(tokStart, tokEnd, false)
-        currentBucket().push(col.appendNode(VNEXT_KIND_ERROR, [child], 0, 0, -1, 0, 0, errMsg))
+        pushChild(col.appendNode(VNEXT_KIND_ERROR, [child], 0, 0, -1, 0, 0, errMsg, 0, hasAnyDollar))
       }
     } else if (isOsu && tagId < VNEXT_FIRST_DYNAMIC_TAG_ID && DIV_UNITS_BY_TAG[tagId] !== 0) {
       closeDivUnits(tagId, closeWidth, tokStart, tokEnd, closeHasUpper)
-    } else if (autoClosed.size > 0 && autoClosed.has(tagId)) {
+    } else if (autoClosed !== null && autoClosed.size > 0 && autoClosed.has(tagId)) {
       autoClosed.delete(tagId)
-      currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
+      pushChild(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
     } else {
+      // Fast common case: closing the innermost open tag directly
+      if (sp > 0 && stTagId[sp - 1] === tagId) {
+        pushChild(closeTopFrame(closeWidth, closeHasUpper))
+        return
+      }
       let found = -1
-      for (let j = stack.length - 1; j >= 0; j--) {
-        if (stack[j].tagId === tagId) { found = j; break }
+      for (let j = sp - 2; j >= 0; j--) {
+        if (stTagId[j] === tagId) { found = j; break }
       }
       let divAbove = false
       if (found !== -1 && isOsu) {
-        for (let j = found + 1; j < stack.length; j++) {
-          const stid = stack[j].tagId
+        for (let j = found + 1; j < sp; j++) {
+          const stid = stTagId[j]
           if (stid < VNEXT_FIRST_DYNAMIC_TAG_ID && DIV_UNITS_BY_TAG[stid] !== 0) { divAbove = true; break }
         }
       }
 
       if (divAbove) {
-        currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
+        pushChild(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_TAG, tokStart, tokEnd))
       } else if (found !== -1) {
-        if (stack.length - 1 === found) {
-          addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
-        } else {
-          const autoClosedHere: number[] = []
-          while (stack.length - 1 > found) {
-            const inner = stack.pop()!
-            autoClosedHere.push(inner.tagId)
-            currentBucket().push(closeFrame(inner, 0))
-          }
-          addToParent(closeFrame(stack.pop()!, closeWidth, closeHasUpper))
-          for (let k = 0; k < autoClosedHere.length; k++) autoClosed.add(autoClosedHere[k])
+        const autoClosedHere: number[] = []
+        while (sp - 1 > found) {
+          const innerTid = stTagId[sp - 1]
+          autoClosedHere.push(innerTid)
+          pushChild(closeTopFrame(0))
         }
+        pushChild(closeTopFrame(closeWidth, closeHasUpper))
+        for (let k = 0; k < autoClosedHere.length; k++) (autoClosed ??= new Set()).add(autoClosedHere[k])
       } else if (isOsu && (tagId === VNEXT_TAG_LIST || tagId === VNEXT_TAG_QUOTE)) {
-        currentBucket().push(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_BOX_CLOSE, tokStart, tokEnd))
+        pushChild(emitDiscardedLeaf(VNEXT_KIND_DISCARDED_BOX_CLOSE, tokStart, tokEnd))
       } else {
-        currentBucket().push(emitTextLeaf(tokStart, tokEnd, false))
+        pushChild(emitTextLeaf(tokStart, tokEnd, false))
       }
     }
   }
@@ -2031,7 +3407,7 @@ export function parseVNextTokens(
     const f = flags[i]
 
     if (k === VNEXT_TOK_TEXT || (f & VNEXT_TOK_FLAG_DEMOTED) !== 0) {
-      currentBucket().push(emitTextLeaf(starts[i], ends[i], (f & VNEXT_TOK_FLAG_RAW) !== 0))
+      pushChild(emitTextLeaf(starts[i], ends[i], (f & VNEXT_TOK_FLAG_RAW) !== 0))
       i++
       continue
     }
@@ -2041,7 +3417,7 @@ export function parseVNextTokens(
       while (i < n && kinds[i] === VNEXT_TOK_NEWLINE) {
         const w = ends[i] - starts[i]
         const nf = VNEXT_FLAG_HAS_NEWLINE | (w !== 1 ? VNEXT_FLAG_NON_CANONICAL_EXPORT : 0)
-        currentBucket().push(col.appendLeaf(first ? VNEXT_KIND_SPACING : VNEXT_KIND_EMPTY_LINE, w, nf, starts[i], ends[i]))
+        pushChild(col.appendLeaf(first ? VNEXT_KIND_SPACING : VNEXT_KIND_EMPTY_LINE, w, nf, starts[i], ends[i]))
         first = false
         i++
       }
@@ -2064,39 +3440,61 @@ export function parseVNextTokens(
   }
 
   if (options.parseStateOut !== undefined) {
-    options.parseStateOut.stackDepthAtEnd = stack.length
-    options.parseStateOut.endAutoClosed = autoClosed.size > 0
-      ? Array.from(autoClosed, tid => buf.tagNameOf(tid))
+    const finalAutoClosed = autoClosed as Set<number> | null
+    options.parseStateOut.stackDepthAtEnd = sp
+    options.parseStateOut.topOpenTagId = sp > 0 ? stTagId[sp - 1] : 0
+    options.parseStateOut.endAutoClosed = finalAutoClosed !== null && finalAutoClosed.size > 0
+      ? Array.from(finalAutoClosed, tid => buf.tagNameOf(tid))
       : null
   }
 
-  while (stack.length > 0) {
-    addToParent(closeFrame(stack.pop()!, 0))
+  while (sp > 0) {
+    pushChild(closeTopFrame(0))
   }
 
+  let docRow: number
   if (!normalizeParagraphs) {
-    return col.appendNode(VNEXT_KIND_DOCUMENT, root, 0, 0, -1, 0, 0)
-  }
-
-  // Group top-level inline nodes into paragraphs
-  const normalizedRoot: number[] = []
-  let currentParagraph: number[] = []
-  for (let r = 0; r < root.length; r++) {
-    const child = root[r]
-    const ck = col.kindIds[child]
-    if (ck < BUILTIN_KIND_COUNT && VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 1) {
-      if (currentParagraph.length > 0) {
-        normalizedRoot.push(col.appendNode(VNEXT_KIND_PARAGRAPH, currentParagraph, 0, 0, -1, 0, 0))
-        currentParagraph = []
+    docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, childTop, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
+  } else {
+    // Group top-level inline nodes into paragraphs using flat scratch without per-paragraph JS arrays
+    const rootCount = childTop
+    let needsPara = false
+    const colNodes = col.nodes
+    for (let r = 0; r < rootCount; r++) {
+      const ck = colNodes[(childStack[r] << 4) + COL_KIND]
+      if (ck >= BUILTIN_KIND_COUNT || VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 0) {
+        needsPara = true
+        break
       }
-      normalizedRoot.push(child)
+    }
+    if (!needsPara) {
+      docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, rootCount, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
     } else {
-      currentParagraph.push(child)
+      let writeIdx = 0
+      let paraStart = -1
+      for (let r = 0; r < rootCount; r++) {
+        const child = childStack[r]
+        const ck = colNodes[(child << 4) + COL_KIND]
+        if (ck < BUILTIN_KIND_COUNT && VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 1) {
+          if (paraStart !== -1) {
+            childStack[writeIdx++] = col.appendNodeFromStack(
+              VNEXT_KIND_PARAGRAPH, childStack, paraStart, r - paraStart, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar,
+            )
+            paraStart = -1
+          }
+          childStack[writeIdx++] = child
+        } else if (paraStart === -1) {
+          paraStart = r
+        }
+      }
+      if (paraStart !== -1) {
+        childStack[writeIdx++] = col.appendNodeFromStack(
+          VNEXT_KIND_PARAGRAPH, childStack, paraStart, rootCount - paraStart, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar,
+        )
+      }
+      docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, writeIdx, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
     }
   }
-  if (currentParagraph.length > 0) {
-    normalizedRoot.push(col.appendNode(VNEXT_KIND_PARAGRAPH, currentParagraph, 0, 0, -1, 0, 0))
-  }
-
-  return col.appendNode(VNEXT_KIND_DOCUMENT, normalizedRoot, 0, 0, -1, 0, 0)
+  if (ownsPooledChildStack) pooledChildStackInUse = false
+  return docRow
 }

@@ -10,6 +10,12 @@
 
 import type { Utf16Edit, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
+import {
+  readChunkColumnsInternal,
+  type VNextChildBranch,
+  type VNextContainerNode,
+  type VNextSyntaxChunk,
+} from './SyntaxSnapshot'
 import { getVNextRootView, type VNextNodeView } from './VNextCommands'
 import {
   applyEditPlanToRevision,
@@ -23,6 +29,54 @@ import {
   type VNextResolvedEditPlan,
 } from './VNextEditPlan'
 import { exportVNextBBCode } from './VNextExporter'
+import {
+  VNEXT_EXT_HAS_BOX,
+  VNEXT_EXT_HAS_EMAIL,
+  VNEXT_EXT_HAS_EMPTY_TAG,
+  VNEXT_EXT_HAS_FONT,
+  VNEXT_EXT_HAS_LITERAL_BRACKET,
+  VNEXT_EXT_HAS_OSU_UNWRAP,
+  VNEXT_EXT_HAS_QUOTE,
+  VNEXT_EXT_HAS_UNBALANCED,
+  VNEXT_FLAG_HAS_BOLD,
+  VNEXT_FLAG_HAS_COLOR,
+  VNEXT_FLAG_HAS_FONT_SIZE,
+  VNEXT_FLAG_HAS_HEADING,
+  VNEXT_FLAG_HAS_ITALIC,
+  VNEXT_FLAG_HAS_LIST,
+  VNEXT_FLAG_HAS_NOTICE,
+  VNEXT_FLAG_HAS_SAME_NAME_NEST,
+  VNEXT_FLAG_HAS_STRIKE,
+  VNEXT_FLAG_HAS_UNDERLINE,
+  VNEXT_FLAG_HAS_URL,
+  VNEXT_KIND_CODE,
+  VNEXT_KIND_COLOR,
+  VNEXT_KIND_DISCARDED_BOX_CLOSE,
+  VNEXT_KIND_DISCARDED_TAG,
+  VNEXT_KIND_IMAGEMAP,
+  VNEXT_KIND_INLINE_CODE,
+  VNEXT_KIND_TEXT,
+} from './VNextParser'
+
+// ─── Monoidal Fast-Exit Bitmasks ─────────────────────────────────────────────
+
+const INLINE_FORMAT_FLAG_MASK =
+  VNEXT_FLAG_HAS_BOLD |
+  VNEXT_FLAG_HAS_ITALIC |
+  VNEXT_FLAG_HAS_UNDERLINE |
+  VNEXT_FLAG_HAS_STRIKE |
+  VNEXT_FLAG_HAS_COLOR |
+  VNEXT_FLAG_HAS_FONT_SIZE
+
+const INLINE_FORMAT_EXT_MASK = VNEXT_EXT_HAS_FONT | VNEXT_EXT_HAS_OSU_UNWRAP
+
+const INLINE_WRAPPER_FLAG_MASK = INLINE_FORMAT_FLAG_MASK | VNEXT_FLAG_HAS_URL
+const OSU_BLOCK_FLAG_MASK = VNEXT_FLAG_HAS_LIST | VNEXT_FLAG_HAS_NOTICE | VNEXT_FLAG_HAS_HEADING
+const OSU_BLOCK_EXT_MASK = VNEXT_EXT_HAS_BOX | VNEXT_EXT_HAS_QUOTE
+
+const REPAIR_EXT_MASK = VNEXT_EXT_HAS_UNBALANCED | VNEXT_EXT_HAS_LITERAL_BRACKET
+const EMPTY_ORPHANS: readonly VNextOrphanCloser[] = Object.freeze([])
+const EMPTY_UNCLOSED: readonly VNextUnclosedOpener[] = Object.freeze([])
 
 // ─── Shared Attribute & Tag Normalization Helpers ────────────────────────────
 
@@ -154,6 +208,12 @@ export const mergeAdjacentVNextRule: VNextOptimizationRule = {
   label: 'Merge adjacent identical tags',
   priority: 100,
   run(rev) {
+    if (
+      (rev.syntax.root.flagsMask & INLINE_FORMAT_FLAG_MASK) === 0 &&
+      (rev.syntax.root.extFlagsMask & INLINE_FORMAT_EXT_MASK) === 0
+    ) {
+      return []
+    }
     const out: VNextPlannedEdit[] = []
     const visit = (node: VNextNodeView): void => {
       if (OPAQUE_KINDS.has(node.kindName)) return
@@ -194,6 +254,12 @@ export const dropRedundantNestingVNextRule: VNextOptimizationRule = {
   label: 'Remove tags nested inside an identical tag',
   priority: 90,
   run(rev) {
+    if (
+      (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_SAME_NAME_NEST) === 0 &&
+      (rev.syntax.root.extFlagsMask & INLINE_FORMAT_EXT_MASK) === 0
+    ) {
+      return []
+    }
     const out: VNextPlannedEdit[] = []
     const activeByKind = new Map<string, string[]>()
 
@@ -251,6 +317,12 @@ export const unwrapInvisibleColorVNextRule: VNextOptimizationRule = {
   label: 'Unwrap colour tags around whitespace',
   priority: 80,
   run(rev) {
+    if (
+      (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0 ||
+      (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_SAME_NAME_NEST) === 0
+    ) {
+      return []
+    }
     const out: VNextPlannedEdit[] = []
 
     const allVisibleCoveredByColor = (node: VNextNodeView): boolean => {
@@ -317,6 +389,9 @@ export const dropEmptyTagsVNextRule: VNextOptimizationRule = {
   label: 'Remove empty formatting tags',
   priority: 70,
   run(rev) {
+    if ((rev.syntax.root.extFlagsMask & (VNEXT_EXT_HAS_EMPTY_TAG | VNEXT_EXT_HAS_OSU_UNWRAP)) === 0) {
+      return []
+    }
     const out: VNextPlannedEdit[] = []
     const visit = (node: VNextNodeView): void => {
       if (OPAQUE_KINDS.has(node.kindName)) return
@@ -348,39 +423,82 @@ export const shortenHexVNextRule: VNextOptimizationRule = {
   label: 'Shorten 6-digit hex colours',
   priority: 50,
   run(rev) {
+    if ((rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0) return []
     const out: VNextPlannedEdit[] = []
-    const visit = (node: VNextNodeView): void => {
-      if (OPAQUE_KINDS.has(node.kindName)) return
-      if (node.kindName === 'color' && node.leading >= 15) {
-        const open = rev.source.slice(node.utf16Start, node.innerStart)
-        const eq = open.indexOf('=')
-        if (eq > 0 && open.endsWith(']')) {
-          const valRaw = open.slice(eq + 1, -1)
-          const trimmed = valRaw.trim()
-          const quote = (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-                        (trimmed.startsWith("'") && trimmed.endsWith("'"))
-            ? trimmed[0]
-            : ''
-          const innerHex = quote ? trimmed.slice(1, -1) : trimmed
-          const short = isShortenableHex(innerHex)
-          if (short) {
-            const hexIdx = open.indexOf(innerHex, eq + 1)
-            if (hexIdx > 0) {
-              out.push({
-                start: node.utf16Start + hexIdx,
-                end: node.utf16Start + hexIdx + innerHex.length,
-                insertedText: short,
-                ruleId: this.id,
-                priority: this.priority,
-                label: `Shorten ${innerHex} to ${short}`,
-              })
-            }
+    const source = rev.source
+    const ruleId = this.id
+    const priority = this.priority
+
+    const checkColorOpener = (utf16Start: number, leading: number): void => {
+      if (leading < 15) return
+      const open = source.slice(utf16Start, utf16Start + leading)
+      const eq = open.indexOf('=')
+      if (eq > 0 && open.endsWith(']')) {
+        const valRaw = open.slice(eq + 1, -1)
+        const trimmed = valRaw.trim()
+        const quote = (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+                      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+          ? trimmed[0]
+          : ''
+        const innerHex = quote ? trimmed.slice(1, -1) : trimmed
+        const short = isShortenableHex(innerHex)
+        if (short) {
+          const hexIdx = open.indexOf(innerHex, eq + 1)
+          if (hexIdx > 0) {
+            out.push({
+              start: utf16Start + hexIdx,
+              end: utf16Start + hexIdx + innerHex.length,
+              insertedText: short,
+              ruleId,
+              priority,
+              label: `Shorten ${innerHex} to ${short}`,
+            })
           }
         }
       }
-      for (const child of node.children()) visit(child)
     }
-    visit(getVNextRootView(rev.syntax))
+
+    const walkChunk = (chunk: VNextSyntaxChunk, baseOffset: number): void => {
+      const cols = readChunkColumnsInternal(chunk)
+      const { kindIds, startDelta, leading, subtreeSize } = cols
+      const n = chunk.rowCount
+      for (let i = 0; i < n; ) {
+        const kid = kindIds[i]
+        if (kid === VNEXT_KIND_CODE || kid === VNEXT_KIND_INLINE_CODE || kid === VNEXT_KIND_IMAGEMAP) {
+          i += subtreeSize[i]
+          continue
+        }
+        if (kid === VNEXT_KIND_COLOR) {
+          checkColorOpener(baseOffset + startDelta[i], leading[i])
+        }
+        i++
+      }
+    }
+
+    const walkBranch = (branch: VNextChildBranch, baseOffset: number): void => {
+      if ((branch.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0) return
+      let off = baseOffset
+      const kids = branch.children
+      for (let i = 0; i < kids.length; i++) {
+        const item = kids[i]
+        if ((item.flagsMask & VNEXT_FLAG_HAS_COLOR) !== 0) {
+          if (item.kind === 'chunk') {
+            walkChunk(item, off)
+          } else if (item.kind === 'branch') {
+            walkBranch(item, off)
+          } else {
+            const kid = item.kindId
+            if (kid !== VNEXT_KIND_CODE && kid !== VNEXT_KIND_INLINE_CODE && kid !== VNEXT_KIND_IMAGEMAP) {
+              if (kid === VNEXT_KIND_COLOR) checkColorOpener(off, item.leading)
+              walkBranch(item.body, off + item.leading)
+            }
+          }
+        }
+        off += item.utf16Width
+      }
+    }
+
+    walkBranch(rev.syntax.root.body, 0)
     return out
   },
 }
@@ -391,6 +509,7 @@ export const reorderWrappersVNextRule: VNextOptimizationRule = {
   label: 'Canonicalize wrapper order',
   priority: 40,
   run(rev) {
+    if ((rev.syntax.root.flagsMask & INLINE_FORMAT_FLAG_MASK) === 0) return []
     const out: VNextPlannedEdit[] = []
     const visit = (node: VNextNodeView): void => {
       if (OPAQUE_KINDS.has(node.kindName)) return
@@ -449,6 +568,12 @@ export const flattenOsuNestingVNextRule: VNextOptimizationRule = {
   label: 'Flatten osu!-unsupported block nesting',
   priority: 85,
   run(rev) {
+    if (
+      ((rev.syntax.root.flagsMask & INLINE_WRAPPER_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) ||
+      ((rev.syntax.root.flagsMask & OSU_BLOCK_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & OSU_BLOCK_EXT_MASK) === 0)
+    ) {
+      return []
+    }
     const out: VNextPlannedEdit[] = []
     const visit = (node: VNextNodeView): void => {
       if (OPAQUE_KINDS.has(node.kindName)) return
@@ -548,15 +673,15 @@ export function optimizeRevision(
     for (const edit of rule.run(rev)) proposed.push(edit)
   }
 
-  const source = rev.source.slice(0, rev.source.utf16Length)
-  const resolution = resolveVNextEditPlan(proposed, source.length)
+  const origLen = rev.source.utf16Length
+  const resolution = resolveVNextEditPlan(proposed, origLen)
   const plan = createEditPlan(rev, resolution.accepted, {
     label: 'Optimize BBCode',
     origin: 'optimize',
   })
 
-  const nextRev = applyEditPlanToRevision(rev, plan)
-  const output = nextRev.source.slice(0, nextRev.source.utf16Length)
+  const nextRev = resolution.accepted.length === 0 ? rev : applyEditPlanToRevision(rev, plan)
+  let cachedOutput: string | undefined
 
   return {
     baseRevision: rev,
@@ -564,8 +689,13 @@ export function optimizeRevision(
     plan,
     resolution,
     edits: resolution.accepted,
-    output,
-    savedChars: source.length - output.length,
+    get output(): string {
+      if (cachedOutput === undefined) {
+        cachedOutput = nextRev.source.slice(0, nextRev.source.utf16Length)
+      }
+      return cachedOutput
+    },
+    savedChars: origLen - nextRev.source.utf16Length,
     stats: buildRuleStats(resolution.accepted, rules),
   }
 }
@@ -579,7 +709,6 @@ export function optimizeRevisionFully(
   options: VNextOptimizeOptions = {},
   maxPasses = 8,
 ): VNextFixpointOptimizationResult {
-  const originalSource = rev.source.slice(0, rev.source.utf16Length)
   const totals = new Map<string, VNextRuleStat>()
   const passEdits: (readonly Utf16Edit[])[] = []
   let current = rev
@@ -602,20 +731,34 @@ export function optimizeRevisionFully(
     }
   }
 
-  const composedEdits = composeUtf16EditPasses(originalSource, passEdits)
+  let composedEdits: readonly Utf16Edit[]
+  if (passEdits.length === 0) {
+    composedEdits = []
+  } else if (passEdits.length === 1) {
+    composedEdits = passEdits[0]
+  } else {
+    const originalSource = rev.source.slice(0, rev.source.utf16Length)
+    composedEdits = composeUtf16EditPasses(originalSource, passEdits)
+  }
+
   const plan = createEditPlan(rev, composedEdits, {
     label: 'Optimize BBCode (fixpoint)',
     origin: 'optimize',
   })
-  const output = current.source.slice(0, current.source.utf16Length)
+  let cachedOutput: string | undefined
 
   return {
     baseRevision: rev,
     revision: current,
     plan,
     edits: plan.edits,
-    output,
-    savedChars: originalSource.length - output.length,
+    get output(): string {
+      if (cachedOutput === undefined) {
+        cachedOutput = current.source.slice(0, current.source.utf16Length)
+      }
+      return cachedOutput
+    },
+    savedChars: rev.source.utf16Length - current.source.utf16Length,
     stats: [...totals.values()].sort((a, b) => b.savedChars - a.savedChars || a.ruleId.localeCompare(b.ruleId)),
     passes,
   }
@@ -671,51 +814,120 @@ const NO_CLOSE_REQUIRED_KINDS = new Set([
  *  - inserts missing `[/tag]` closers for unclosed openers at the parser's auto-close boundary.
  */
 export function repairRevisionNesting(rev: VNextDocumentRevision): VNextNestingRepairResult {
-  const orphans: VNextOrphanCloser[] = []
-  const unclosed: VNextUnclosedOpener[] = []
-
-  const visit = (node: VNextNodeView, insideCode: boolean): void => {
-    const nowCode = insideCode || node.kindName === 'code' || node.kindName === 'inline_code'
-
-    if (node.kindName === 'discarded_tag' || node.kindName === 'discarded_box_close') {
-      const text = rev.source.slice(node.utf16Start, node.utf16End)
-      const m = ORPHAN_CLOSER_RE.exec(text)
-      if (m) {
-        orphans.push({ tag: m[1].toLowerCase(), start: node.utf16Start, end: node.utf16End })
-      }
-      return
-    }
-
-    if (node.kindName === 'text') {
-      if (!insideCode) {
-        const text = rev.source.slice(node.utf16Start, node.utf16End)
-        const m = ORPHAN_CLOSER_RE.exec(text)
-        if (m) {
-          orphans.push({ tag: m[1].toLowerCase(), start: node.utf16Start, end: node.utf16End })
+  const syntax = rev.syntax
+  if ((syntax.root.extFlagsMask & REPAIR_EXT_MASK) === 0) {
+    const plan = createEditPlan(rev, [], {
+      label: 'Repair BBCode nesting',
+      origin: 'repair',
+    })
+    let cachedSource: string | undefined
+    return {
+      plan,
+      edits: plan.edits,
+      orphans: EMPTY_ORPHANS,
+      unclosed: EMPTY_UNCLOSED,
+      hasChanges: false,
+      get source(): string {
+        if (cachedSource === undefined) {
+          cachedSource = rev.source.slice(0, rev.source.utf16Length)
         }
-      }
-      return
-    }
-
-    if (
-      !insideCode &&
-      node.leading > 0 &&
-      node.trailing === 0 &&
-      !NO_CLOSE_REQUIRED_KINDS.has(node.kindName)
-    ) {
-      const openSlice = rev.source.slice(node.utf16Start, node.innerStart)
-      const m = OPEN_TAG_NAME_RE.exec(openSlice)
-      if (m) {
-        unclosed.push({ tag: m[1].toLowerCase(), at: node.utf16End })
-      }
-    }
-
-    for (const child of node.children()) {
-      visit(child, nowCode)
+        return cachedSource
+      },
     }
   }
 
-  visit(getVNextRootView(rev.syntax), false)
+  const orphans: VNextOrphanCloser[] = []
+  const unclosed: VNextUnclosedOpener[] = []
+  const source = rev.source
+  const kinds = syntax.kinds
+
+  const walkChunk = (chunk: VNextSyntaxChunk, baseOffset: number): void => {
+    const cols = readChunkColumnsInternal(chunk)
+    const { kindIds, startDelta, width, leading, trailing, subtreeSize } = cols
+    const n = chunk.rowCount
+    for (let i = 0; i < n; ) {
+      const kid = kindIds[i]
+      if (kid === VNEXT_KIND_CODE || kid === VNEXT_KIND_INLINE_CODE) {
+        i += subtreeSize[i]
+        continue
+      }
+      if (kid === VNEXT_KIND_DISCARDED_TAG || kid === VNEXT_KIND_DISCARDED_BOX_CLOSE) {
+        const s = baseOffset + startDelta[i]
+        const e = s + width[i]
+        const text = source.slice(s, e)
+        const m = ORPHAN_CLOSER_RE.exec(text)
+        if (m) orphans.push({ tag: m[1].toLowerCase(), start: s, end: e })
+        i += subtreeSize[i]
+        continue
+      }
+      if (kid === VNEXT_KIND_TEXT) {
+        const w = width[i]
+        if (w >= 4) {
+          const s = baseOffset + startDelta[i]
+          const e = s + w
+          if (
+            source.reader.charCodeAt(s) === 91 /* [ */ &&
+            source.reader.charCodeAt(s + 1) === 47 /* / */ &&
+            source.reader.charCodeAt(e - 1) === 93 /* ] */
+          ) {
+            const text = source.slice(s, e)
+            const m = ORPHAN_CLOSER_RE.exec(text)
+            if (m) orphans.push({ tag: m[1].toLowerCase(), start: s, end: e })
+          }
+        }
+        i++
+        continue
+      }
+      const lead = leading[i]
+      if (lead > 0 && trailing[i] === 0) {
+        const kindName = kinds[kid] ?? 'custom'
+        if (!NO_CLOSE_REQUIRED_KINDS.has(kindName)) {
+          const s = baseOffset + startDelta[i]
+          const openSlice = source.slice(s, s + lead)
+          const m = OPEN_TAG_NAME_RE.exec(openSlice)
+          if (m) unclosed.push({ tag: m[1].toLowerCase(), at: s + width[i] })
+        }
+      }
+      i++
+    }
+  }
+
+  const walkBranch = (branch: VNextChildBranch, baseOffset: number): void => {
+    if ((branch.extFlagsMask & REPAIR_EXT_MASK) === 0) return
+    let off = baseOffset
+    const children = branch.children
+    for (let i = 0; i < children.length; i++) {
+      const item = children[i]
+      if ((item.extFlagsMask & REPAIR_EXT_MASK) !== 0) {
+        if (item.kind === 'chunk') {
+          walkChunk(item, off)
+        } else if (item.kind === 'branch') {
+          walkBranch(item, off)
+        } else {
+          walkContainer(item, off)
+        }
+      }
+      off += item.utf16Width
+    }
+  }
+
+  const walkContainer = (container: VNextContainerNode, baseOffset: number): void => {
+    const kid = container.kindId
+    if (kid === VNEXT_KIND_CODE || kid === VNEXT_KIND_INLINE_CODE) return
+    if (container.leading > 0 && container.trailing === 0) {
+      const kindName = kinds[kid] ?? 'custom'
+      if (!NO_CLOSE_REQUIRED_KINDS.has(kindName)) {
+        const openSlice = source.slice(baseOffset, baseOffset + container.leading)
+        const m = OPEN_TAG_NAME_RE.exec(openSlice)
+        if (m) unclosed.push({ tag: m[1].toLowerCase(), at: baseOffset + container.utf16Width })
+      }
+    }
+    if ((container.body.extFlagsMask & REPAIR_EXT_MASK) !== 0) {
+      walkBranch(container.body, baseOffset + container.leading)
+    }
+  }
+
+  walkBranch(syntax.root.body, 0)
 
   // Group insertions at the same offset in LIFO order (innermost closes first)
   const insertAt = new Map<number, string[]>()
@@ -741,7 +953,6 @@ export function repairRevisionNesting(rev: VNextDocumentRevision): VNextNestingR
     origin: 'repair',
   })
 
-  const origSource = rev.source.slice(0, rev.source.utf16Length)
   let cachedSource: string | undefined
 
   return {
@@ -752,7 +963,8 @@ export function repairRevisionNesting(rev: VNextDocumentRevision): VNextNestingR
     hasChanges: plan.edits.length > 0,
     get source(): string {
       if (cachedSource === undefined) {
-        cachedSource = applyUtf16EditsToString(origSource, plan.edits)
+        const origSource = rev.source.slice(0, rev.source.utf16Length)
+        cachedSource = plan.edits.length === 0 ? origSource : applyUtf16EditsToString(origSource, plan.edits)
       }
       return cachedSource
     },

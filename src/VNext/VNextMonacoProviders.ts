@@ -3,6 +3,9 @@ import type { BackendDiagnostic } from './backendContract'
 import type { SurgicalEdit } from '../Utils/textDiff'
 import type { DiagnosticFix, FixOperation } from '../Types/diagnostics'
 import { createDefaultVNextCodeFixRegistry } from './VNextFixes'
+import type { VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import { VNEXT_FLAG_HAS_COLOR } from './VNextParser'
+import { hasParsedTokens } from './DocumentRevision'
 import { VNextQueryViewsCache } from './VNextQueryViews'
 
 export interface NeutralColorSwatch {
@@ -34,10 +37,16 @@ export interface NeutralHoverInfo {
 
 const sharedMonacoViews = new VNextQueryViewsCache()
 const sharedVNextFixRegistry = createDefaultVNextCodeFixRegistry()
+let colorsBySnap = new WeakMap<VNextSyntaxSnapshot, readonly NeutralColorSwatch[]>()
+let symbolsBySnap = new WeakMap<VNextSyntaxSnapshot, readonly NeutralDocumentSymbol[]>()
+const EMPTY_SWATCHES: readonly NeutralColorSwatch[] = Object.freeze([])
+const EMPTY_SYMBOLS: readonly NeutralDocumentSymbol[] = Object.freeze([])
 
 /** Clear shared Monaco query-view caches (colors / outline) under memory pressure. */
 export function clearSharedMonacoViews(): void {
   sharedMonacoViews.clear()
+  colorsBySnap = new WeakMap()
+  symbolsBySnap = new WeakMap()
 }
 function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
   const edits: SurgicalEdit[] = []
@@ -62,18 +71,34 @@ function embeddedFixToSurgicalEdits(fix: DiagnosticFix): SurgicalEdit[] {
 }
 
 export function provideNeutralDocumentColors(backend: VNextSyntaxBackend): readonly NeutralColorSwatch[] {
+  const rev = backend.store.current
+  if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0) return EMPTY_SWATCHES
+  const cached = colorsBySnap.get(rev.syntax)
+  if (cached !== undefined) return cached
   const colors: NeutralColorSwatch[] = []
-  sharedMonacoViews.forEachColor(backend.store.current, (color, start, end) => colors.push({ start, end, color }))
+  sharedMonacoViews.forEachColor(rev, (color, start, end) => colors.push({ start, end, color }))
+  colorsBySnap.set(rev.syntax, colors)
   return colors
 }
 
 export function provideNeutralDocumentSymbols(backend: VNextSyntaxBackend): readonly NeutralDocumentSymbol[] {
-  return sharedMonacoViews.extractOutlinePruned(backend.store.current).outline.map((entry) => ({
-    name: entry.label || entry.kind,
-    kind: entry.kind,
-    start: entry.start,
-    end: entry.end,
-  }))
+  const rev = backend.store.current
+  if (hasParsedTokens(rev) && rev.syntax.root.landmarkCount === 0) return EMPTY_SYMBOLS
+  const cached = symbolsBySnap.get(rev.syntax)
+  if (cached !== undefined) return cached
+  const outline = sharedMonacoViews.extractOutlinePruned(rev).outline
+  const symbols: NeutralDocumentSymbol[] = new Array(outline.length)
+  for (let i = 0; i < outline.length; i++) {
+    const entry = outline[i]
+    symbols[i] = {
+      name: entry.label || entry.kind,
+      kind: entry.kind,
+      start: entry.start,
+      end: entry.end,
+    }
+  }
+  symbolsBySnap.set(rev.syntax, symbols)
+  return symbols
 }
 
 export function provideNeutralCodeActions(

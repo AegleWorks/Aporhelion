@@ -1,3 +1,4 @@
+import { EditedText } from '../Source/EditedText'
 import { SourceText } from '../Source/SourceText'
 import { hasParsedTokens } from './DocumentRevision'
 import type { VNextSyntaxBackend } from './VNextSyntaxBackend'
@@ -271,18 +272,66 @@ export class VNextEditingSession {
   resolveCaretContext(utf16Offset: Utf16Offset): CaretContext {
     const clamped = Math.max(0, Math.min(utf16Offset, this.backend.current.utf16Length))
     const rev = this.backend.store.current
-    const pos = new SourceText(rev.source.reader).positionAt(clamped)
+    const reader = rev.source.reader
+    const pos = reader instanceof EditedText
+      ? reader.positionAt(clamped)
+      : new SourceText(reader).positionAt(clamped)
     let index = 0
     let enclosingBlockOccId: OccurrenceId | null = null
-    walkTopLevel(rev.syntax, (kind, id, start, end) => {
-      if (start > clamped) return false
-      if (kind === 'spacing' || kind === 'empty_line') return
-      if (clamped <= end) {
-        enclosingBlockOccId = id
-        return false
+    // O(log N) descent to the enclosing top-level block (counts preceding non-spacing roots via directChildCount or chunk roots)
+    const kinds = rev.syntax.kinds
+    type TopItem = import('./SyntaxSnapshot').VNextChildBranch | import('./SyntaxSnapshot').VNextContainerNode | import('./SyntaxSnapshot').VNextSyntaxChunk
+    let item: TopItem = rev.syntax.root.body
+    let baseOff = rev.syntax.root.leading
+    const countBlock = (kind: string) => kind !== 'spacing' && kind !== 'empty_line'
+    while (item.kind === 'branch') {
+      const children: readonly TopItem[] = item.children
+      let next: TopItem | null = null
+      for (let i = 0; i < children.length; i++) {
+        const c = children[i]
+        const cEnd = baseOff + c.utf16Width
+        if (clamped <= cEnd || i === children.length - 1) {
+          next = c
+          break
+        }
+        // Count preceding top-level blocks in skipped child
+        if (c.kind === 'container') {
+          if (countBlock(kinds[c.kindId])) index++
+        } else if (c.kind === 'chunk') {
+          for (let r = 0; r < c.rootCount; r++) {
+            if (countBlock(kinds[c.kindId(c.rootSlot(r))])) index++
+          }
+        } else {
+          // Only walk skipped top-level branch if needed (rarely executed unless doc has >16 top-level items)
+          walkTopLevel({ ...rev.syntax, root: { ...rev.syntax.root, body: c, leading: 0 } } as typeof rev.syntax, (kind) => {
+            if (countBlock(kind)) index++
+          })
+        }
+        baseOff = cEnd
       }
-      index++
-    })
+      if (next === null) break
+      item = next
+    }
+    if (item.kind === 'container') {
+      const k = kinds[item.kindId]
+      if (countBlock(k) && clamped >= baseOff && clamped <= baseOff + item.utf16Width) {
+        enclosingBlockOccId = item.occurrenceId
+      }
+    } else if (item.kind === 'chunk') {
+      for (let r = 0; r < item.rootCount; r++) {
+        const slot = item.rootSlot(r)
+        const s = baseOff + item.startDelta(slot)
+        const e = s + item.width(slot)
+        if (s > clamped) break
+        const k = kinds[item.kindId(slot)]
+        if (!countBlock(k)) continue
+        if (clamped <= e) {
+          enclosingBlockOccId = item.occurrenceId(slot)
+          break
+        }
+        index++
+      }
+    }
     const cursor = findAtOffset(rev.syntax, clamped)
     return {
       offset: clamped,

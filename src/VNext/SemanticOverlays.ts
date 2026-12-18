@@ -10,7 +10,11 @@ import type { DedicatedSemanticQueries, DocumentRevision, OccurrenceId, SourceSn
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, findAtOffset, findByOccurrenceId, walkPreorder } from './SyntaxCursor'
 import { findPhysicalCloser } from './SourceSnapshot'
-import type { VNextSyntaxChunk, VNextContainerNode, VNextChildBranch } from './SyntaxSnapshot'
+import type { VNextSyntaxChunk, VNextContainerNode, VNextChildBranch, VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import { VNEXT_EXT_HAS_RICH_TITLE, VNEXT_FLAG_HAS_LIST } from './VNextParser'
+
+const EMPTY_OCC_STRING_MAP: ReadonlyMap<OccurrenceId, string> = new Map()
+const EMPTY_OCC_OCC_MAP: ReadonlyMap<OccurrenceId, OccurrenceId> = new Map()
 
 export interface SemanticReadTelemetry {
   /** Tokens lexed or semantically inspected by overlays/incremental splices. */
@@ -66,6 +70,7 @@ function probeTitleClosers(
  * Zero WeakMap side-effects; every query is deterministic and cache-independent.
  */
 export class VNextDedicatedQueries implements DedicatedSemanticQueries {
+  private readonly boxTitleClaimsCache = new WeakMap<VNextSyntaxSnapshot, Map<OccurrenceId, ReadonlyMap<OccurrenceId, string>>>()
   readonly telemetry: SemanticReadTelemetry = {
     semanticTokensScanned: 0,
     physicalTokensResummarized: 0,
@@ -99,6 +104,16 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
    */
   computeBoxTitleClaims(revision: DocumentRevision, boxOccurrenceId: OccurrenceId): ReadonlyMap<OccurrenceId, string> {
     const rev = revision as VNextDocumentRevision
+    if (hasParsedTokens(rev) && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) === 0) {
+      this.telemetry.queriesReused++
+      return EMPTY_OCC_STRING_MAP
+    }
+    let snapMap = this.boxTitleClaimsCache.get(rev.syntax)
+    const cached = snapMap?.get(boxOccurrenceId)
+    if (cached !== undefined) {
+      this.telemetry.queriesReused++
+      return cached
+    }
     const result = new Map<OccurrenceId, string>()
     const { cursor, nodesVisited } = findByOccurrenceId(rev.syntax, boxOccurrenceId)
     this.telemetry.chunksInspected += nodesVisited
@@ -106,7 +121,11 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
     if (cursor.kindName !== 'box' && cursor.kindName !== 'boxw' && cursor.kindName !== 'spoilerbox') return result
 
     const rawAttr = cursor.attrText(rev.source)
-    if (!rawAttr || !rawAttr.includes('[')) return result
+    if (!rawAttr || !rawAttr.includes('[')) {
+      if (!snapMap) { snapMap = new Map(); this.boxTitleClaimsCache.set(rev.syntax, snapMap) }
+      snapMap.set(boxOccurrenceId, EMPTY_OCC_STRING_MAP)
+      return EMPTY_OCC_STRING_MAP
+    }
     const titleText = rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr
     this.telemetry.bytesReconstructed += titleText.length
 
@@ -208,7 +227,10 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
       }
     }
 
-    return result
+    if (!snapMap) { snapMap = new Map(); this.boxTitleClaimsCache.set(rev.syntax, snapMap) }
+    const out = result.size === 0 ? EMPTY_OCC_STRING_MAP : result
+    snapMap.set(boxOccurrenceId, out)
+    return out
   }
 
   /**
@@ -216,6 +238,10 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
    */
   resolveCrossBoxListCarriers(revision: DocumentRevision): ReadonlyMap<OccurrenceId, OccurrenceId> {
     const rev = revision as VNextDocumentRevision
+    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_LIST) === 0) {
+      this.telemetry.queriesReused++
+      return EMPTY_OCC_OCC_MAP
+    }
     const carriers = new Map<OccurrenceId, OccurrenceId>()
     let pendingListInBox: OccurrenceId | null = null
     walkPreorder(rev.syntax, (n) => {

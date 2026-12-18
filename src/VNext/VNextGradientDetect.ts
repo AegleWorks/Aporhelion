@@ -148,8 +148,13 @@ function buildMetrics(colors: string[]): GradientMetrics | null {
     const start = firstStop / (n - 1)
     const end = lastStop / (n - 1)
     const segT = Math.max(0, Math.min(1, (t - start) / (end - start)))
-    const ideal = mixOklabToHex(oklabArray[firstStop], oklabArray[lastStop], segT)
-    const error = perceptualDistanceOklab(hexToOklabCached(ideal), oklabArray[i])
+    const s0 = oklabArray[firstStop]
+    const s1 = oklabArray[lastStop]
+    const curr = oklabArray[i]
+    const dL = (s0[0] + (s1[0] - s0[0]) * segT) - curr[0]
+    const dA = (s0[1] + (s1[1] - s0[1]) * segT) - curr[1]
+    const dB = (s0[2] + (s1[2] - s0[2]) * segT) - curr[2]
+    const error = Math.sqrt(dL * dL + dA * dA + dB * dB)
     if (error >= errorLimit) return null
     maxPerceptualError = Math.max(maxPerceptualError, error)
   }

@@ -16,7 +16,14 @@ import type { BackendRevisionDelta } from './backendContract'
 import type { OccurrenceId, Utf16Offset } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { findByOccurrenceId, findEnclosingRenderedOccurrenceId, walkTopLevel } from './SyntaxCursor'
-import { UNSAFE_PROSE_ANCESTORS, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk, type VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import {
+  readChunkColumnsInternal,
+  UNSAFE_PROSE_ANCESTORS,
+  type VNextChildBranch,
+  type VNextContainerNode,
+  type VNextSyntaxChunk,
+  type VNextSyntaxSnapshot,
+} from './SyntaxSnapshot'
 import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
 
 export interface VNextPatchStats {
@@ -157,6 +164,26 @@ interface ContainerPatchState {
 
 const lastProseTarget = new WeakMap<HTMLElement, Element>()
 const containerStates = new WeakMap<HTMLElement, ContainerPatchState>()
+const topLevelElementCache = new WeakMap<
+  HTMLElement,
+  { first: Element | null; last: Element | null; count: number; elements: Element[] }
+>()
+
+function getDirectElementsCached(container: HTMLElement): Element[] {
+  const first = container.firstElementChild
+  const last = container.lastElementChild
+  const count = container.childNodes.length
+  const cached = topLevelElementCache.get(container)
+  if (cached && cached.first === first && cached.last === last && cached.count === count) {
+    return cached.elements
+  }
+  const elements: Element[] = []
+  for (let el = first; el !== null; el = el.nextElementSibling) {
+    elements.push(el)
+  }
+  topLevelElementCache.set(container, { first, last, count, elements })
+  return elements
+}
 
 /**
  * Collect top-level block descriptors directly from `VNextSyntaxSnapshot.root.body`
@@ -179,6 +206,61 @@ function createBlockWrapper(doc: Document, key: string, occId: OccurrenceId, htm
 }
 
 /**
+ * Collect ONLY top-level block descriptors whose UTF-16 span overlaps `[rangeStart, rangeEnd]`
+ * in O(log B + K) by descending `snapshot.root.body` with `directChildCount` prefix sums.
+ */
+function collectOverlappingTopLevelBlocks(
+  snapshot: VNextSyntaxSnapshot,
+  rangeStart: number,
+  rangeEnd: number,
+): Array<{ readonly index: number; readonly occId: OccurrenceId; readonly key: string }> {
+  const out: Array<{ readonly index: number; readonly occId: OccurrenceId; readonly key: string }> = []
+  const walk = (
+    item: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk,
+    baseOff: number,
+    indexBase: number,
+  ): void => {
+    const itemEnd = baseOff + item.utf16Width
+    if (itemEnd < rangeStart || baseOff > rangeEnd) return
+    if (item.kind === 'branch') {
+      let off = baseOff
+      let idx = indexBase
+      const kids = item.children
+      for (let i = 0; i < kids.length; i++) {
+        const c = kids[i]
+        const cEnd = off + c.utf16Width
+        if (cEnd >= rangeStart && off <= rangeEnd) {
+          walk(c, off, idx)
+        }
+        off = cEnd
+        idx += c.kind === 'chunk' ? c.rootCount : c.kind === 'container' ? 1 : c.directChildCount
+        if (off > rangeEnd) break
+      }
+      return
+    }
+    if (item.kind === 'container') {
+      out.push({ index: indexBase, occId: item.occurrenceId, key: `occ-${item.occurrenceId}` })
+      return
+    }
+    const cols = readChunkColumnsInternal(item)
+    const roots = cols.rootSlots
+    for (let r = 0; r < item.rootCount; r++) {
+      const slot = roots[r]
+      const s = baseOff + cols.startDelta[slot]
+      const e = s + cols.width[slot]
+      if (e >= rangeStart && s <= rangeEnd) {
+        const occId = item.occurrenceId(slot)
+        out.push({ index: indexBase + r, occId, key: `occ-${occId}` })
+      } else if (s > rangeEnd) {
+        break
+      }
+    }
+  }
+  walk(snapshot.root.body, 0, 0)
+  return out
+}
+
+/**
  * Patch `container` incrementally from `rev` using `delta` and stable `OccurrenceId`s.
  */
 export function patchVNextBlocksInto(
@@ -193,7 +275,6 @@ export function patchVNextBlocksInto(
   const t0 = performance.now()
   const doc = container.ownerDocument
   const prevState = options?.forceRebuild ? undefined : containerStates.get(container)
-  const blocks = collectTopLevelBlocks(rev)
 
   // Save scroll position so DOM edits never cause scroll jumps
   const savedScrollTop = container.scrollTop
@@ -211,6 +292,86 @@ export function patchVNextBlocksInto(
       if (endAfter > affectedEnd) affectedEnd = endAfter
     }
   }
+
+  // O(log B) in-place fast path: when total top-level block count is unchanged and
+  // every block overlapping the edit delta still sits at its exact same index & OccurrenceId,
+  // avoid O(B) full top-level scans, map rebuilds, and DOM sibling walks!
+  const totalTopBlocks = rev.syntax.root.body.directChildCount
+  if (
+    prevState &&
+    prevState.blocks.length > 0 &&
+    prevState.blocks.length === totalTopBlocks &&
+    affectedStart !== -1 &&
+    (rev.deltaFromParent?.movedOccurrences.length ?? 0) === 0
+  ) {
+    const hits = collectOverlappingTopLevelBlocks(rev.syntax, affectedStart, affectedEnd)
+    let allAligned = hits.length > 0
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i]
+      const existing = prevState.blocks[h.index]
+      if (!existing || existing.key !== h.key) {
+        allAligned = false
+        break
+      }
+    }
+    if (allAligned) {
+      let patchedBlocks = 0
+      let domMutations = 0
+      const tRender0 = performance.now()
+      // O(1) fast-prose text-leaf patch inside the single affected block wrapper:
+      // mutates the Text node in place with zero template.innerHTML HTML parsing.
+      if (
+        delta?.repairScope === 'fast-prose' &&
+        delta.utf16Edits.length === 1 &&
+        hits.length === 1
+      ) {
+        const edit = delta.utf16Edits[0]
+        const leaf = textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
+        const existing = prevState.blocks[hits[0].index]
+        if (leaf && patchTextLeaf(existing.element, rev, leaf, options?.renderOptions ?? {})) {
+          existing.html = ''
+          const renderMs = performance.now() - tRender0
+          prevState.revisionId = rev.id as number
+          container.scrollTop = savedScrollTop
+          return {
+            mode: 'delta-blocks',
+            totalBlocks: totalTopBlocks,
+            patchedBlocks: 1,
+            reusedDomNodes: totalTopBlocks - 1,
+            movedDomNodes: 0,
+            domMutations: 1,
+            renderMs: Number(renderMs.toFixed(3)),
+            patchMs: Number((performance.now() - t0).toFixed(3)),
+          }
+        }
+      }
+      for (let i = 0; i < hits.length; i++) {
+        const h = hits[i]
+        const existing = prevState.blocks[h.index]
+        const nextHtml = renderVNextCanvasBlock(rev, h.occId, options?.renderOptions)
+        if (existing.html !== nextHtml) {
+          domMutations += morphChildrenInPlace(existing.element, nextHtml)
+          existing.html = nextHtml
+          patchedBlocks++
+        }
+      }
+      const renderMs = performance.now() - tRender0
+      prevState.revisionId = rev.id as number
+      container.scrollTop = savedScrollTop
+      return {
+        mode: 'delta-blocks',
+        totalBlocks: totalTopBlocks,
+        patchedBlocks,
+        reusedDomNodes: totalTopBlocks - patchedBlocks,
+        movedDomNodes: 0,
+        domMutations,
+        renderMs: Number(renderMs.toFixed(3)),
+        patchMs: Number((performance.now() - t0).toFixed(3)),
+      }
+    }
+  }
+
+  const blocks = collectTopLevelBlocks(rev)
 
   // First mount or forced rebuild: render each top-level block into keyed wrappers
   if (!prevState || prevState.blocks.length === 0) {
@@ -290,7 +451,7 @@ export function patchVNextBlocksInto(
   for (let i = prevState.blocks.length - 1; i >= 0; i--) {
     const old = prevState.blocks[i]
     if (reservedKeys.has(old.key)) continue
-    const key = signature(old.html)
+    const key = signature(old.html || old.element.innerHTML)
     const q = unusedByHtml.get(key) ?? []
     q.push(old)
     unusedByHtml.set(key, q)
@@ -389,6 +550,7 @@ export function patchVNextBlocksInto(
 export function clearVNextPatchState(container: HTMLElement): void {
   containerStates.delete(container)
   lastProseTarget.delete(container)
+  topLevelElementCache.delete(container)
 }
 
 // Include entire chunks and containers crossing the window edge. If a
@@ -495,6 +657,84 @@ function commonEdgeNodes(
   return 0
 }
 
+/**
+ * O(log B) DOM target lookup for an element carrying `attr="${key}"` near `utf16Offset`
+ * inside a top-level rendered container: binary searches `container.children` by mapping
+ * direct children's `data-node-id` through `snapshot` in O(log N), then scopes
+ * `querySelector` to ONLY the single matching top-level child.
+ * Falls back cleanly to `container.querySelector` for custom/non-monotonic layouts.
+ */
+function findAttrInSubtree(root: Element, attr: string, key: string): Element | null {
+  if (root.getAttribute(attr) === key) return root
+  for (let child = root.firstElementChild; child !== null; child = child.nextElementSibling) {
+    const hit = findAttrInSubtree(child, attr, key)
+    if (hit !== null) return hit
+  }
+  return null
+}
+
+function findElementByAttrAtOffset(
+  container: HTMLElement,
+  snapshot: VNextSyntaxSnapshot,
+  attr: 'data-node-id' | 'data-bb-leaf',
+  key: string,
+  utf16Offset: number,
+): Element | null {
+  if (container.childNodes.length <= 16) {
+    return findAttrInSubtree(container, attr, key)
+  }
+  const kids = getDirectElementsCached(container)
+  const len = kids.length
+  if (len <= 16) {
+    return findAttrInSubtree(container, attr, key)
+  }
+
+  const resolveSpan = (idx: number): { el: Element; start: number; end: number } | null => {
+    for (let d = 0; d <= 3; d++) {
+      const i = d === 0 ? idx : (idx + d < len ? idx + d : idx - d)
+      if (i < 0 || i >= len) continue
+      const el = kids[i]
+      const rawId = el.getAttribute('data-node-id')
+      if (!rawId) continue
+      const occ = Number(rawId)
+      if (!Number.isInteger(occ) || occ < 0) continue
+      const cursor = findByOccurrenceId(snapshot, occ as OccurrenceId).cursor
+      if (cursor) return { el, start: cursor.utf16Start, end: cursor.utf16End }
+    }
+    return null
+  }
+
+  let lo = 0
+  let hi = len - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const span = resolveSpan(mid)
+    if (!span) break
+    if (utf16Offset < span.start) {
+      hi = mid - 1
+    } else if (utf16Offset >= span.end) {
+      lo = mid + 1
+    } else {
+      const inside = findAttrInSubtree(span.el, attr, key)
+      if (inside) return inside
+      for (const adj of [mid - 1, mid + 1]) {
+        if (adj >= 0 && adj < len) {
+          const hit = findAttrInSubtree(kids[adj], attr, key)
+          if (hit) return hit
+        }
+      }
+      break
+    }
+  }
+
+  for (let i = Math.max(0, lo - 2); i <= Math.min(len - 1, lo + 2); i++) {
+    const hit = findAttrInSubtree(kids[i], attr, key)
+    if (hit) return hit
+  }
+
+  return container.querySelector(`[${attr}="${key}"]`)
+}
+
 const SAFE_SPLICE_ANCHOR_KINDS = new Set([
   'box', 'boxw', 'spoilerbox', 'quote', 'notice', 'wnotice', 'code',
   'center', 'right', 'left', 'align', 'heading', 'list', 'tables',
@@ -538,8 +778,8 @@ function trySpliceTopLevelRange(
     return false
   }
 
-  const beforeEl = container.querySelector(`[data-node-id="${beforeOcc}"]`)
-  const afterEl = container.querySelector(`[data-node-id="${afterOcc}"]`)
+  const beforeEl = findElementByAttrAtOffset(container, prevRev.syntax, 'data-node-id', String(beforeOcc), prevBefore.utf16Start)
+  const afterEl = findElementByAttrAtOffset(container, prevRev.syntax, 'data-node-id', String(afterOcc), prevAfter.utf16Start)
   if (!beforeEl || !afterEl || beforeEl.parentElement !== container || afterEl.parentElement !== container) {
     return false
   }
@@ -569,6 +809,7 @@ function trySpliceTopLevelRange(
     node = next
   }
   container.insertBefore(tpl.content, afterEl)
+  topLevelElementCache.delete(container)
   return true
 }
 
@@ -612,7 +853,7 @@ function findSingleEnclosingPatchedTarget(
         const cached = lastProseTarget.get(container)
         const el = cached?.getAttribute('data-node-id') === String(prevOccId) && container.contains(cached)
           ? cached
-          : container.querySelector(`[data-node-id="${prevOccId}"]`)
+          : findElementByAttrAtOffset(container, prevRev.syntax, 'data-node-id', String(prevOccId), prevCursor.utf16Start)
         if (el) return { targetEl: el, renderOccId: candidate }
       }
     }
@@ -727,7 +968,7 @@ function patchTextLeaf(
   const cached = lastLeafTarget.get(container)
   const el = cached && cached.getAttribute('data-bb-leaf') === key && container.contains(cached)
     ? cached
-    : container.querySelector(`[data-bb-leaf="${key}"]`)
+    : findElementByAttrAtOffset(container, rev.syntax, 'data-bb-leaf', key, leaf.start)
   if (!el) return false
 
   const html = renderVNextDocumentHtml(rev.syntax, rev.source, {
@@ -830,7 +1071,7 @@ export function tryPatchVNextFastProse(
     const cached = lastProseTarget.get(container)
     targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
       ? cached
-      : container.querySelector(`[data-node-id="${occId}"]`)
+      : findElementByAttrAtOffset(container, rev.syntax, 'data-node-id', String(occId), edit.start)
     if (!targetEl) {
       return !!win && edit.start >= win.end && win.start === 0
     }

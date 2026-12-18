@@ -21,11 +21,16 @@ import {
   scanVNextTokens,
   VNEXT_FIRST_DYNAMIC_TAG_ID,
   VNEXT_TAG_CODE,
+  VNEXT_TAG_EMAIL,
   VNEXT_TAG_IMAGEMAP,
   VNEXT_TAG_LIST,
   VNEXT_TAG_OSU_BIT,
+  VNEXT_TAG_PROFILE,
   VNEXT_TAG_QUOTE,
+  VNEXT_TAG_URL,
+  VNEXT_TAG_YOUTUBE,
   VNEXT_TOK_CLOSE,
+  VNEXT_TOK_FLAG_HAS_UPPER,
   VNEXT_TOK_NEWLINE,
   VNEXT_TOK_OPEN,
   type VNextTokenBuffer,
@@ -87,6 +92,7 @@ export interface TokenMonoid {
   readonly closesIf1: number
   readonly survives1: number
   readonly hasNewline: boolean
+  readonly hasUnclosedBracket?: boolean
 }
 
 export const EMPTY_TOKEN_MONOID: TokenMonoid = {
@@ -107,6 +113,7 @@ export const EMPTY_TOKEN_MONOID: TokenMonoid = {
   closesIf1: 0,
   survives1: ALL_FAMILIES_MASK,
   hasNewline: false,
+  hasUnclosedBracket: false,
 }
 
 export function combineTokenMonoids(a: TokenMonoid, b: TokenMonoid): TokenMonoid {
@@ -128,6 +135,7 @@ export function combineTokenMonoids(a: TokenMonoid, b: TokenMonoid): TokenMonoid
     closesIf1: (a.closesIf1 | (a.survives1 & b.closesIf1)) & ALL_FAMILIES_MASK,
     survives1: (a.survives1 & b.survives1) & ALL_FAMILIES_MASK,
     hasNewline: a.hasNewline || b.hasNewline,
+    hasUnclosedBracket: Boolean(a.hasUnclosedBracket || b.hasUnclosedBracket),
   }
 }
 
@@ -147,7 +155,8 @@ export function tokenMonoidsEqual(a: TokenMonoid, b: TokenMonoid): boolean {
     a.outIf1 === b.outIf1 &&
     a.closesIf1 === b.closesIf1 &&
     a.survives1 === b.survives1 &&
-    a.hasNewline === b.hasNewline
+    a.hasNewline === b.hasNewline &&
+    Boolean(a.hasUnclosedBracket) === Boolean(b.hasUnclosedBracket)
   )
 }
 
@@ -160,13 +169,15 @@ export function summarizeTokenBuffer(
   fromIdx: number,
   toIdx: number,
   explicitUtf16Width?: number,
+  osuPairing = false,
 ): TokenMonoid {
   const kinds = buf.kinds
+  const flags = buf.flags
   const tagIds = buf.tagIds
   const starts = buf.starts
   const ends = buf.ends
+  const utf16Width = explicitUtf16Width ?? (toIdx > fromIdx ? ends[toIdx - 1] - starts[fromIdx] : 0)
 
-  let utf16Width = 0
   let bracketNet = 0
   let bracketMinPrefix = 0
   let quoteOpens = 0
@@ -184,10 +195,11 @@ export function summarizeTokenBuffer(
   let hasNewline = false
 
   for (let i = fromIdx; i < toIdx; i++) {
-    utf16Width += ends[i] - starts[i]
     const k = kinds[i]
+    if (k === 0 /* VNEXT_TOK_TEXT */) continue
     if (k === VNEXT_TOK_OPEN) {
       bracketNet++
+      if (osuPairing && (flags[i] & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) continue
       const tid = tagIds[i]
       if (tid < VNEXT_FIRST_DYNAMIC_TAG_ID) {
         const bit = VNEXT_TAG_OSU_BIT[tid]
@@ -200,8 +212,19 @@ export function summarizeTokenBuffer(
     } else if (k === VNEXT_TOK_CLOSE) {
       bracketNet--
       if (bracketNet < bracketMinPrefix) bracketMinPrefix = bracketNet
+      if (osuPairing && (flags[i] & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) continue
       const tid = tagIds[i]
       if (tid < VNEXT_FIRST_DYNAMIC_TAG_ID) {
+        if (
+          osuPairing &&
+          i > 0 &&
+          kinds[i - 1] === VNEXT_TOK_OPEN &&
+          tagIds[i - 1] === tid &&
+          starts[i] === ends[i - 1] &&
+          (tid === VNEXT_TAG_URL || tid === VNEXT_TAG_EMAIL || tid === VNEXT_TAG_PROFILE || tid === VNEXT_TAG_YOUTUBE)
+        ) {
+          continue
+        }
         const bit = VNEXT_TAG_OSU_BIT[tid]
         if (bit !== 0) {
           outIf0 &= ~bit
@@ -223,7 +246,7 @@ export function summarizeTokenBuffer(
   }
 
   return {
-    utf16Width: explicitUtf16Width ?? utf16Width,
+    utf16Width,
     tokenCount: toIdx - fromIdx,
     bracketNet,
     bracketMinPrefix,
@@ -240,6 +263,7 @@ export function summarizeTokenBuffer(
     closesIf1: closesIf1 & ALL_FAMILIES_MASK,
     survives1: survives1 & ALL_FAMILIES_MASK,
     hasNewline,
+    hasUnclosedBracket: buf.hasUnclosedBracket && toIdx > buf.firstUnclosedTokIdx && fromIdx <= buf.lastUnclosedTokIdx,
   }
 }
 
@@ -253,18 +277,131 @@ export class VNextTokenPage {
     this.summary = summary
   }
 
-  static fromBuffer(buf: VNextTokenBuffer, fromIdx: number, toIdx: number, explicitUtf16Width?: number): VNextTokenPage {
-    return new VNextTokenPage(summarizeTokenBuffer(buf, fromIdx, toIdx, explicitUtf16Width))
+  static fromBuffer(
+    buf: VNextTokenBuffer,
+    fromIdx: number,
+    toIdx: number,
+    explicitUtf16Width?: number,
+    osuPairing = false,
+  ): VNextTokenPage {
+    return new VNextTokenPage(summarizeTokenBuffer(buf, fromIdx, toIdx, explicitUtf16Width, osuPairing))
   }
 
-  /** Phase 7A: O(1) differential width adjustment — 0 physical tokens re-summarized! */
-  withAdjustedWidth(delta: number): VNextTokenPage {
+  /** Phase 7A: O(1) differential width/count adjustment — 0 physical tokens re-summarized! */
+  withAdjustedWidth(delta: number, tokenCountDelta = 0): VNextTokenPage {
     const s = this.summary
     return new VNextTokenPage({
-      ...s,
       utf16Width: s.utf16Width + delta,
+      tokenCount: s.tokenCount + tokenCountDelta,
+      bracketNet: s.bracketNet,
+      bracketMinPrefix: s.bracketMinPrefix,
+      quoteOpens: s.quoteOpens,
+      quoteCloses: s.quoteCloses,
+      listOpens: s.listOpens,
+      listCloses: s.listCloses,
+      codeOpens: s.codeOpens,
+      codeCloses: s.codeCloses,
+      imagemapOpens: s.imagemapOpens,
+      imagemapCloses: s.imagemapCloses,
+      outIf0: s.outIf0,
+      outIf1: s.outIf1,
+      closesIf1: s.closesIf1,
+      survives1: s.survives1,
+      hasNewline: s.hasNewline,
+      hasUnclosedBracket: s.hasUnclosedBracket,
     })
   }
+}
+
+interface CharBracketSummary {
+  readonly net: number
+  readonly minPref: number
+}
+
+const ZERO_CHAR_BRACKET: CharBracketSummary = { net: 0, minPref: 0 }
+const charBracketCache = new WeakMap<VNextTokenPage | VNextTokenBranch, CharBracketSummary>()
+
+function scanCharBrackets(source: SourceReader, from: number, to: number): CharBracketSummary {
+  if (from >= to) return ZERO_CHAR_BRACKET
+  let net = 0
+  let minPref = 0
+  const CHUNK = 16_384
+  for (let off = from; off < to; off += CHUNK) {
+    const end = off + CHUNK < to ? off + CHUNK : to
+    const s = source.slice(off, end)
+    const len = s.length
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i)
+      if (c === 91 /* [ */) {
+        net++
+      } else if (c === 93 /* ] */) {
+        net--
+        if (net < minPref) minPref = net
+      }
+    }
+  }
+  return { net, minPref }
+}
+
+function getCharBracketSummary(
+  node: VNextTokenPage | VNextTokenBranch,
+  baseOff: number,
+  source: SourceReader,
+): CharBracketSummary {
+  const cached = charBracketCache.get(node)
+  if (cached !== undefined) return cached
+  let res: CharBracketSummary
+  if (node.kind === 'tpage') {
+    const end = baseOff + node.summary.utf16Width
+    res = scanCharBrackets(source, baseOff, end < source.length ? end : source.length)
+  } else {
+    let net = 0
+    let minPref = 0
+    let off = baseOff
+    for (let i = 0; i < node.children.length; i++) {
+      const c = node.children[i]
+      const cs = getCharBracketSummary(c, off, source)
+      const combinedMin = net + cs.minPref
+      if (combinedMin < minPref) minPref = combinedMin
+      net += cs.net
+      off += c.summary.utf16Width
+    }
+    res = { net, minPref }
+  }
+  charBracketCache.set(node, res)
+  return res
+}
+
+function queryCharBracketSuffix(
+  node: VNextTokenPage | VNextTokenBranch,
+  baseOff: number,
+  fromOffset: number,
+  source: SourceReader,
+): CharBracketSummary {
+  const nodeEnd = baseOff + node.summary.utf16Width
+  if (nodeEnd <= fromOffset) return ZERO_CHAR_BRACKET
+  if (baseOff >= fromOffset) return getCharBracketSummary(node, baseOff, source)
+  if (node.kind === 'tpage') {
+    const end = nodeEnd < source.length ? nodeEnd : source.length
+    return scanCharBrackets(source, fromOffset, end)
+  }
+  let net = 0
+  let minPref = 0
+  let off = baseOff
+  for (let i = 0; i < node.children.length; i++) {
+    const c = node.children[i]
+    const cEnd = off + c.summary.utf16Width
+    if (cEnd > fromOffset) {
+      const cs = off >= fromOffset
+        ? getCharBracketSummary(c, off, source)
+        : queryCharBracketSuffix(c, off, fromOffset, source)
+      const combinedMin = net + cs.minPref
+      if (combinedMin < minPref) minPref = combinedMin
+      net += cs.net
+    }
+    off = cEnd
+  }
+  return { net, minPref }
 }
 
 export class VNextTokenBranch {
@@ -304,13 +441,65 @@ interface TokenSpanHit {
   singlePage: VNextTokenPage | null
 }
 
-/** O(log P) descent over `VNextTokenBranch` by UTF-16 offset. */
+/** O(log P) iterative fast path for single-page lookup, falling back to multi-page span descent. */
 function findTokenSpanByOffset(
   root: VNextTokenBranch,
   editStart: Utf16Offset,
   editEnd: Utf16Offset,
 ): TokenSpanHit {
   const totalPages = root.pageCount
+  const isPoint = editStart === editEnd
+
+  // Fast iterative O(log P) single-page descent (zero closure, zero combineTokenMonoids!)
+  if (totalPages > 0) {
+    let node: VNextTokenBranch | VNextTokenPage = root
+    let baseOff = 0
+    let basePage = 0
+    let multiPage = false
+    while (node.kind === 'tbranch') {
+      const kids: readonly (VNextTokenPage | VNextTokenBranch)[] = node.children
+      const len = kids.length
+      let off = baseOff
+      let page = basePage
+      let next: VNextTokenBranch | VNextTokenPage | null = null
+      for (let i = 0; i < len; i++) {
+        const c = kids[i]
+        const cEnd = off + c.summary.utf16Width
+        const cPages = c.kind === 'tpage' ? 1 : c.pageCount
+        const overlaps = isPoint
+          ? (editStart >= off && (editStart < cEnd || (page + cPages === totalPages && editStart === cEnd)))
+          : (cEnd > editStart && off < editEnd)
+        if (overlaps) {
+          if (!isPoint && editEnd > cEnd) {
+            multiPage = true
+            break
+          }
+          next = c
+          baseOff = off
+          basePage = page
+          break
+        }
+        off = cEnd
+        page += cPages
+      }
+      if (multiPage || next === null) {
+        if (!multiPage) node = root
+        break
+      }
+      node = next
+    }
+    if (!multiPage && node.kind === 'tpage') {
+      return {
+        firstPage: basePage,
+        lastPage: basePage,
+        spanStart: baseOff,
+        spanEnd: baseOff + node.summary.utf16Width,
+        oldMonoid: node.summary,
+        singlePage: node,
+      }
+    }
+  }
+
   const hit: TokenSpanHit = {
     firstPage: -1,
     lastPage: -1,
@@ -319,7 +508,6 @@ function findTokenSpanByOffset(
     oldMonoid: EMPTY_TOKEN_MONOID,
     singlePage: null,
   }
-  const isPoint = editStart === editEnd
 
   const visit = (node: VNextTokenBranch | VNextTokenPage, baseOff: number, basePage: number): void => {
     if (node.kind === 'tpage') {
@@ -369,6 +557,35 @@ function findTokenSpanByOffset(
     hit.singlePage = cur
   }
   return hit
+}
+
+/** O(log P) prefix monoid strictly before `pageIdx`. */
+function prefixMonoidBeforePage(root: VNextTokenBranch, pageIdx: number): TokenMonoid {
+  if (pageIdx <= 0 || root.pageCount === 0) return EMPTY_TOKEN_MONOID
+  let prefix = EMPTY_TOKEN_MONOID
+  let node: VNextTokenBranch | VNextTokenPage = root
+  let startPage = 0
+  while (node.kind === 'tbranch') {
+    const kids: readonly (VNextTokenPage | VNextTokenBranch)[] = node.children
+    let cur = startPage
+    let next: VNextTokenBranch | VNextTokenPage | null = null
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i]
+      const cPages = c.kind === 'tpage' ? 1 : c.pageCount
+      const cEnd = cur + cPages
+      if (cEnd <= pageIdx) {
+        prefix = combineTokenMonoids(prefix, c.summary)
+      } else {
+        next = c
+        startPage = cur
+        break
+      }
+      cur = cEnd
+    }
+    if (next === null) break
+    node = next
+  }
+  return prefix
 }
 
 /** O(log P) persistent CoW splice of page index range `[firstPage, lastPage]` in `VNextTokenBranch`. */
@@ -469,6 +686,8 @@ export interface TokenSpliceTelemetry {
   readonly pagesReused: number
   readonly contextsRecomputed: number
   readonly boundaryMonoidUnchanged: boolean
+  /** True when `boundaryMonoidUnchanged` OR prefix monoid proves zero incoming tags are affected in osu! mode. */
+  readonly osuContextIsolated?: boolean
 }
 
 export class VNextContextInterner {
@@ -580,9 +799,10 @@ export class VNextTokenIndex {
     const pages: VNextTokenPage[] = []
     const step = config.tokensPerPage
     const total = buf.count
+    const osuPairing = pairing === 'osu'
     for (let i = 0; i < total; i += step) {
       const end = i + step < total ? i + step : total
-      pages.push(VNextTokenPage.fromBuffer(buf, i, end))
+      pages.push(VNextTokenPage.fromBuffer(buf, i, end, undefined, osuPairing))
     }
     if (pages.length === 0) {
       pages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: fallbackEmptyWidth }))
@@ -635,6 +855,66 @@ export class VNextTokenIndex {
     })
   }
 
+  /** O(log P) check: does any token page overlapping `[0, offset)` contain an unclosed `[` opener? */
+  hasUnclosedBracketBeforeOffset(offset: number): boolean {
+    if (offset <= 0 || !this.root.summary.hasUnclosedBracket) return false
+    const walk = (node: VNextTokenBranch | VNextTokenPage, baseOff: number): boolean => {
+      if (!node.summary.hasUnclosedBracket) return false
+      if (node.kind === 'tpage') return baseOff < offset
+      let off = baseOff
+      for (let i = 0; i < node.children.length; i++) {
+        const c = node.children[i]
+        const cEnd = off + c.summary.utf16Width
+        if (off >= offset) break
+        if (c.summary.hasUnclosedBracket) {
+          if (cEnd <= offset) return true
+          if (walk(c, off)) return true
+        }
+        off = cEnd
+      }
+      return false
+    }
+    return walk(this.root, 0)
+  }
+
+  /**
+   * Lazily-cached O(log P) suffix character-bracket monoid query over `[offset, docEnd)`.
+   * Returns `true` iff no unmatched `]` exists anywhere in `[offset, docEnd)` (`minPref >= 0`).
+   * Zero cost on cold parse or normal edits; caches `(net, minPref)` per immutable page/branch.
+   */
+  suffixHasNoUnmatchedCloseBracket(source: SourceReader, offset: number): boolean {
+    if (offset >= source.length) return true
+    if (this.root.summary.codeOpens !== 0 || this.root.summary.codeCloses !== 0) return false
+    const summary = queryCharBracketSuffix(this.root, 0, offset, source)
+    return summary.minPref >= 0
+  }
+
+  /**
+   * Exact O(log P) osu! `outIf0` bitmask at an arbitrary UTF-16 `offset`:
+   * combines the prefix monoid of all pages strictly before `offset`'s page with
+   * the intra-page prefix `[pageStart, offset)` (at most 1 token page).
+   */
+  osuOutIf0AtOffset(source: SourceReader, offset: Utf16Offset): number {
+    if (offset <= 0 || this.root.pageCount === 0) return 0
+    const { firstPage, spanStart, singlePage } = findTokenSpanByOffset(this.root, offset, offset)
+    const prefix = prefixMonoidBeforePage(this.root, firstPage)
+    if (offset <= spanStart) return prefix.outIf0
+    if (
+      singlePage !== null &&
+      singlePage.summary.outIf0 === 0 &&
+      singlePage.summary.closesIf1 === 0 &&
+      singlePage.summary.outIf1 === ALL_FAMILIES_MASK &&
+      singlePage.summary.survives1 === ALL_FAMILIES_MASK &&
+      !singlePage.summary.hasNewline
+    ) {
+      return prefix.outIf0
+    }
+    const intra = source.slice(spanStart, offset)
+    const buf = scanVNextTokens(intra, { pairing: 'osu' })
+    const intraMonoid = summarizeTokenBuffer(buf, 0, buf.count, intra.length, true)
+    return combineTokenMonoids(prefix, intraMonoid).outIf0
+  }
+
   /**
    * Can a caller prove a local re-lex for an already-validated text edit?
    * Reject inherited raw-code context or unmatched brackets, and check that
@@ -654,7 +934,7 @@ export class VNextTokenIndex {
     if (depth !== 0) return false
     const buf = scanVNextTokens(text, { pairing: this.pairing })
     return buf.count === oldMonoid.tokenCount &&
-      tokenMonoidsEqual(summarizeTokenBuffer(buf, 0, buf.count), oldMonoid)
+      tokenMonoidsEqual(summarizeTokenBuffer(buf, 0, buf.count, undefined, this.pairing === 'osu'), oldMonoid)
   }
 
   /**
@@ -670,6 +950,7 @@ export class VNextTokenIndex {
     editEnd: Utf16Offset,
     delta: number,
     isSafeProse: boolean,
+    tokenCountDelta = 0,
   ): { index: VNextTokenIndex; telemetry: TokenSpliceTelemetry } {
     const totalPages = this.root.pageCount
     if (totalPages === 0) {
@@ -683,6 +964,7 @@ export class VNextTokenIndex {
           pagesReused: 0,
           contextsRecomputed: 0,
           boundaryMonoidUnchanged: true,
+          osuContextIsolated: true,
         },
       }
     }
@@ -692,12 +974,14 @@ export class VNextTokenIndex {
       findTokenSpanByOffset(this.root, editStart, editEnd)
 
     // Phase 7A: O(log P) differential summary update — 0 semantic tokens AND 0 physical tokens re-summarized!
-    if (isSafeProse && singlePage !== null) {
+    if (isSafeProse && singlePage !== null &&
+        singlePage.summary.tokenCount + tokenCountDelta >= 0 &&
+        singlePage.summary.tokenCount + tokenCountDelta <= this.config.tokensPerPage * 2) {
       const root = spliceTokenBranch(
         this.root,
         firstPage,
         firstPage,
-        [singlePage.withAdjustedWidth(delta)],
+        [singlePage.withAdjustedWidth(delta, tokenCountDelta)],
         this.config.branchFactor,
       )
       return {
@@ -709,28 +993,99 @@ export class VNextTokenIndex {
           pagesReused: totalPages - 1,
           contextsRecomputed: 0,
           boundaryMonoidUnchanged: true,
+          osuContextIsolated: true,
         },
       }
     }
 
-    // Local re-lex of overlapping pages ONLY (using native SoA VNextLexer)
-    const sliceText = newSource.slice(spanStart, spanEnd + delta)
-    const buf = scanVNextTokens(sliceText, { pairing: this.pairing })
-    const replacementPages: VNextTokenPage[] = []
-    let newMonoid = EMPTY_TOKEN_MONOID
+    // Clean-boundary append fast path at page end (e.g. consecutive EOF pastes):
+    // Lex ONLY the newly inserted tail instead of re-lexing up to 1,024 untouched tokens!
+    let buf: VNextTokenBuffer
+    let replacementPages: VNextTokenPage[]
+    let newMonoid: TokenMonoid
+    const canAppendAtPageEnd =
+      singlePage !== null &&
+      editStart === spanEnd &&
+      editEnd === spanEnd &&
+      delta > 0 &&
+      !singlePage.summary.hasUnclosedBracket &&
+      singlePage.summary.codeOpens === singlePage.summary.codeCloses &&
+      singlePage.summary.imagemapOpens === singlePage.summary.imagemapCloses &&
+      spanEnd > 0 &&
+      (() => {
+        const prevLast = newSource.charCodeAt(spanEnd - 1)
+        const insFirst = newSource.charCodeAt(spanEnd)
+        const prevBreak = prevLast === 10 || prevLast === 13
+        const insBreak = insFirst === 10 || insFirst === 13
+        if (prevBreak && insBreak) return false
+        return (prevBreak || prevLast === 93) && (insBreak || insFirst === 91)
+      })()
+
     const step = this.config.tokensPerPage
+    const osuPairing = this.pairing === 'osu'
+    if (canAppendAtPageEnd) {
+      const insertedText = newSource.slice(spanEnd, spanEnd + delta)
+      buf = scanVNextTokens(insertedText, { pairing: this.pairing })
+      const total = buf.count
+      replacementPages = []
+      let pastedMonoid = EMPTY_TOKEN_MONOID
+      if (singlePage.summary.tokenCount + total <= step) {
+        pastedMonoid = summarizeTokenBuffer(buf, 0, total, insertedText.length, osuPairing)
+        newMonoid = combineTokenMonoids(oldMonoid, pastedMonoid)
+        replacementPages.push(new VNextTokenPage(newMonoid))
+      } else {
+        replacementPages.push(singlePage)
+        for (let i = 0; i < total; i += step) {
+          const end = i + step < total ? i + step : total
+          const page = VNextTokenPage.fromBuffer(buf, i, end, undefined, osuPairing)
+          replacementPages.push(page)
+          pastedMonoid = combineTokenMonoids(pastedMonoid, page.summary)
+        }
+        newMonoid = combineTokenMonoids(oldMonoid, pastedMonoid)
+      }
+    } else {
+      // Local re-lex of overlapping pages ONLY (using native SoA VNextLexer)
+      const sliceText = newSource.slice(spanStart, spanEnd + delta)
+      buf = scanVNextTokens(sliceText, { pairing: this.pairing })
+      replacementPages = []
+      newMonoid = EMPTY_TOKEN_MONOID
+      const total = buf.count
+      for (let i = 0; i < total; i += step) {
+        const end = i + step < total ? i + step : total
+        const page = VNextTokenPage.fromBuffer(buf, i, end, undefined, osuPairing)
+        replacementPages.push(page)
+        newMonoid = combineTokenMonoids(newMonoid, page.summary)
+      }
+      if (replacementPages.length === 0) {
+        replacementPages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: sliceText.length }))
+      }
+    }
     const total = buf.count
-    for (let i = 0; i < total; i += step) {
-      const end = i + step < total ? i + step : total
-      const page = VNextTokenPage.fromBuffer(buf, i, end)
-      replacementPages.push(page)
-      newMonoid = combineTokenMonoids(newMonoid, page.summary)
-    }
-    if (replacementPages.length === 0) {
-      replacementPages.push(new VNextTokenPage({ ...EMPTY_TOKEN_MONOID, utf16Width: sliceText.length }))
-    }
 
     const boundaryMonoidUnchanged = tokenMonoidsEqual(oldMonoid, newMonoid)
+    let osuContextIsolated = boundaryMonoidUnchanged
+    if (!osuContextIsolated && this.pairing === 'osu' &&
+        oldMonoid.bracketNet === newMonoid.bracketNet &&
+        oldMonoid.bracketMinPrefix === newMonoid.bracketMinPrefix &&
+        oldMonoid.quoteOpens === newMonoid.quoteOpens &&
+        oldMonoid.quoteCloses === newMonoid.quoteCloses &&
+        oldMonoid.listOpens === newMonoid.listOpens &&
+        oldMonoid.listCloses === newMonoid.listCloses &&
+        oldMonoid.codeOpens === newMonoid.codeOpens &&
+        oldMonoid.codeCloses === newMonoid.codeCloses &&
+        oldMonoid.imagemapOpens === newMonoid.imagemapOpens &&
+        oldMonoid.imagemapCloses === newMonoid.imagemapCloses &&
+        oldMonoid.outIf0 === newMonoid.outIf0) {
+      const prefix = prefixMonoidBeforePage(this.root, firstPage)
+      const diffOn1 = (oldMonoid.outIf1 ^ newMonoid.outIf1) |
+        (oldMonoid.closesIf1 ^ newMonoid.closesIf1) |
+        (oldMonoid.survives1 ^ newMonoid.survives1)
+      if ((prefix.outIf0 & diffOn1) === 0 &&
+          (oldMonoid.hasNewline === newMonoid.hasNewline || (prefix.outIf0 & NON_DOTALL_MASK) === 0)) {
+        osuContextIsolated = true
+      }
+    }
+
     const root = spliceTokenBranch(this.root, firstPage, lastPage, replacementPages, this.config.branchFactor)
     return {
       index: VNextTokenIndex.fromRoot(root, this.pairing, this.config),
@@ -741,6 +1096,7 @@ export class VNextTokenIndex {
         pagesReused: totalPages - (lastPage - firstPage + 1),
         contextsRecomputed: boundaryMonoidUnchanged ? 1 : root.pageCount,
         boundaryMonoidUnchanged,
+        osuContextIsolated,
       },
     }
   }

@@ -1,10 +1,10 @@
 import type { OccurrenceId, RevisionDelta, SourceSnapshot, Utf16Span } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { findByOccurrenceId } from './SyntaxCursor'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk, VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk, type VNextSyntaxSnapshot } from './SyntaxSnapshot'
 import type { VNextDiagnostic } from './VNextDiagnostics'
 import { hasPhysicalCloser } from './SourceSnapshot'
-import { VNEXT_FLAG_NON_CANONICAL_EXPORT } from './VNextParser'
+import { VNEXT_EXT_HAS_UNBALANCED } from './VNextParser'
 
 export const CLOSING_NAME_RE = /^\[\/([a-z0-9_-]+)\]$/i
 const OPENING_NAME_RE = /^\[([a-z0-9_-]+)/i
@@ -292,21 +292,32 @@ export class TagBalanceIndex {
     const index = new TagBalanceIndex()
     const { kinds } = syntax
     const visit = (item: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk, base: number): void => {
-      // The parser marks both unclosed frames and discarded closers as noncanonical.
-      if ((item.flagsMask & VNEXT_FLAG_NON_CANONICAL_EXPORT) === 0) return
+      // Exact O(1) monoidal prune: skip entire subtrees with zero unclosed frames or discarded closers!
+      if ((item.extFlagsMask & VNEXT_EXT_HAS_UNBALANCED) === 0) return
       if (window && (base >= window.end || base + item.utf16Width <= window.start)) return
       if (item.kind === 'chunk') {
-        for (let slot = 0; slot < item.rowCount;) {
-          const kind = kinds[item.kindId(slot)]
-          const leading = item.leading(slot)
-          const trailing = item.trailing(slot)
-          const start = base + item.startDelta(slot)
+        const cols = readChunkColumnsInternal(item)
+        const kindIds = cols.kindIds
+        const leadingArr = cols.leading
+        const trailingArr = cols.trailing
+        const startDelta = cols.startDelta
+        const widthArr = cols.width
+        const subtreeSize = cols.subtreeSize
+        const occIds = cols.occIds
+        const occMin = item.occMin
+        const occContig = item.occContiguous
+        const n = item.rowCount
+        for (let slot = 0; slot < n;) {
+          const kind = kinds[kindIds[slot]]
+          const leading = leadingArr[slot]
+          const trailing = trailingArr[slot]
+          const start = base + startDelta[slot]
           if ((!window || (start >= window.start && start < window.end)) &&
               (kind === 'discarded_tag' || (leading > 0 && trailing === 0))) {
-            index.record(source, kind, item.occurrenceId(slot), start,
-              item.width(slot), leading, trailing)
+            const occId = (occContig || occIds === null ? occMin + slot : occIds[slot]) as OccurrenceId
+            index.record(source, kind, occId, start, widthArr[slot], leading, trailing)
           }
-          slot += kind === 'code' || kind === 'inline_code' ? item.subtreeSize(slot) : 1
+          slot += kind === 'code' || kind === 'inline_code' ? subtreeSize[slot] : 1
         }
       } else if (item.kind === 'container') {
         if (!window || base >= window.start) {

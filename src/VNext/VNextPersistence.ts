@@ -845,7 +845,7 @@ function encodeTokenPagesV2(tokenIndex: VNextTokenIndex): Uint8Array {
     w.varint(s.outIf1)
     w.varint(s.closesIf1)
     w.varint(s.survives1)
-    w.u8(s.hasNewline ? 1 : 0)
+    w.u8((s.hasNewline ? 1 : 0) | (s.hasUnclosedBracket ? 2 : 0))
   }
   const raw = w.finish()
   const comp = raw.byteLength >= 48 ? lz4CompressBlock(raw, raw.byteLength - 4) : null
@@ -883,24 +883,42 @@ function decodeTokenPagesV2(
   const count = r.varint()
   const pages: VNextTokenPage[] = new Array(count)
   for (let i = 0; i < count; i++) {
+    const utf16Width = r.varint()
+    const tokenCount = r.varint()
+    const bracketNet = r.zigzag()
+    const bracketMinPrefix = r.zigzag()
+    const quoteOpens = r.varint()
+    const quoteCloses = r.varint()
+    const listOpens = r.varint()
+    const listCloses = r.varint()
+    const codeOpens = r.varint()
+    const codeCloses = r.varint()
+    const imagemapOpens = r.varint()
+    const imagemapCloses = r.varint()
+    const outIf0 = r.varint()
+    const outIf1 = r.varint()
+    const closesIf1 = r.varint()
+    const survives1 = r.varint()
+    const flagsByte = r.u8()
     const summary: TokenMonoid = {
-      utf16Width: r.varint(),
-      tokenCount: r.varint(),
-      bracketNet: r.zigzag(),
-      bracketMinPrefix: r.zigzag(),
-      quoteOpens: r.varint(),
-      quoteCloses: r.varint(),
-      listOpens: r.varint(),
-      listCloses: r.varint(),
-      codeOpens: r.varint(),
-      codeCloses: r.varint(),
-      imagemapOpens: r.varint(),
-      imagemapCloses: r.varint(),
-      outIf0: r.varint(),
-      outIf1: r.varint(),
-      closesIf1: r.varint(),
-      survives1: r.varint(),
-      hasNewline: r.u8() === 1,
+      utf16Width,
+      tokenCount,
+      bracketNet,
+      bracketMinPrefix,
+      quoteOpens,
+      quoteCloses,
+      listOpens,
+      listCloses,
+      codeOpens,
+      codeCloses,
+      imagemapOpens,
+      imagemapCloses,
+      outIf0,
+      outIf1,
+      closesIf1,
+      survives1,
+      hasNewline: (flagsByte & 1) !== 0,
+      hasUnclosedBracket: (flagsByte & 2) !== 0,
     }
     pages[i] = new VNextTokenPage(summary)
   }

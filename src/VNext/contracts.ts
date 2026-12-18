@@ -80,19 +80,22 @@ export class BoundedIdAllocator<T extends number> {
   }
 
   allocateRange(count: number): { readonly start: T; readonly end: T } {
+    const start = this.allocateRangeStart(count)
+    return { start, end: (start + count - 1) as T }
+  }
+
+  /** Zero-allocation monotonic range reservation; returns the first allocated ID (end is `start + count - 1`). */
+  allocateRangeStart(count: number): T {
     if (!Number.isInteger(count) || count < 0) {
       throw new RangeError(`Invalid allocation range count: ${count}`)
     }
-    if (count === 0) {
-      return { start: this.nextValue as T, end: (this.nextValue - 1) as T }
-    }
+    if (count === 0) return this.nextValue as T
     if (this.nextValue + count - 1 > this.limit) {
       throw new IdentifierExhaustionError(this.domain, this.limit)
     }
     const start = this.nextValue as T
-    const end = (this.nextValue + count - 1) as T
     this.nextValue += count
-    return { start, end }
+    return start
   }
 }
 
@@ -162,6 +165,7 @@ export interface SyntaxChunkView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occContiguous: boolean
@@ -191,6 +195,7 @@ export interface ChildBranchView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occDisjoint: boolean
@@ -211,6 +216,7 @@ export interface ContainerNodeView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occDisjoint: boolean

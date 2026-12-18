@@ -26,7 +26,36 @@ import {
   type VNextLayoutConfig,
 } from './contracts'
 import type { SourceReader } from '../Source/EditedText'
-import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_KIND_TEXT } from './VNextParser'
+import {
+  VNEXT_BUILTIN_KIND_NAMES,
+  VNEXT_EXT_ALL_MASK,
+  VNEXT_EXT_HAS_BOX_MISSING_EQ,
+  VNEXT_EXT_HAS_DEPRECATED,
+  VNEXT_EXT_HAS_EMPTY_TAG,
+  VNEXT_EXT_HAS_RICH_TITLE,
+  VNEXT_EXT_HAS_SYNTHETIC,
+  VNEXT_EXT_HAS_UNBALANCED,
+  VNEXT_FLAG_HAS_MULTILINE_BLOCK,
+  VNEXT_FLAG_HAS_NEWLINE,
+  VNEXT_FLAG_HAS_SAME_NAME_NEST,
+  VNEXT_KIND_BOX,
+  VNEXT_KIND_COLOR,
+  VNEXT_KIND_DOCUMENT,
+  VNEXT_KIND_EMPTY_CHECK,
+  VNEXT_KIND_EMPTY_LINE,
+  VNEXT_KIND_EXT_FLAG,
+  VNEXT_KIND_IS_COUNTED_BLOCK,
+  VNEXT_KIND_IS_LANDMARK,
+  VNEXT_KIND_NO_CLOSE_REQUIRED,
+  VNEXT_KIND_PARAGRAPH,
+  VNEXT_KIND_SAME_NAME_FLAG,
+  VNEXT_KIND_SPACING,
+  VNEXT_KIND_SPOILERBOX,
+  VNEXT_KIND_STRIKETHROUGH,
+  VNEXT_KIND_TEXT,
+  isVNextCountedBlockKind,
+  isVNextLandmarkKind,
+} from './VNextParser'
 
 const U32_BYTES = Uint32Array.BYTES_PER_ELEMENT
 
@@ -46,18 +75,28 @@ export const LEGACY_U32_CHUNK_LAYOUT: CompactChunkLayout = {
   flagsStride: 4,
 }
 
+const INTERNED_LAYOUTS: CompactChunkLayout[] = []
+for (const offsetStride of [2, 4] as const) {
+  for (const ltStride of [1, 2, 4] as const) {
+    for (const rowStride of [1, 2, 4] as const) {
+      for (const flagsStride of [0, 1, 2, 4] as const) {
+        INTERNED_LAYOUTS.push(Object.freeze({ offsetStride, ltStride, rowStride, flagsStride }))
+      }
+    }
+  }
+}
+
 export function computeCompactChunkLayout(
   rowCount: number,
   utf16Width: number,
   maxLeadingTrailing: number,
   flagsMask: number,
 ): CompactChunkLayout {
-  return {
-    offsetStride: utf16Width <= 0xffff ? 2 : 4,
-    ltStride: maxLeadingTrailing <= 0xff ? 1 : maxLeadingTrailing <= 0xffff ? 2 : 4,
-    rowStride: rowCount <= 0xff ? 1 : rowCount <= 0xffff ? 2 : 4,
-    flagsStride: flagsMask === 0 ? 0 : flagsMask <= 0xff ? 1 : flagsMask <= 0xffff ? 2 : 4,
-  }
+  const oi = utf16Width <= 0xffff ? 0 : 1
+  const li = maxLeadingTrailing <= 0xff ? 0 : maxLeadingTrailing <= 0xffff ? 1 : 2
+  const ri = rowCount <= 0xff ? 0 : rowCount <= 0xffff ? 1 : 2
+  const fi = flagsMask === 0 ? 0 : flagsMask <= 0xff ? 1 : flagsMask <= 0xffff ? 2 : 3
+  return INTERNED_LAYOUTS[((oi * 3 + li) * 3 + ri) * 4 + fi]
 }
 
 function alignOffset(offset: number, stride: number): number {
@@ -70,11 +109,7 @@ function createUintView(buffer: ArrayBuffer, byteOffset: number, len: number, st
   return new Uint32Array(buffer, byteOffset, len)
 }
 
-export function bindCompactChunkColumns(
-  buffer: ArrayBuffer,
-  n: number,
-  layout: CompactChunkLayout,
-): {
+export interface BoundCompactChunkColumns {
   readonly startDelta: UintArray
   readonly width: UintArray
   readonly leading: UintArray
@@ -82,7 +117,82 @@ export function bindCompactChunkColumns(
   readonly subtreeSize: UintArray
   readonly parentDelta: UintArray
   readonly flags: UintArray | null
-} {
+}
+
+/** Package-internal zero-overhead snapshot of a hydrated chunk's columnar views. */
+export interface InternalChunkColumns extends BoundCompactChunkColumns {
+  readonly kindIds: Uint8Array | Uint16Array
+  readonly rootSlots: UintArray
+  readonly occIds: Uint32Array | null
+  readonly attrTexts: ReadonlyMap<number, string> | null
+  readonly syntheticTexts: ReadonlyMap<number, string> | null
+  readonly titleSubtrees: ReadonlyMap<number, VNextSyntaxSnapshot> | null
+}
+
+const INTERNAL_CHUNK_COLS_SYM = Symbol('vnext.chunkColumns')
+
+/** Package-internal helper: hydrates `chunk` once and returns its direct typed views. */
+export function readChunkColumnsInternal(chunk: VNextSyntaxChunk): InternalChunkColumns {
+  return chunk[INTERNAL_CHUNK_COLS_SYM]()
+}
+
+function hasUnsafeProseSyntaxChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 91 || c === 93 || c === 10 || c === 13 || c === 64 || c === 92 || c === 60 || c === 62) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasRiskyLeafMarker(slice: string): boolean {
+  const len = slice.length
+  for (let i = 0; i < len; i++) {
+    const c = slice.charCodeAt(i)
+    if (c === 64 || c === 91 || c === 93) return true // @ [ ]
+    if (c === 58 && i + 2 < len && slice.charCodeAt(i + 1) === 47 && slice.charCodeAt(i + 2) === 47) return true // ://
+    if ((c === 119 || c === 87) && i + 3 < len) {
+      const c1 = slice.charCodeAt(i + 1)
+      const c2 = slice.charCodeAt(i + 2)
+      if ((c1 === 119 || c1 === 87) && (c2 === 119 || c2 === 87) && slice.charCodeAt(i + 3) === 46) return true // www.
+    }
+  }
+  return false
+}
+
+function defaultContainerSelfExtFlags(
+  kindId: number,
+  leading: number,
+  trailing: number,
+  bodyWidth: number,
+  hasSynthetic: boolean,
+  hasRichTitle: boolean,
+): number {
+  const isBuiltin = kindId < VNEXT_BUILTIN_KIND_NAMES.length
+  let ext = isBuiltin ? VNEXT_KIND_EXT_FLAG[kindId] : 0
+  if (leading > 0 && trailing === 0 && (!isBuiltin || VNEXT_KIND_NO_CLOSE_REQUIRED[kindId] === 0)) {
+    ext |= VNEXT_EXT_HAS_UNBALANCED
+  }
+  if (isBuiltin && VNEXT_KIND_EMPTY_CHECK[kindId] === 1 && leading > 0 && bodyWidth === 0) {
+    ext |= VNEXT_EXT_HAS_EMPTY_TAG
+  }
+  if (hasSynthetic) ext |= VNEXT_EXT_HAS_SYNTHETIC
+  if (hasRichTitle) ext |= VNEXT_EXT_HAS_RICH_TITLE
+  if (leading >= 8 && (kindId === VNEXT_KIND_COLOR || kindId === VNEXT_KIND_STRIKETHROUGH)) {
+    ext |= VNEXT_EXT_HAS_DEPRECATED
+  }
+  if ((kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_SPOILERBOX) && leading > 0) {
+    ext |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+  }
+  return ext
+}
+
+export function bindCompactChunkColumns(
+  buffer: ArrayBuffer,
+  n: number,
+  layout: CompactChunkLayout,
+): BoundCompactChunkColumns {
   let off = 0
   const startDelta = createUintView(buffer, off, n, layout.offsetStride)
   off += n * layout.offsetStride
@@ -134,8 +244,52 @@ export function allocateCompactChunkColumns(
   readonly parentDelta: UintArray
   readonly flags: UintArray | null
 } {
+  const os = layout.offsetStride
+  const ls = layout.ltStride
+  const rs = layout.rowStride
+  const fs = layout.flagsStride
+  // Hot 99% monomorphic path: U16 offsets, U8 lt/row, U32 flags (zero spread, zero helper calls)
+  if (os === 2 && ls === 1 && rs === 1 && fs === 4) {
+    const offWidth = n << 1
+    const offLead = n << 2
+    const offTrail = offLead + n
+    const offSub = offTrail + n
+    const offPar = offSub + n
+    const offFlags = (offPar + n + 3) & ~3
+    const buffer = new ArrayBuffer(offFlags + (n << 2))
+    return {
+      buffer,
+      startDelta: new Uint16Array(buffer, 0, n),
+      width: new Uint16Array(buffer, offWidth, n),
+      leading: new Uint8Array(buffer, offLead, n),
+      trailing: new Uint8Array(buffer, offTrail, n),
+      subtreeSize: new Uint8Array(buffer, offSub, n),
+      parentDelta: new Uint8Array(buffer, offPar, n),
+      flags: new Uint32Array(buffer, offFlags, n),
+    }
+  }
   const buffer = new ArrayBuffer(compactChunkBufferByteLength(n, layout))
-  return { buffer, ...bindCompactChunkColumns(buffer, n, layout) }
+  let off = 0
+  const startDelta = createUintView(buffer, off, n, os)
+  off += n * os
+  const width = createUintView(buffer, off, n, os)
+  off += n * os
+  off = alignOffset(off, ls)
+  const leading = createUintView(buffer, off, n, ls)
+  off += n * ls
+  const trailing = createUintView(buffer, off, n, ls)
+  off += n * ls
+  off = alignOffset(off, rs)
+  const subtreeSize = createUintView(buffer, off, n, rs)
+  off += n * rs
+  const parentDelta = createUintView(buffer, off, n, rs)
+  off += n * rs
+  let flags: UintArray | null = null
+  if (fs !== 0) {
+    off = alignOffset(off, fs)
+    flags = createUintView(buffer, off, n, fs)
+  }
+  return { buffer, startDelta, width, leading, trailing, subtreeSize, parentDelta, flags }
 }
 
 export function allocateCompactUintArray(len: number, maxValue: number): UintArray {
@@ -216,6 +370,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occContiguous: boolean
@@ -236,6 +391,9 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
   #attrTexts: ReadonlyMap<number, string> | null
   #syntheticTexts: ReadonlyMap<number, string> | null
   #titleSubtrees: ReadonlyMap<number, VNextSyntaxSnapshot> | null
+  #cachedCols: InternalChunkColumns | null = null
+  /** @internal Fast direct slot for raw `VNextSearch` chunk data (zero WeakMap ephemeron overhead). */
+  _searchCache: unknown = null
   #loader: (() => HydratedChunkColumns) | null
   #lazyPool: LazyChunkPool | null
   #lazyPoolIdx: number
@@ -249,11 +407,13 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     blockCount: number
     landmarkCount: number
     flagsMask: number
+    extFlagsMask?: number
     occMin: OccurrenceId
     occMax: OccurrenceId
     occContiguous: boolean
     buffer?: ArrayBuffer
     layout?: CompactChunkLayout
+    boundCols?: BoundCompactChunkColumns
     kindIds?: Uint8Array | Uint16Array
     occIds?: Uint32Array | null
     rootSlots?: UintArray
@@ -273,6 +433,14 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     this.blockCount = params.blockCount
     this.landmarkCount = params.landmarkCount
     this.flagsMask = params.flagsMask
+    let ext = params.extFlagsMask ?? VNEXT_EXT_ALL_MASK
+    if (params.syntheticTexts && params.syntheticTexts.size > 0) ext |= VNEXT_EXT_HAS_SYNTHETIC
+    if (params.titleSubtrees && params.titleSubtrees.size > 0) ext |= VNEXT_EXT_HAS_RICH_TITLE
+    if (params.lazyAuxCounts) {
+      if (params.lazyAuxCounts.syn > 0) ext |= VNEXT_EXT_HAS_SYNTHETIC
+      if (params.lazyAuxCounts.title > 0) ext |= VNEXT_EXT_HAS_RICH_TITLE
+    }
+    this.extFlagsMask = ext
     this.occMin = params.occMin
     this.occMax = params.occMax
     this.occContiguous = params.occContiguous
@@ -310,7 +478,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     const layout = params.layout ?? LEGACY_U32_CHUNK_LAYOUT
     this.#buffer = buffer
     this.#layout = layout
-    const cols = bindCompactChunkColumns(buffer, params.rowCount, layout)
+    const cols = params.boundCols ?? bindCompactChunkColumns(buffer, params.rowCount, layout)
     this.#startDelta = cols.startDelta
     this.#width = cols.width
     this.#leading = cols.leading
@@ -324,6 +492,30 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     this.#attrTexts = params.attrTexts && params.attrTexts.size > 0 ? params.attrTexts : null
     this.#syntheticTexts = params.syntheticTexts && params.syntheticTexts.size > 0 ? params.syntheticTexts : null
     this.#titleSubtrees = params.titleSubtrees && params.titleSubtrees.size > 0 ? params.titleSubtrees : null
+  }
+
+  [INTERNAL_CHUNK_COLS_SYM](): InternalChunkColumns {
+    if (this.#buffer === null) this.#hydrate()
+    let c = this.#cachedCols
+    if (c === null) {
+      c = {
+        startDelta: this.#startDelta!,
+        width: this.#width!,
+        leading: this.#leading!,
+        trailing: this.#trailing!,
+        subtreeSize: this.#subtreeSize!,
+        parentDelta: this.#parentDelta!,
+        flags: this.#flags,
+        kindIds: this.#kindIds!,
+        rootSlots: this.#rootSlots!,
+        occIds: this.#occIds,
+        attrTexts: this.#attrTexts,
+        syntheticTexts: this.#syntheticTexts,
+        titleSubtrees: this.#titleSubtrees,
+      }
+      this.#cachedCols = c
+    }
+    return c
   }
 
   #hydrate(): void {
@@ -384,6 +576,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     this.#attrTexts = null
     this.#syntheticTexts = null
     this.#titleSubtrees = null
+    this.#cachedCols = null
     return freed
   }
 
@@ -536,12 +729,14 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       blockCount: this.blockCount,
       landmarkCount: this.landmarkCount,
       flagsMask: this.flagsMask,
+      extFlagsMask: this.extFlagsMask,
       occMin: previous.occMin,
       occMax: previous.occMax,
       occContiguous: previous.occContiguous,
       occIds: previous.#occIds,
       buffer: this.#buffer!,
       layout: this.#layout,
+      boundCols: this[INTERNAL_CHUNK_COLS_SYM](),
       kindIds: this.#kindIds!,
       rootSlots: this.#rootSlots!,
       attrTexts: this.#attrTexts,
@@ -562,7 +757,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     probeStart = localStart,
   ): VNextSyntaxChunk | null {
     if (this.rowCount === 0) return null
-    if (SYNTAX_CHAR_RE.test(insertText)) return null
+    if (hasUnsafeProseSyntaxChar(insertText)) return null
     if (this.#buffer === null) this.#hydrate()
 
     const startDelta = this.#startDelta!
@@ -600,12 +795,13 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     const at = chunkBaseOffset + localStart
     const from = checked ? Math.max(absLeafStart, at - 3) : absLeafStart
     const to = checked ? Math.min(absLeafEnd, at + insertText.length + 3) : absLeafEnd
-    if (RISKY_LEAF_RE.test(newSource.slice(from, to))) return null
+    if (hasRiskyLeafMarker(newSource.slice(from, to))) return null
 
     const n = this.rowCount
     const nextUtf16Width = this.utf16Width + delta
     let nextBuf: ArrayBuffer
     let nextLayout: CompactChunkLayout = this.#layout
+    let boundCols: BoundCompactChunkColumns
     let nextStart: UintArray
     let nextWidth: UintArray
 
@@ -614,6 +810,7 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       nextLayout = { ...nextLayout, offsetStride: 4 }
       const alloc = allocateCompactChunkColumns(n, nextLayout)
       nextBuf = alloc.buffer
+      boundCols = alloc
       nextStart = alloc.startDelta
       nextWidth = alloc.width
       nextStart.set(startDelta)
@@ -625,8 +822,9 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       if (alloc.flags && this.#flags) alloc.flags.set(this.#flags)
     } else {
       nextBuf = this.#buffer!.slice(0)
-      nextStart = createUintView(nextBuf, 0, n, nextLayout.offsetStride)
-      nextWidth = createUintView(nextBuf, n * nextLayout.offsetStride, n, nextLayout.offsetStride)
+      boundCols = bindCompactChunkColumns(nextBuf, n, nextLayout)
+      nextStart = boundCols.startDelta
+      nextWidth = boundCols.width
     }
 
     nextWidth[slot] += delta
@@ -644,11 +842,13 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       blockCount: this.blockCount,
       landmarkCount: this.landmarkCount,
       flagsMask: this.flagsMask,
+      extFlagsMask: this.extFlagsMask,
       occMin: this.occMin,
       occMax: this.occMax,
       occContiguous: this.occContiguous,
       buffer: nextBuf,
       layout: nextLayout,
+      boundCols,
       kindIds,
       occIds: this.#occIds,
       rootSlots: this.#rootSlots!,
@@ -658,6 +858,258 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     })
     patched.#checkedProseSlot = slot
     return patched
+  }
+
+  /**
+   * Immutable zero-lex, zero-parse CoW fast-path for single `'\n'` (Enter) insertions
+   * inside a safe interior text leaf or immediately after an existing `spacing`/`empty_line`
+   * within a non-paragraph, non-document container (e.g. `[box]`, `[quote]`, `[color]`, `[b]`).
+   * Preserves 100% of untouched OccurrenceIds and automatically performs a balanced 50/50 split
+   * when adding 1-2 rows would exceed `chunkCapacity`.
+   */
+  tryPatchNewlineInTextLeaf(
+    localPos: Utf16Offset,
+    newSource: SourceReader,
+    chunkBaseOffset: Utf16Offset,
+    kinds: readonly string[],
+    chunkCapacity: number,
+    occAlloc: BoundedIdAllocator<OccurrenceId>,
+  ): { readonly chunks: readonly VNextSyntaxChunk[]; readonly tokenCountDelta: number } | null {
+    if (this.rowCount === 0 || localPos <= 0 || localPos >= this.utf16Width) return null
+    if (this.#buffer === null) this.#hydrate()
+    // Keep sparse maps simple: fall back to local splice if this chunk has sparse aux maps.
+    if (this.#attrTexts !== null || this.#syntheticTexts !== null || this.#titleSubtrees !== null) return null
+
+    const startDelta = this.#startDelta!
+    const width = this.#width!
+    const leading = this.#leading!
+    const trailing = this.#trailing!
+    const subtreeSize = this.#subtreeSize!
+    const parentDelta = this.#parentDelta!
+    const kindIds = this.#kindIds!
+    const oldFlags = this.#flags
+
+    const slot = this.findSlotAtLocalOffset(localPos)
+    if (slot < 0 || parentDelta[slot] === 0) return null
+
+    const parentSlot = slot - parentDelta[slot]
+    // Verify all ancestors up to chunk root are safe (never paragraph, document, or unsafe prose ancestors).
+    let anc = slot
+    let rootSlot = slot
+    while (parentDelta[anc] > 0) {
+      anc -= parentDelta[anc]
+      rootSlot = anc
+      const ak = kindIds[anc]
+      if (ak === VNEXT_KIND_PARAGRAPH || ak === VNEXT_KIND_DOCUMENT) return null
+      const akName = kinds[ak]
+      if (akName === 'heading' || akName === 'list' || akName === 'ordered_list' || akName === 'list_item') return null
+      if (ak < UNSAFE_PROSE_KIND_TABLE.length ? UNSAFE_PROSE_KIND_TABLE[ak] === 1 : UNSAFE_PROSE_ANCESTORS.has(akName)) {
+        return null
+      }
+    }
+
+    const absPos = chunkBaseOffset + localPos
+    const prevCh = newSource.charCodeAt(absPos - 1)
+    const nextCh = newSource.charCodeAt(absPos + 1)
+    if (prevCh === 13 || nextCh === 13) return null // avoid CRLF merging
+
+    const slotStart = startDelta[slot]
+    const slotWidth = width[slot]
+    let mode: 1 | 2 = 1 // 1 = split text leaf (+2 rows), 2 = insert empty_line after spacing/empty_line (+1 row)
+    if (
+      subtreeSize[slot] === 1 &&
+      kindIds[slot] === VNEXT_KIND_TEXT &&
+      localPos > slotStart &&
+      localPos < slotStart + slotWidth
+    ) {
+      if (prevCh === 10 || nextCh === 10) return null
+      if (oldFlags !== null && oldFlags[slot] !== 0) return null
+      const absLeafStart = chunkBaseOffset + slotStart
+      if (hasRiskyLeafMarker(newSource.slice(absLeafStart, absLeafStart + slotWidth + 1))) return null
+      mode = 1
+    } else if (
+      localPos === slotStart &&
+      slot > 0 &&
+      prevCh === 10 &&
+      subtreeSize[slot - 1] === 1 &&
+      parentDelta[slot - 1] > 0 &&
+      (slot - 1) - parentDelta[slot - 1] === parentSlot &&
+      (kindIds[slot - 1] === VNEXT_KIND_SPACING || kindIds[slot - 1] === VNEXT_KIND_EMPTY_LINE)
+    ) {
+      mode = 2
+    } else {
+      return null
+    }
+
+    const addedRows = mode === 1 ? 2 : 1
+    const n = this.rowCount
+
+    // If inserting would overflow chunkCapacity, perform a clean balanced 50/50 split on roots first!
+    if (n + addedRows > chunkCapacity) {
+      if (this.rootCount <= 1) return null
+      const rootSlots = this.#rootSlots!
+      const midRoot = this.rootCount >> 1
+      const isBlockFn = (id: number) => id < VNEXT_BUILTIN_KIND_NAMES.length
+        ? VNEXT_KIND_IS_COUNTED_BLOCK[id] === 1 : isVNextCountedBlockKind(kinds[id]) > 0
+      const isLandmarkFn = (id: number) => id < VNEXT_BUILTIN_KIND_NAMES.length
+        ? VNEXT_KIND_IS_LANDMARK[id] === 1 : isVNextLandmarkKind(kinds[id]) > 0
+      const left = this.sliceRoots(0, midRoot, isBlockFn, isLandmarkFn)
+      const right = this.sliceRoots(midRoot, this.rootCount, isBlockFn, isLandmarkFn)
+      if (localPos < left.utf16Width) {
+        const res = left.tryPatchNewlineInTextLeaf(localPos, newSource, chunkBaseOffset, kinds, chunkCapacity, occAlloc)
+        if (!res) return null
+        return { chunks: [...res.chunks, right], tokenCountDelta: res.tokenCountDelta }
+      } else {
+        const res = right.tryPatchNewlineInTextLeaf(
+          localPos - left.utf16Width, newSource, chunkBaseOffset + left.utf16Width, kinds, chunkCapacity, occAlloc,
+        )
+        if (!res) return null
+        return { chunks: [left, ...res.chunks], tokenCountDelta: res.tokenCountDelta }
+      }
+    }
+
+    const nextN = n + addedRows
+    const nextUtf16Width = this.utf16Width + 1
+    let nextFlagsMask = this.flagsMask | VNEXT_FLAG_HAS_NEWLINE
+    // Check if any ancestor is a counted block -> sets VNEXT_FLAG_HAS_MULTILINE_BLOCK
+    let ancCheck = slot
+    while (parentDelta[ancCheck] > 0) {
+      ancCheck -= parentDelta[ancCheck]
+      const ak = kindIds[ancCheck]
+      if (ak < VNEXT_BUILTIN_KIND_NAMES.length ? VNEXT_KIND_IS_COUNTED_BLOCK[ak] === 1 : isVNextCountedBlockKind(kinds[ak]) > 0) {
+        nextFlagsMask |= VNEXT_FLAG_HAS_MULTILINE_BLOCK
+      }
+    }
+
+    const maxLT = this.#layout.ltStride === 1 ? 0xff : this.#layout.ltStride === 2 ? 0xffff : 0x10000
+    const nextLayout = computeCompactChunkLayout(nextN, nextUtf16Width, maxLT, nextFlagsMask)
+    const alloc = allocateCompactChunkColumns(nextN, nextLayout)
+    const { buffer: nextBuf, startDelta: nStart, width: nWidth, leading: nLead, trailing: nTrail, subtreeSize: nSub, parentDelta: nPar, flags: nFlags } = alloc
+    const nKinds = kindIds instanceof Uint8Array ? new Uint8Array(nextN) : new Uint16Array(nextN)
+    const nOcc = new Uint32Array(nextN)
+    const oldOccIds = this.#occIds
+    const oldOccMin = this.occMin
+
+    const insPos = mode === 1 ? slot + 1 : slot
+    // 1) Copy prefix [0..insPos-1]
+    for (let j = 0; j < insPos; j++) {
+      nStart[j] = startDelta[j]
+      nWidth[j] = width[j]
+      nLead[j] = leading[j]
+      nTrail[j] = trailing[j]
+      nSub[j] = subtreeSize[j]
+      nPar[j] = parentDelta[j]
+      if (nFlags !== null) nFlags[j] = oldFlags !== null ? oldFlags[j] : 0
+      nKinds[j] = kindIds[j]
+      nOcc[j] = oldOccIds !== null ? oldOccIds[j] : oldOccMin + j
+    }
+
+    // 2) Emit inserted row(s)
+    const newOccStart = occAlloc.allocateRangeStart(addedRows)
+    if (mode === 1) {
+      const leftW = localPos - slotStart
+      const rightW = slotWidth - leftW
+      nWidth[slot] = leftW
+      // spacing at slot + 1
+      const spSlot = slot + 1
+      nStart[spSlot] = localPos
+      nWidth[spSlot] = 1
+      nLead[spSlot] = 0
+      nTrail[spSlot] = 0
+      nSub[spSlot] = 1
+      nPar[spSlot] = spSlot - parentSlot
+      if (nFlags !== null) nFlags[spSlot] = VNEXT_FLAG_HAS_NEWLINE
+      nKinds[spSlot] = VNEXT_KIND_SPACING
+      nOcc[spSlot] = newOccStart
+      // right text at slot + 2
+      const rtSlot = slot + 2
+      nStart[rtSlot] = localPos + 1
+      nWidth[rtSlot] = rightW
+      nLead[rtSlot] = 0
+      nTrail[rtSlot] = 0
+      nSub[rtSlot] = 1
+      nPar[rtSlot] = rtSlot - parentSlot
+      if (nFlags !== null) nFlags[rtSlot] = 0
+      nKinds[rtSlot] = VNEXT_KIND_TEXT
+      nOcc[rtSlot] = newOccStart + 1
+    } else {
+      // empty_line at insPos (= slot)
+      nStart[insPos] = localPos
+      nWidth[insPos] = 1
+      nLead[insPos] = 0
+      nTrail[insPos] = 0
+      nSub[insPos] = 1
+      nPar[insPos] = insPos - parentSlot
+      if (nFlags !== null) nFlags[insPos] = VNEXT_FLAG_HAS_NEWLINE
+      nKinds[insPos] = VNEXT_KIND_EMPTY_LINE
+      nOcc[insPos] = newOccStart
+    }
+
+    // 3) Copy suffix [insPos..n-1] shifted by +addedRows and +1 offset
+    for (let j = insPos; j < n; j++) {
+      const dst = j + addedRows
+      nStart[dst] = startDelta[j] + 1
+      nWidth[dst] = width[j]
+      nLead[dst] = leading[j]
+      nTrail[dst] = trailing[j]
+      nSub[dst] = subtreeSize[j]
+      const oldPd = parentDelta[j]
+      nPar[dst] = oldPd === 0 ? 0 : (j - oldPd < insPos ? oldPd + addedRows : oldPd)
+      if (nFlags !== null) nFlags[dst] = oldFlags !== null ? oldFlags[j] : 0
+      nKinds[dst] = kindIds[j]
+      nOcc[dst] = oldOccIds !== null ? oldOccIds[j] : oldOccMin + j
+    }
+
+    // 4) Update ancestors (all strictly < insPos, so their indices did NOT move!)
+    let cur = slot
+    while (parentDelta[cur] > 0) {
+      cur -= parentDelta[cur]
+      nWidth[cur] += 1
+      nSub[cur] += addedRows
+      if (nFlags !== null) {
+        const ak = kindIds[cur]
+        const isBlk = ak < VNEXT_BUILTIN_KIND_NAMES.length
+          ? VNEXT_KIND_IS_COUNTED_BLOCK[ak] === 1
+          : isVNextCountedBlockKind(kinds[ak]) > 0
+        nFlags[cur] |= isBlk ? (VNEXT_FLAG_HAS_NEWLINE | VNEXT_FLAG_HAS_MULTILINE_BLOCK) : VNEXT_FLAG_HAS_NEWLINE
+      }
+    }
+
+    // 5) Shift rootSlots after rootSlot
+    const oldRootSlots = this.#rootSlots!
+    const rCount = this.rootCount
+    const nRootSlots = allocateCompactUintArray(rCount, nextN)
+    for (let r = 0; r < rCount; r++) {
+      const rs = oldRootSlots[r]
+      nRootSlots[r] = rs > rootSlot ? rs + addedRows : rs
+    }
+
+    const newOccEnd = (newOccStart + addedRows - 1) as OccurrenceId
+    const nextOccMin = (newOccStart < this.occMin ? newOccStart : this.occMin) as OccurrenceId
+    const nextOccMax = (newOccEnd > this.occMax ? newOccEnd : this.occMax) as OccurrenceId
+
+    const patched = new VNextSyntaxChunk({
+      rowCount: nextN,
+      rootCount: rCount,
+      utf16Width: nextUtf16Width,
+      blockCount: this.blockCount,
+      landmarkCount: this.landmarkCount,
+      flagsMask: nextFlagsMask,
+      extFlagsMask: this.extFlagsMask,
+      occMin: nextOccMin,
+      occMax: nextOccMax,
+      occContiguous: false,
+      buffer: nextBuf,
+      layout: nextLayout,
+      boundCols: alloc,
+      kindIds: nKinds,
+      occIds: nOcc,
+      rootSlots: nRootSlots,
+      attrTexts: null,
+      syntheticTexts: null,
+      titleSubtrees: null,
+    })
+    return { chunks: [patched], tokenCountDelta: addedRows }
   }
 
   /**
@@ -701,8 +1153,8 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     }
 
     const layout = computeCompactChunkLayout(n, totalWidth, maxLT, flagsMask)
-    const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } =
-      allocateCompactChunkColumns(n, layout)
+    const alloc = allocateCompactChunkColumns(n, layout)
+    const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } = alloc
     const kindIds = maxKind <= 0xff ? new Uint8Array(n) : new Uint16Array(n)
     const rootSlots = allocateCompactUintArray(rCount, n)
     const occIdsArr = this.#occIds ? new Uint32Array(n) : null
@@ -749,6 +1201,10 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       if (title !== undefined) (titleSubtrees ??= new Map()).set(i, title)
     }
 
+    let sliceExt = this.extFlagsMask
+    if (syntheticTexts === null) sliceExt &= ~VNEXT_EXT_HAS_SYNTHETIC
+    if (titleSubtrees === null) sliceExt &= ~VNEXT_EXT_HAS_RICH_TITLE
+
     return new VNextSyntaxChunk({
       rowCount: n,
       rootCount: rCount,
@@ -756,11 +1212,13 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       blockCount,
       landmarkCount,
       flagsMask,
+      extFlagsMask: sliceExt,
       occMin: (occMin === 0xffffffff ? 0 : occMin) as OccurrenceId,
       occMax: occMax as OccurrenceId,
       occContiguous: contiguous,
       buffer,
       layout,
+      boundCols: alloc,
       kindIds,
       occIds: contiguous ? null : occIdsArr,
       rootSlots,
@@ -808,8 +1266,8 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     }
 
     const layout = computeCompactChunkLayout(n, totalWidth, maxLT, flagsMask)
-    const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } =
-      allocateCompactChunkColumns(n, layout)
+    const alloc = allocateCompactChunkColumns(n, layout)
+    const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } = alloc
     const kindIds = maxKind <= 0xff ? new Uint8Array(n) : new Uint16Array(n)
     const rootSlots = allocateCompactUintArray(rCount, n)
 
@@ -862,11 +1320,211 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
       blockCount: left.blockCount + right.blockCount,
       landmarkCount: left.landmarkCount + right.landmarkCount,
       flagsMask,
+      extFlagsMask: left.extFlagsMask | right.extFlagsMask,
       occMin: Math.min(left.occMin, right.occMin) as OccurrenceId,
       occMax: Math.max(left.occMax, right.occMax) as OccurrenceId,
       occContiguous: contiguous,
       buffer,
       layout,
+      boundCols: alloc,
+      kindIds,
+      occIds,
+      rootSlots,
+      attrTexts,
+      syntheticTexts,
+      titleSubtrees,
+    })
+  }
+
+  /**
+   * Single-allocation CoW replacement of root range `[fromRoot, toRoot)` with `mid`.
+   * Replaces 4 intermediate chunk allocations (`sliceRoots` x2 + `merge` x2) with 1 compact pass.
+   */
+  replaceRootRange(
+    fromRoot: number,
+    toRoot: number,
+    mid: VNextSyntaxChunk,
+    isBlockFn: (kindId: number) => boolean,
+    isLandmarkFn: (kindId: number) => boolean,
+  ): VNextSyntaxChunk {
+    if (this.#buffer === null) this.#hydrate()
+    if (mid.#buffer === null) mid.#hydrate()
+    const srcRootSlots = this.#rootSlots!
+    const srcStart = this.#startDelta!
+    const srcWidth = this.#width!
+    const srcLeading = this.#leading!
+    const srcTrailing = this.#trailing!
+    const srcSubtree = this.#subtreeSize!
+    const srcParent = this.#parentDelta!
+    const srcFlags = this.#flags
+    const srcKinds = this.#kindIds!
+
+    const midStart = mid.#startDelta!
+    const midWidth = mid.#width!
+    const midLeading = mid.#leading!
+    const midTrailing = mid.#trailing!
+    const midSubtree = mid.#subtreeSize!
+    const midParent = mid.#parentDelta!
+    const midFlags = mid.#flags
+    const midKinds = mid.#kindIds!
+    const midRootSlots = mid.#rootSlots!
+
+    const startSlot = srcRootSlots[fromRoot]
+    const endSlot = toRoot < this.rootCount ? srcRootSlots[toRoot] : this.rowCount
+    const preRows = startSlot
+    const midRows = mid.rowCount
+    const sufRows = this.rowCount - endSlot
+    const n = preRows + midRows + sufRows
+    const rCount = fromRoot + mid.rootCount + (this.rootCount - toRoot)
+
+    const midBaseOff = startSlot < this.rowCount ? srcStart[startSlot] : this.utf16Width
+    const oldEndOff = endSlot < this.rowCount ? srcStart[endSlot] : this.utf16Width
+    const replacedWidth = oldEndOff - midBaseOff
+    const widthDelta = mid.utf16Width - replacedWidth
+    const totalWidth = this.utf16Width + widthDelta
+    const flagsMask = this.flagsMask | mid.flagsMask
+
+    let maxLT = 0
+    let maxKind = 0
+    for (let i = 0; i < preRows; i++) {
+      const l = srcLeading[i]; if (l > maxLT) maxLT = l
+      const t = srcTrailing[i]; if (t > maxLT) maxLT = t
+      const k = srcKinds[i]; if (k > maxKind) maxKind = k
+    }
+    for (let i = 0; i < midRows; i++) {
+      const l = midLeading[i]; if (l > maxLT) maxLT = l
+      const t = midTrailing[i]; if (t > maxLT) maxLT = t
+      const k = midKinds[i]; if (k > maxKind) maxKind = k
+    }
+    for (let i = endSlot; i < this.rowCount; i++) {
+      const l = srcLeading[i]; if (l > maxLT) maxLT = l
+      const t = srcTrailing[i]; if (t > maxLT) maxLT = t
+      const k = srcKinds[i]; if (k > maxKind) maxKind = k
+    }
+
+    let removedBlocks = 0
+    let removedLandmarks = 0
+    for (let i = startSlot; i < endSlot; i++) {
+      const k = srcKinds[i]
+      if (isBlockFn(k)) removedBlocks++
+      if (isLandmarkFn(k)) removedLandmarks++
+    }
+
+    const layout = computeCompactChunkLayout(n, totalWidth, maxLT, flagsMask)
+    const alloc = allocateCompactChunkColumns(n, layout)
+    const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } = alloc
+    const kindIds = maxKind <= 0xff ? new Uint8Array(n) : new Uint16Array(n)
+    const rootSlots = allocateCompactUintArray(rCount, n)
+    const occIds = new Uint32Array(n)
+
+    for (let r = 0; r < fromRoot; r++) rootSlots[r] = srcRootSlots[r]
+    for (let r = 0; r < mid.rootCount; r++) rootSlots[fromRoot + r] = preRows + midRootSlots[r]
+    const sufSlotShift = preRows + midRows - endSlot
+    for (let r = toRoot; r < this.rootCount; r++) rootSlots[fromRoot + mid.rootCount + (r - toRoot)] = srcRootSlots[r] + sufSlotShift
+
+    let attrTexts: Map<number, string> | null = null
+    let syntheticTexts: Map<number, string> | null = null
+    let titleSubtrees: Map<number, VNextSyntaxSnapshot> | null = null
+    const srcAttrs = this.#attrTexts
+    const srcSyns = this.#syntheticTexts
+    const srcTitles = this.#titleSubtrees
+    const midAttrs = mid.#attrTexts
+    const midSyns = mid.#syntheticTexts
+    const midTitles = mid.#titleSubtrees
+
+    let occMin = 0xffffffff
+    let occMax = 0
+    for (let i = 0; i < preRows; i++) {
+      sDelta[i] = srcStart[i]
+      width[i] = srcWidth[i]
+      leading[i] = srcLeading[i]
+      trailing[i] = srcTrailing[i]
+      subtree[i] = srcSubtree[i]
+      parent[i] = srcParent[i]
+      if (flags !== null) flags[i] = srcFlags !== null ? srcFlags[i] : 0
+      kindIds[i] = srcKinds[i]
+      const occ = this.occurrenceId(i)
+      occIds[i] = occ
+      if (occ < occMin) occMin = occ
+      if (occ > occMax) occMax = occ
+    }
+    for (let i = 0; i < midRows; i++) {
+      const dst = preRows + i
+      sDelta[dst] = midBaseOff + midStart[i]
+      width[dst] = midWidth[i]
+      leading[dst] = midLeading[i]
+      trailing[dst] = midTrailing[i]
+      subtree[dst] = midSubtree[i]
+      parent[dst] = midParent[i]
+      if (flags !== null) flags[dst] = midFlags !== null ? midFlags[i] : 0
+      kindIds[dst] = midKinds[i]
+      const occ = mid.occurrenceId(i)
+      occIds[dst] = occ
+      if (occ < occMin) occMin = occ
+      if (occ > occMax) occMax = occ
+    }
+    for (let i = endSlot; i < this.rowCount; i++) {
+      const dst = i + sufSlotShift
+      sDelta[dst] = srcStart[i] + widthDelta
+      width[dst] = srcWidth[i]
+      leading[dst] = srcLeading[i]
+      trailing[dst] = srcTrailing[i]
+      subtree[dst] = srcSubtree[i]
+      parent[dst] = srcParent[i]
+      if (flags !== null) flags[dst] = srcFlags !== null ? srcFlags[i] : 0
+      kindIds[dst] = srcKinds[i]
+      const occ = this.occurrenceId(i)
+      occIds[dst] = occ
+      if (occ < occMin) occMin = occ
+      if (occ > occMax) occMax = occ
+    }
+
+    if (srcAttrs !== null) {
+      for (const [k, v] of srcAttrs) {
+        if (k < startSlot) (attrTexts ??= new Map()).set(k, v)
+        else if (k >= endSlot) (attrTexts ??= new Map()).set(k + sufSlotShift, v)
+      }
+    }
+    if (midAttrs !== null) {
+      for (const [k, v] of midAttrs) (attrTexts ??= new Map()).set(preRows + k, v)
+    }
+    if (srcSyns !== null) {
+      for (const [k, v] of srcSyns) {
+        if (k < startSlot) (syntheticTexts ??= new Map()).set(k, v)
+        else if (k >= endSlot) (syntheticTexts ??= new Map()).set(k + sufSlotShift, v)
+      }
+    }
+    if (midSyns !== null) {
+      for (const [k, v] of midSyns) (syntheticTexts ??= new Map()).set(preRows + k, v)
+    }
+    if (srcTitles !== null) {
+      for (const [k, v] of srcTitles) {
+        if (k < startSlot) (titleSubtrees ??= new Map()).set(k, v)
+        else if (k >= endSlot) (titleSubtrees ??= new Map()).set(k + sufSlotShift, v)
+      }
+    }
+    if (midTitles !== null) {
+      for (const [k, v] of midTitles) (titleSubtrees ??= new Map()).set(preRows + k, v)
+    }
+
+    let ext = this.extFlagsMask | mid.extFlagsMask
+    if (syntheticTexts === null) ext &= ~VNEXT_EXT_HAS_SYNTHETIC
+    if (titleSubtrees === null) ext &= ~VNEXT_EXT_HAS_RICH_TITLE
+
+    return new VNextSyntaxChunk({
+      rowCount: n,
+      rootCount: rCount,
+      utf16Width: totalWidth,
+      blockCount: this.blockCount - removedBlocks + mid.blockCount,
+      landmarkCount: this.landmarkCount - removedLandmarks + mid.landmarkCount,
+      flagsMask,
+      extFlagsMask: ext,
+      occMin: (occMin === 0xffffffff ? 0 : occMin) as OccurrenceId,
+      occMax: occMax as OccurrenceId,
+      occContiguous: false,
+      buffer,
+      layout,
+      boundCols: alloc,
       kindIds,
       occIds,
       rootSlots,
@@ -927,6 +1585,8 @@ export class VNextChildBranch implements ChildBranchView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
+  readonly directChildCount: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occDisjoint: boolean
@@ -941,6 +1601,8 @@ export class VNextChildBranch implements ChildBranchView {
     let blockCount = 0
     let landmarkCount = 0
     let flagsMask = 0
+    let extFlagsMask = 0
+    let directChildCount = 0
     let occMin = 0xffffffff
     let occMax = 0
     let occDisjoint = true
@@ -950,16 +1612,29 @@ export class VNextChildBranch implements ChildBranchView {
     for (let i = 0; i < children.length; i++) {
       const c = children[i]
       utf16Width += c.utf16Width
-      nodeCount += c.kind === 'chunk' ? c.rowCount : c.nodeCount
+      if (c.kind === 'chunk') {
+        nodeCount += c.rowCount
+        directChildCount += c.rootCount
+        chunkCount += 1
+      } else if (c.kind === 'container') {
+        nodeCount += c.nodeCount
+        directChildCount += 1
+        chunkCount += c.chunkCount
+        if (!c.occDisjoint) occDisjoint = false
+      } else {
+        nodeCount += c.nodeCount
+        directChildCount += c.directChildCount
+        chunkCount += c.chunkCount
+        if (!c.occDisjoint) occDisjoint = false
+      }
       blockCount += c.blockCount
       landmarkCount += c.landmarkCount
       flagsMask |= c.flagsMask
+      extFlagsMask |= c.extFlagsMask
       if (c.occMin < occMin) occMin = c.occMin
       if (c.occMax > occMax) occMax = c.occMax
-      if (c.kind !== 'chunk' && !c.occDisjoint) occDisjoint = false
       if (c.occMin <= prevMax) occDisjoint = false
       if (c.occMax > prevMax) prevMax = c.occMax
-      chunkCount += c.kind === 'chunk' ? 1 : c.chunkCount
     }
 
     this.utf16Width = utf16Width
@@ -967,6 +1642,8 @@ export class VNextChildBranch implements ChildBranchView {
     this.blockCount = blockCount
     this.landmarkCount = landmarkCount
     this.flagsMask = flagsMask
+    this.extFlagsMask = extFlagsMask
+    this.directChildCount = directChildCount
     this.occMin = (occMin === 0xffffffff ? 0 : occMin) as OccurrenceId
     this.occMax = occMax as OccurrenceId
     this.occDisjoint = occDisjoint
@@ -982,6 +1659,7 @@ export class VNextContainerNode implements ContainerNodeView {
   readonly leading: Utf16Length
   readonly trailing: Utf16Length
   readonly selfFlags: number
+  readonly selfExtFlags: number
   readonly attrText: string | undefined
   readonly syntheticText: string | undefined
   readonly body: VNextChildBranch
@@ -990,6 +1668,7 @@ export class VNextContainerNode implements ContainerNodeView {
   readonly blockCount: number
   readonly landmarkCount: number
   readonly flagsMask: number
+  readonly extFlagsMask: number
   readonly occMin: OccurrenceId
   readonly occMax: OccurrenceId
   readonly occDisjoint: boolean
@@ -1005,6 +1684,7 @@ export class VNextContainerNode implements ContainerNodeView {
     leading: Utf16Length
     trailing: Utf16Length
     selfFlags: number
+    selfExtFlags?: number
     isBlock: boolean
     isLandmark: boolean
     attrText?: string
@@ -1020,6 +1700,15 @@ export class VNextContainerNode implements ContainerNodeView {
     this.leading = params.leading
     this.trailing = params.trailing
     this.selfFlags = params.selfFlags
+    const selfExt = params.selfExtFlags ?? defaultContainerSelfExtFlags(
+      params.kindId,
+      params.leading,
+      params.trailing,
+      params.body.utf16Width,
+      params.syntheticText !== undefined,
+      params.titleSubtree !== undefined || params.lazyTitleBytes !== undefined,
+    )
+    this.selfExtFlags = selfExt
     this.attrText = params.attrText
     this.syntheticText = params.syntheticText
     this.#titleSubtree = params.titleSubtree
@@ -1030,7 +1719,13 @@ export class VNextContainerNode implements ContainerNodeView {
     this.nodeCount = 1 + params.body.nodeCount
     this.blockCount = (params.isBlock ? 1 : 0) + params.body.blockCount
     this.landmarkCount = (params.isLandmark ? 1 : 0) + params.body.landmarkCount
-    this.flagsMask = params.selfFlags | params.body.flagsMask
+    const containerTagBit = params.kindId < VNEXT_KIND_SAME_NAME_FLAG.length ? VNEXT_KIND_SAME_NAME_FLAG[params.kindId] : 0
+    const containerSameNameBit =
+      containerTagBit !== 0 && (params.body.flagsMask & containerTagBit) !== 0
+        ? VNEXT_FLAG_HAS_SAME_NAME_NEST
+        : 0
+    this.flagsMask = params.selfFlags | params.body.flagsMask | containerSameNameBit
+    this.extFlagsMask = selfExt | params.body.extFlagsMask
     this.occMin = Math.min(params.occurrenceId, params.body.nodeCount > 0 ? params.body.occMin : params.occurrenceId) as OccurrenceId
     this.occMax = Math.max(params.occurrenceId, params.body.occMax) as OccurrenceId
     this.occDisjoint = params.body.occDisjoint && (params.body.nodeCount === 0 || params.occurrenceId < params.body.occMin)
@@ -1130,8 +1825,8 @@ export function promoteChunkToContainer(
   }
 
   const layout = computeCompactChunkLayout(n, bodyWidth, maxLT, flagsMask)
-  const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } =
-    allocateCompactChunkColumns(n, layout)
+  const alloc = allocateCompactChunkColumns(n, layout)
+  const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } = alloc
   const kindIds = maxKind <= 0xff ? new Uint8Array(n) : new Uint16Array(n)
   const rootSlots = allocateCompactUintArray(childRootSlots.length, n)
   const occIds = new Uint32Array(n)
@@ -1175,6 +1870,10 @@ export function promoteChunkToContainer(
     const t = chunk.titleSubtree(old); if (t !== undefined) (titleSubtrees ??= new Map()).set(i, t)
   }
 
+  let bodyExt = chunk.extFlagsMask
+  if (syntheticTexts === null) bodyExt &= ~VNEXT_EXT_HAS_SYNTHETIC
+  if (titleSubtrees === null) bodyExt &= ~VNEXT_EXT_HAS_RICH_TITLE
+
   const bodyChunk = new VNextSyntaxChunk({
     rowCount: n,
     rootCount: childRootSlots.length,
@@ -1182,11 +1881,13 @@ export function promoteChunkToContainer(
     blockCount: blocks,
     landmarkCount: landmarks,
     flagsMask,
+    extFlagsMask: bodyExt,
     occMin: (occMin === 0xffffffff ? 0 : occMin) as OccurrenceId,
     occMax: occMax as OccurrenceId,
     occContiguous: contiguous,
     buffer,
     layout,
+    boundCols: alloc,
     kindIds,
     occIds: contiguous ? null : occIds,
     rootSlots,
@@ -1246,8 +1947,8 @@ export function demoteContainerToChunk(
   scanBounds(container.body)
 
   const layout = computeCompactChunkLayout(n, container.utf16Width, maxLT, container.flagsMask)
-  const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } =
-    allocateCompactChunkColumns(n, layout)
+  const alloc = allocateCompactChunkColumns(n, layout)
+  const { buffer, startDelta: sDelta, width, leading, trailing, subtreeSize: subtree, parentDelta: parent, flags } = alloc
   const kindIds = maxKind <= 0xff ? new Uint8Array(n) : new Uint16Array(n)
   const rootSlots = allocateCompactUintArray(1, n)
   rootSlots[0] = 0
@@ -1336,11 +2037,13 @@ export function demoteContainerToChunk(
     blockCount: blocks,
     landmarkCount: landmarks,
     flagsMask,
+    extFlagsMask: container.extFlagsMask,
     occMin: (occMin === 0xffffffff ? 0 : occMin) as OccurrenceId,
     occMax: occMax as OccurrenceId,
     occContiguous: contiguous,
     buffer,
     layout,
+    boundCols: alloc,
     kindIds,
     occIds: contiguous ? null : occIds,
     rootSlots,

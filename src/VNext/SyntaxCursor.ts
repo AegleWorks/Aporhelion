@@ -4,12 +4,17 @@
 
 import type { CursorPath, OccurrenceId, RevisionId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import {
+  readChunkColumnsInternal,
   VNextChildBranch,
   VNextContainerNode,
   VNextSyntaxChunk,
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
-import { vNextKindPresenceMask } from './VNextParser'
+import {
+  VNEXT_BUILTIN_KIND_NAMES,
+  vNextKindExtPresenceMask,
+  vNextKindPresenceMask,
+} from './VNextParser'
 
 /**
  * On-demand attribute extraction for source-backed BBCode nodes.
@@ -43,6 +48,124 @@ export interface VNextCursor extends CursorPath {
   text(source: SourceSnapshot): string
 }
 
+class ChunkCursor implements VNextCursor {
+  readonly revisionId: RevisionId
+  readonly snapshot: VNextSyntaxSnapshot
+  readonly target: VNextSyntaxChunk
+  readonly slot: number
+  readonly utf16Start: Utf16Offset
+  readonly utf16End: Utf16Offset
+  readonly leading: Utf16Length
+  readonly trailing: Utf16Length
+  readonly innerStart: Utf16Offset
+  readonly innerEnd: Utf16Offset
+  readonly occurrenceId: OccurrenceId
+  readonly kindName: string
+  readonly flags: number
+  readonly depth: number
+
+  constructor(
+    snapshot: VNextSyntaxSnapshot,
+    chunk: VNextSyntaxChunk,
+    slot: number,
+    chunkBaseOffset: Utf16Offset,
+    depth: number,
+  ) {
+    const cols = readChunkColumnsInternal(chunk)
+    const s = chunkBaseOffset + cols.startDelta[slot]
+    const w = cols.width[slot]
+    const l = cols.leading[slot]
+    const t = cols.trailing[slot]
+    this.revisionId = snapshot.revisionId as RevisionId
+    this.snapshot = snapshot
+    this.target = chunk
+    this.slot = slot
+    this.utf16Start = s
+    this.utf16End = s + w
+    this.leading = l
+    this.trailing = t
+    this.innerStart = s + l
+    this.innerEnd = s + w - t
+    this.occurrenceId = chunk.occContiguous
+      ? (chunk.occMin + slot) as OccurrenceId
+      : (cols.occIds === null ? chunk.occMin + slot : cols.occIds[slot]) as OccurrenceId
+    this.kindName = snapshot.kinds[cols.kindIds[slot]]
+    this.flags = cols.flags !== null ? cols.flags[slot] : 0
+    this.depth = depth
+  }
+
+  attrText(source?: SourceSnapshot): string | undefined {
+    return this.target.attrText(this.slot) ?? (source ? extractSourceAttrText(source, this.utf16Start, this.leading) : undefined)
+  }
+
+  syntheticText(): string | undefined {
+    return this.target.syntheticText(this.slot)
+  }
+
+  titleSubtree(): VNextSyntaxSnapshot | undefined {
+    return this.target.titleSubtree(this.slot)
+  }
+
+  text(source: SourceSnapshot): string {
+    return this.target.syntheticText(this.slot) ?? source.slice(this.utf16Start, this.utf16End)
+  }
+}
+
+class ContainerCursor implements VNextCursor {
+  readonly revisionId: RevisionId
+  readonly snapshot: VNextSyntaxSnapshot
+  readonly target: VNextContainerNode
+  readonly slot = -1
+  readonly utf16Start: Utf16Offset
+  readonly utf16End: Utf16Offset
+  readonly leading: Utf16Length
+  readonly trailing: Utf16Length
+  readonly innerStart: Utf16Offset
+  readonly innerEnd: Utf16Offset
+  readonly occurrenceId: OccurrenceId
+  readonly kindName: string
+  readonly flags: number
+  readonly depth: number
+
+  constructor(
+    snapshot: VNextSyntaxSnapshot,
+    container: VNextContainerNode,
+    baseOffset: Utf16Offset,
+    depth: number,
+  ) {
+    const e = baseOffset + container.utf16Width
+    this.revisionId = snapshot.revisionId as RevisionId
+    this.snapshot = snapshot
+    this.target = container
+    this.utf16Start = baseOffset
+    this.utf16End = e
+    this.leading = container.leading
+    this.trailing = container.trailing
+    this.innerStart = baseOffset + container.leading
+    this.innerEnd = e - container.trailing
+    this.occurrenceId = container.occurrenceId
+    this.kindName = snapshot.kinds[container.kindId]
+    this.flags = container.flagsMask
+    this.depth = depth
+  }
+
+  attrText(source?: SourceSnapshot): string | undefined {
+    return this.target.attrText ?? (source ? extractSourceAttrText(source, this.utf16Start, this.leading) : undefined)
+  }
+
+  syntheticText(): string | undefined {
+    return this.target.syntheticText
+  }
+
+  titleSubtree(): VNextSyntaxSnapshot | undefined {
+    return this.target.titleSubtree
+  }
+
+  text(source: SourceSnapshot): string {
+    return this.target.syntheticText ?? source.slice(this.utf16Start, this.utf16End)
+  }
+}
+
 function makeChunkCursor(
   snapshot: VNextSyntaxSnapshot,
   chunk: VNextSyntaxChunk,
@@ -50,31 +173,7 @@ function makeChunkCursor(
   chunkBaseOffset: Utf16Offset,
   depth: number,
 ): VNextCursor {
-  const s = chunkBaseOffset + chunk.startDelta(slot)
-  const w = chunk.width(slot)
-  const l = chunk.leading(slot)
-  const t = chunk.trailing(slot)
-  return {
-    revisionId: snapshot.revisionId as RevisionId,
-    snapshot,
-    target: chunk,
-    slot,
-    utf16Start: s,
-    utf16End: s + w,
-    leading: l,
-    trailing: t,
-    innerStart: s + l,
-    innerEnd: s + w - t,
-    occurrenceId: chunk.occurrenceId(slot),
-    kindName: snapshot.kinds[chunk.kindId(slot)],
-    flags: chunk.flags(slot),
-    depth,
-    attrText: (source?: SourceSnapshot) =>
-      chunk.attrText(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
-    syntheticText: () => chunk.syntheticText(slot),
-    titleSubtree: () => chunk.titleSubtree(slot),
-    text: (source) => chunk.syntheticText(slot) ?? source.slice(s, s + w),
-  }
+  return new ChunkCursor(snapshot, chunk, slot, chunkBaseOffset, depth)
 }
 
 function makeContainerCursor(
@@ -83,66 +182,94 @@ function makeContainerCursor(
   baseOffset: Utf16Offset,
   depth: number,
 ): VNextCursor {
-  const s = baseOffset
-  const e = s + container.utf16Width
-  return {
-    revisionId: snapshot.revisionId as RevisionId,
-    snapshot,
-    target: container,
-    slot: -1,
-    utf16Start: s,
-    utf16End: e,
-    leading: container.leading,
-    trailing: container.trailing,
-    innerStart: s + container.leading,
-    innerEnd: e - container.trailing,
-    occurrenceId: container.occurrenceId,
-    kindName: snapshot.kinds[container.kindId],
-    flags: container.flagsMask,
-    depth,
-    attrText: (source?: SourceSnapshot) =>
-      container.attrText ?? (source ? extractSourceAttrText(source, s, container.leading) : undefined),
-    syntheticText: () => container.syntheticText,
-    titleSubtree: () => container.titleSubtree,
-    text: (source) => container.syntheticText ?? source.slice(s, e),
-  }
+  return new ContainerCursor(snapshot, container, baseOffset, depth)
 }
 
 export function findAtOffset(snapshot: VNextSyntaxSnapshot, utf16Offset: Utf16Offset): VNextCursor | null {
+  let item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch = snapshot.root
+  let baseOff = 0
   let depth = 0
-  const descend = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): VNextCursor | null => {
+  while (true) {
     if (item.kind === 'chunk') {
       const slot = item.findSlotAtLocalOffset(utf16Offset - baseOff)
       if (slot < 0) return null
-      return makeChunkCursor(snapshot, item, slot, baseOff, depth)
+      return new ChunkCursor(snapshot, item, slot, baseOff, depth)
     }
     if (item.kind === 'container') {
       depth++
       const bodyStart = baseOff + item.leading
       const bodyEnd = bodyStart + item.body.utf16Width
       if (item.body.nodeCount === 0 || utf16Offset < bodyStart || utf16Offset >= bodyEnd) {
-        return makeContainerCursor(snapshot, item, baseOff, depth)
+        return new ContainerCursor(snapshot, item, baseOff, depth)
       }
-      return descend(item.body, bodyStart)
+      item = item.body
+      baseOff = bodyStart
+      continue
     }
+    const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+    const len = children.length
+    if (len === 0) return null
     let off = baseOff
-    for (let i = 0; i < item.children.length; i++) {
-      const c = item.children[i]
+    let matched: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch | null = null
+    for (let i = 0; i < len; i++) {
+      const c = children[i]
       const cEnd = off + c.utf16Width
-      if (utf16Offset < cEnd || i === item.children.length - 1) {
-        return descend(c, off)
+      if (utf16Offset < cEnd || i === len - 1) {
+        matched = c
+        baseOff = off
+        break
       }
       off = cEnd
     }
-    return null
+    if (matched === null) return null
+    item = matched
   }
-  return descend(snapshot.root, 0)
 }
 
 export function findByOccurrenceId(
   snapshot: VNextSyntaxSnapshot,
   occId: OccurrenceId,
 ): { cursor: VNextCursor | null; nodesVisited: number } {
+  const root = snapshot.root
+  if (occId < root.occMin || occId > root.occMax) return { cursor: null, nodesVisited: 1 }
+  if (root.occDisjoint) {
+    // Fast iterative O(log N) descent when occ ranges are strictly disjoint & ordered (99%+ of docs!)
+    let item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch = root
+    let baseOff = 0
+    let depth = 0
+    let nodesVisited = 0
+    while (true) {
+      nodesVisited++
+      if (occId < item.occMin || occId > item.occMax) return { cursor: null, nodesVisited }
+      if (item.kind === 'chunk') {
+        const slot = item.findSlotByOccurrenceId(occId)
+        return { cursor: slot < 0 ? null : new ChunkCursor(snapshot, item, slot, baseOff, depth), nodesVisited }
+      }
+      if (item.kind === 'container') {
+        depth++
+        if (item.occurrenceId === occId) {
+          return { cursor: new ContainerCursor(snapshot, item, baseOff, depth), nodesVisited }
+        }
+        baseOff += item.leading
+        item = item.body
+        continue
+      }
+      const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+      let off = baseOff
+      let next: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch | null = null
+      for (let i = 0; i < children.length; i++) {
+        const c = children[i]
+        if (occId >= c.occMin && occId <= c.occMax) {
+          next = c
+          baseOff = off
+          break
+        }
+        off += c.utf16Width
+      }
+      if (next === null) return { cursor: null, nodesVisited }
+      item = next
+    }
+  }
   let nodesVisited = 0
   let depth = 0
   const search = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): VNextCursor | null => {
@@ -151,20 +278,21 @@ export function findByOccurrenceId(
     if (item.kind === 'chunk') {
       const slot = item.findSlotByOccurrenceId(occId)
       if (slot < 0) return null
-      return makeChunkCursor(snapshot, item, slot, baseOff, depth)
+      return new ChunkCursor(snapshot, item, slot, baseOff, depth)
     }
     if (item.kind === 'container') {
       depth++
       if (item.occurrenceId === occId) {
-        return makeContainerCursor(snapshot, item, baseOff, depth)
+        return new ContainerCursor(snapshot, item, baseOff, depth)
       }
       const res = search(item.body, baseOff + item.leading)
       depth--
       return res
     }
     let off = baseOff
-    for (let i = 0; i < item.children.length; i++) {
-      const c = item.children[i]
+    const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+    for (let i = 0; i < children.length; i++) {
+      const c = children[i]
       if (occId >= c.occMin && occId <= c.occMax) {
         const res = search(c, off)
         if (res) return res
@@ -173,7 +301,7 @@ export function findByOccurrenceId(
     }
     return null
   }
-  return { cursor: search(snapshot.root, 0), nodesVisited }
+  return { cursor: search(root, 0), nodesVisited }
 }
 
 /** Direct document children in source order. Return false to stop. */
@@ -229,29 +357,45 @@ export function walkPreorder(
 ): void {
   const matchingKinds = filter?.kinds
   if (matchingKinds?.size === 0) return
-  const mask = filter?.parsed ? vNextKindPresenceMask(filter.kinds) : 0
+  const extMaskInfo = filter?.parsed ? vNextKindExtPresenceMask(filter.kinds) : null
+  const mask = extMaskInfo?.exact ? extMaskInfo.flagMask : (filter?.parsed ? vNextKindPresenceMask(filter.kinds) : 0)
+  const extMask = extMaskInfo?.exact ? extMaskInfo.extMask : 0
+  const pruneActive = mask !== 0 || extMask !== 0
   const kinds = snapshot.kinds
   const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): boolean => {
-    if (mask !== 0 && (item.flagsMask & mask) === 0) return true
+    if (pruneActive && (item.flagsMask & mask) === 0 && (item.extFlagsMask & extMask) === 0) return true
     if (offset !== undefined && (offset < baseOff || offset > baseOff + item.utf16Width)) return true
     if (item.kind === 'chunk') {
-      for (let slot = 0; slot < item.rowCount; slot++) {
-        const kindName = kinds[item.kindId(slot)]
+      const cols = readChunkColumnsInternal(item)
+      const kindIds = cols.kindIds
+      const startDelta = cols.startDelta
+      const width = cols.width
+      const leading = cols.leading
+      const trailing = cols.trailing
+      const occIds = cols.occIds
+      const attrTexts = cols.attrTexts
+      const syntheticTexts = cols.syntheticTexts
+      const titleSubtrees = cols.titleSubtrees
+      const occMin = item.occMin
+      const occContig = item.occContiguous
+      const n = item.rowCount
+      for (let slot = 0; slot < n; slot++) {
+        const kindName = kinds[kindIds[slot]]
         if (matchingKinds && !matchingKinds.has(kindName)) continue
-        const s = baseOff + item.startDelta(slot)
-        const end = s + item.width(slot)
+        const s = baseOff + startDelta[slot]
+        const end = s + width[slot]
         if (offset !== undefined && (offset < s || offset > end)) continue
-        const l = item.leading(slot)
+        const l = leading[slot]
         if (visitor({
           kindName,
-          occurrenceId: item.occurrenceId(slot),
+          occurrenceId: (occContig || occIds === null ? occMin + slot : occIds[slot]) as OccurrenceId,
           utf16Start: s,
           utf16End: end,
           leading: l,
-          trailing: item.trailing(slot),
-          attrText: item.attrText(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
-          syntheticText: item.syntheticText(slot),
-          titleSubtree: item.titleSubtree(slot),
+          trailing: trailing[slot],
+          attrText: attrTexts?.get(slot) ?? (source ? extractSourceAttrText(source, s, l) : undefined),
+          syntheticText: syntheticTexts?.get(slot),
+          titleSubtree: titleSubtrees?.get(slot),
         }) === false) return false
       }
     } else if (item.kind === 'container') {
@@ -348,6 +492,82 @@ const COLLAPSIBLE_BOX_KINDS: ReadonlySet<string> = new Set([
   'boxw',
   'spoilerbox',
 ])
+
+const BUILTIN_KIND_COUNT = VNEXT_BUILTIN_KIND_NAMES.length
+const BUILTIN_IS_ELEMENT = new Uint8Array(BUILTIN_KIND_COUNT)
+const BUILTIN_IS_COLLAPSIBLE_BOX = new Uint8Array(BUILTIN_KIND_COUNT)
+for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
+  const name = VNEXT_BUILTIN_KIND_NAMES[i]
+  BUILTIN_IS_ELEMENT[i] = NON_ELEMENT_KINDS.has(name) ? 0 : 1
+  BUILTIN_IS_COLLAPSIBLE_BOX[i] = COLLAPSIBLE_BOX_KINDS.has(name) ? 1 : 0
+}
+
+function visitChunkRenderedRange(
+  chunk: VNextSyntaxChunk,
+  baseOff: number,
+  rStart: number,
+  rEnd: number,
+  kinds: readonly string[],
+  out: string[],
+): boolean {
+  const rCount = chunk.rootCount
+  if (rCount === 0) return false
+  const cols = readChunkColumnsInternal(chunk)
+  const { startDelta, width, leading, trailing, kindIds, subtreeSize, rootSlots } = cols
+  const localStart = rStart - baseOff
+  const localEnd = rEnd - baseOff
+
+  // Binary search first root whose end > localStart
+  let lo = 0
+  let hi = rCount
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    const slot = rootSlots[mid]
+    if (startDelta[slot] + width[slot] <= localStart) lo = mid + 1
+    else hi = mid
+  }
+  if (lo >= rCount) return false
+
+  const visitSlot = (slot: number): boolean => {
+    const s = startDelta[slot]
+    if (s >= localEnd) return false
+    const e = s + width[slot]
+    if (e <= localStart) return false
+    const kid = kindIds[slot]
+    const isElement = kid < BUILTIN_KIND_COUNT ? BUILTIN_IS_ELEMENT[kid] === 1 : !NON_ELEMENT_KINDS.has(kinds[kid])
+    if (isElement && s >= localStart && e <= localEnd) {
+      out.push(String(chunk.occurrenceId(slot)))
+      return true
+    }
+    const sz = subtreeSize[slot]
+    let childEmitted = false
+    if (sz > 1) {
+      let child = slot + 1
+      const endRow = slot + sz
+      while (child < endRow) {
+        if (startDelta[child] >= localEnd) break
+        if (visitSlot(child)) childEmitted = true
+        child += subtreeSize[child]
+      }
+    }
+    if (!childEmitted && isElement) {
+      const occId = chunk.occurrenceId(slot)
+      const isBox = kid < BUILTIN_KIND_COUNT ? BUILTIN_IS_COLLAPSIBLE_BOX[kid] === 1 : COLLAPSIBLE_BOX_KINDS.has(kinds[kid])
+      const inBoxBody = isBox && localStart >= s + leading[slot] && localEnd <= e - trailing[slot]
+      out.push(inBoxBody ? `${occId}:body` : String(occId))
+      return true
+    }
+    return childEmitted
+  }
+
+  let emittedAny = false
+  for (let r = lo; r < rCount; r++) {
+    const slot = rootSlots[r]
+    if (startDelta[slot] >= localEnd) break
+    if (visitSlot(slot)) emittedAny = true
+  }
+  return emittedAny
+}
 
 function resolveEnclosingRenderedNode(
   snapshot: VNextSyntaxSnapshot,
@@ -475,46 +695,12 @@ export function resolveRenderedIdRunsForRanges(
     if (itemEnd <= rStart || baseOff >= rEnd) return false
 
     if (item.kind === 'chunk') {
-      let emittedAny = false
-      const visitSlot = (slot: number): boolean => {
-        const s = baseOff + item.startDelta(slot)
-        const e = s + item.width(slot)
-        if (e <= rStart || s >= rEnd) return false
-        const k = kinds[item.kindId(slot)]
-        const isElement = !NON_ELEMENT_KINDS.has(k)
-        if (isElement && s >= rStart && e <= rEnd) {
-          out.push(String(item.occurrenceId(slot)))
-          return true
-        }
-        const sz = item.subtreeSize(slot)
-        let childEmitted = false
-        if (sz > 1) {
-          let child = slot + 1
-          const endRow = slot + sz
-          while (child < endRow) {
-            if (visitSlot(child)) childEmitted = true
-            child += item.subtreeSize(child)
-          }
-        }
-        if (!childEmitted && isElement) {
-          const occId = item.occurrenceId(slot)
-          const innerStart = s + item.leading(slot)
-          const innerEnd = e - item.trailing(slot)
-          const inBoxBody = COLLAPSIBLE_BOX_KINDS.has(k) && rStart >= innerStart && rEnd <= innerEnd
-          out.push(inBoxBody ? `${occId}:body` : String(occId))
-          return true
-        }
-        return childEmitted
-      }
-      for (let r = 0; r < item.rootCount; r++) {
-        if (visitSlot(item.rootSlot(r))) emittedAny = true
-      }
-      return emittedAny
+      return visitChunkRenderedRange(item, baseOff, rStart, rEnd, kinds, out)
     }
 
     if (item.kind === 'container') {
-      const k = kinds[item.kindId]
-      const isElement = !NON_ELEMENT_KINDS.has(k)
+      const kid = item.kindId
+      const isElement = kid < BUILTIN_KIND_COUNT ? BUILTIN_IS_ELEMENT[kid] === 1 : !NON_ELEMENT_KINDS.has(kinds[kid])
       if (isElement && baseOff >= rStart && itemEnd <= rEnd) {
         out.push(String(item.occurrenceId))
         return true
@@ -523,7 +709,8 @@ export function resolveRenderedIdRunsForRanges(
       const innerEnd = itemEnd - item.trailing
       const childEmitted = collectRange(item.body, innerStart, rStart, rEnd, out)
       if (!childEmitted && isElement) {
-        const inBoxBody = COLLAPSIBLE_BOX_KINDS.has(k) && rStart >= innerStart && rEnd <= innerEnd
+        const isBox = kid < BUILTIN_KIND_COUNT ? BUILTIN_IS_COLLAPSIBLE_BOX[kid] === 1 : COLLAPSIBLE_BOX_KINDS.has(kinds[kid])
+        const inBoxBody = isBox && rStart >= innerStart && rEnd <= innerEnd
         out.push(inBoxBody ? `${item.occurrenceId}:body` : String(item.occurrenceId))
         return true
       }
@@ -532,9 +719,11 @@ export function resolveRenderedIdRunsForRanges(
 
     let off = baseOff
     let emittedAny = false
-    for (let i = 0; i < item.children.length; i++) {
-      const c = item.children[i]
-      if (collectRange(c, off, rStart, rEnd, out)) emittedAny = true
+    const kids = item.children
+    for (let i = 0; i < kids.length; i++) {
+      if (off >= rEnd) break
+      const c = kids[i]
+      if (off + c.utf16Width > rStart && collectRange(c, off, rStart, rEnd, out)) emittedAny = true
       off += c.utf16Width
     }
     return emittedAny
@@ -664,6 +853,167 @@ export function queryFormatsAtRange(
 }
 
 /**
+ * Zero-allocation O(log N) outermost-first ancestor visitor at `utf16Offset`.
+ * Invokes `visitor(kindName, utf16Start, utf16End, leading, trailing)` without
+ * allocating `VNextCursor` wrapper objects or arrays.
+ */
+export function visitAncestorsAtOffset(
+  snapshot: VNextSyntaxSnapshot,
+  utf16Offset: Utf16Offset,
+  visitor: (
+    kindName: string,
+    utf16Start: Utf16Offset,
+    utf16End: Utf16Offset,
+    leading: Utf16Length,
+    trailing: Utf16Length,
+  ) => void,
+): void {
+  const docLen = snapshot.root.utf16Width
+  if (docLen === 0) return
+  const clamped = utf16Offset < 0 ? 0 : utf16Offset > docLen ? docLen : utf16Offset
+  const probe = clamped === docLen ? docLen - 1 : clamped
+  const kinds = snapshot.kinds
+  let item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch = snapshot.root
+  let baseOff = 0
+
+  while (true) {
+    if (item.kind === 'chunk') {
+      if (item.rowCount === 0) return
+      const localOffset = probe - baseOff
+      const cols = readChunkColumnsInternal(item)
+      const rootSlots = cols.rootSlots
+      const startDelta = cols.startDelta
+      const width = cols.width
+      const leading = cols.leading
+      const trailing = cols.trailing
+      const subtreeSize = cols.subtreeSize
+      const kindIds = cols.kindIds
+      let lo = 0
+      let hi = item.rootCount - 1
+      let rootIdx = 0
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1
+        const slot = rootSlots[mid]
+        const s = startDelta[slot]
+        const e = s + width[slot]
+        if (localOffset < s) hi = mid - 1
+        else if (localOffset >= e && mid < item.rootCount - 1) lo = mid + 1
+        else { rootIdx = mid; break }
+      }
+      let cur = rootSlots[rootIdx]
+      while (true) {
+        const s = baseOff + startDelta[cur]
+        visitor(kinds[kindIds[cur]], s, s + width[cur], leading[cur], trailing[cur])
+        const sub = subtreeSize[cur]
+        if (sub <= 1) return
+        const endRow = cur + sub
+        let child = cur + 1
+        let found = -1
+        while (child < endRow) {
+          const cs = startDelta[child]
+          if (localOffset >= cs && localOffset < cs + width[child]) { found = child; break }
+          child += subtreeSize[child]
+        }
+        if (found === -1) return
+        cur = found
+      }
+    }
+    if (item.kind === 'container') {
+      const end = baseOff + item.utf16Width
+      visitor(kinds[item.kindId], baseOff, end, item.leading, item.trailing)
+      const bodyStart = baseOff + item.leading
+      const bodyEnd = bodyStart + item.body.utf16Width
+      if (item.body.nodeCount === 0 || probe < bodyStart || probe >= bodyEnd) return
+      item = item.body
+      baseOff = bodyStart
+      continue
+    }
+    const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+    const len = children.length
+    if (len === 0) return
+    let off = baseOff
+    let matched: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch | null = null
+    for (let i = 0; i < len; i++) {
+      const c = children[i]
+      const cEnd = off + c.utf16Width
+      if (probe < cEnd || i === len - 1) {
+        matched = c
+        baseOff = off
+        break
+      }
+      off = cEnd
+    }
+    if (matched === null) return
+    item = matched
+  }
+}
+
+/**
+ * Zero-allocation O(log N + K) range-pruned preorder walk over `[rangeStart, rangeEnd)`.
+ * Returning `false` from `visitor` skips descending into that node's subtree.
+ */
+export function walkRangePreorder(
+  snapshot: VNextSyntaxSnapshot,
+  rangeStart: Utf16Offset,
+  rangeEnd: Utf16Offset,
+  visitor: (
+    kindName: string,
+    utf16Start: Utf16Offset,
+    utf16End: Utf16Offset,
+    leading: Utf16Length,
+    trailing: Utf16Length,
+  ) => boolean | void,
+): void {
+  if (rangeEnd <= rangeStart) return
+  const kinds = snapshot.kinds
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): void => {
+    const itemEnd = baseOff + item.utf16Width
+    if (itemEnd <= rangeStart || baseOff >= rangeEnd) return
+    if (item.kind === 'chunk') {
+      const cols = readChunkColumnsInternal(item)
+      const startDelta = cols.startDelta
+      const width = cols.width
+      const leading = cols.leading
+      const trailing = cols.trailing
+      const subtreeSize = cols.subtreeSize
+      const kindIds = cols.kindIds
+      const n = item.rowCount
+      let slot = 0
+      while (slot < n) {
+        const s = baseOff + startDelta[slot]
+        const e = s + width[slot]
+        if (e <= rangeStart) {
+          slot += subtreeSize[slot]
+          continue
+        }
+        if (s >= rangeEnd) break
+        if (visitor(kinds[kindIds[slot]], s, e, leading[slot], trailing[slot]) === false) {
+          slot += subtreeSize[slot]
+        } else {
+          slot++
+        }
+      }
+      return
+    }
+    if (item.kind === 'container') {
+      if (visitor(kinds[item.kindId], baseOff, itemEnd, item.leading, item.trailing) === false) return
+      visit(item.body, baseOff + item.leading)
+      return
+    }
+    const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+    let off = baseOff
+    for (let i = 0; i < children.length; i++) {
+      const c = children[i]
+      const cEnd = off + c.utf16Width
+      if (cEnd > rangeStart && off < rangeEnd) visit(c, off)
+      off = cEnd
+      if (off >= rangeEnd) break
+    }
+  }
+  visit(snapshot.root, 0)
+}
+
+/**
  * O(log N) native vNext ancestor chain at `utf16Offset`, innermost-first.
  * Eliminates `RedNode.findNodeAtOffset` + `node.parent` walks in Language
  * providers, ribbon/format layers, and editor tools.
@@ -677,21 +1027,22 @@ export function findAncestorsAtOffset(
   const clamped = Math.max(0, Math.min(utf16Offset, docLen))
   const probe = clamped === docLen && docLen > 0 ? docLen - 1 : clamped
   const containers: VNextCursor[] = []
+  let item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch = snapshot.root
+  let baseOff = 0
   let depth = 0
 
-  const descend = (
-    item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
-    baseOff: Utf16Offset,
-  ): VNextCursor[] => {
+  while (true) {
     if (item.kind === 'chunk') {
       const slot = item.findSlotAtLocalOffset(probe - baseOff)
       if (slot < 0) return containers.reverse()
+      const cols = readChunkColumnsInternal(item)
+      const parentDelta = cols.parentDelta
       const chain: VNextCursor[] = []
       let cur = slot
       let curDepth = depth
       while (true) {
-        chain.push(makeChunkCursor(snapshot, item, cur, baseOff, curDepth))
-        const pd = item.parentDelta(cur)
+        chain.push(new ChunkCursor(snapshot, item, cur, baseOff, curDepth))
+        const pd = parentDelta[cur]
         if (pd === 0) break
         cur -= pd
         if (curDepth > 0) curDepth--
@@ -701,25 +1052,32 @@ export function findAncestorsAtOffset(
     }
     if (item.kind === 'container') {
       depth++
-      containers.push(makeContainerCursor(snapshot, item, baseOff, depth))
+      containers.push(new ContainerCursor(snapshot, item, baseOff, depth))
       const bodyStart = baseOff + item.leading
       const bodyEnd = bodyStart + item.body.utf16Width
       if (item.body.nodeCount === 0 || probe < bodyStart || probe >= bodyEnd) {
         return containers.reverse()
       }
-      return descend(item.body, bodyStart)
+      item = item.body
+      baseOff = bodyStart
+      continue
     }
+    const children: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = item.children
+    const len = children.length
+    if (len === 0) return containers.reverse()
     let off = baseOff
-    for (let i = 0; i < item.children.length; i++) {
-      const c = item.children[i]
+    let matched: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch | null = null
+    for (let i = 0; i < len; i++) {
+      const c = children[i]
       const cEnd = off + c.utf16Width
-      if (probe < cEnd || i === item.children.length - 1) {
-        return descend(c, off)
+      if (probe < cEnd || i === len - 1) {
+        matched = c
+        baseOff = off
+        break
       }
       off = cEnd
     }
-    return containers.reverse()
+    if (matched === null) return containers.reverse()
+    item = matched
   }
-
-  return descend(snapshot.root, 0)
 }

@@ -93,8 +93,15 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
   readonly store: VNextDocumentStore
 
   private _disposed = false
+  private _cachedHandleRevId: RevisionId | null = null
+  private _cachedHandle: BackendSnapshotHandle | null = null
   private _lastDiagnosticsRevisionId: RevisionId | null = null
   private _lastDiagnostics: readonly BackendDiagnostic[] = []
+  private _lastDiagPluginReg: unknown = undefined
+  private _lastDiagPluginVer = -1
+  private _lastDiagTokens: unknown = undefined
+  private _lastDiagTokenVer: number | undefined = undefined
+  private _lastDiagMaxUtf16: number | undefined = undefined
   private _pendingDiagTimer: ReturnType<typeof setTimeout> | null = null
   private _staleDropsCount = 0
   private readonly listeners: { [K in BackendEventName]: Set<BackendEventListener<K>> } = {
@@ -135,7 +142,14 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
   }
 
   get current(): BackendSnapshotHandle {
-    return toSnapshotHandle(this.store.current)
+    const rev = this.store.current
+    if (this._cachedHandle !== null && this._cachedHandleRevId === rev.id) {
+      return this._cachedHandle
+    }
+    const handle = toSnapshotHandle(rev)
+    this._cachedHandleRevId = rev.id
+    this._cachedHandle = handle
+    return handle
   }
 
   get isDisposed(): boolean {
@@ -374,6 +388,20 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
 
   diagnostics(options?: DiagnosticsOverlayOptions): readonly BackendDiagnostic[] {
     const rev = this.store.current
+    const pluginReg = options?.pluginRegistry ?? this.store.pluginRegistry
+    const pluginVer = pluginReg?.version ?? rev.dialectConfig.tagRegistryVersion
+    const cacheable = options?.tokens === undefined || options?.tokenVersion !== undefined
+    if (
+      cacheable &&
+      this._lastDiagnosticsRevisionId === rev.id &&
+      this._lastDiagPluginReg === pluginReg &&
+      this._lastDiagPluginVer === pluginVer &&
+      this._lastDiagTokens === options?.tokens &&
+      this._lastDiagTokenVer === options?.tokenVersion &&
+      this._lastDiagMaxUtf16 === options?.maxDocumentUtf16
+    ) {
+      return this._lastDiagnostics
+    }
     const run = this.store.diagnostics(options)
     const src = rev.source
     const mapped: BackendDiagnostic[] = run.diagnostics.map((d) => {
@@ -429,6 +457,11 @@ export class VNextSyntaxBackend implements DocumentSyntaxBackend {
     })
     this._lastDiagnosticsRevisionId = rev.id
     this._lastDiagnostics = mapped
+    this._lastDiagPluginReg = pluginReg
+    this._lastDiagPluginVer = pluginVer
+    this._lastDiagTokens = options?.tokens
+    this._lastDiagTokenVer = options?.tokenVersion
+    this._lastDiagMaxUtf16 = options?.maxDocumentUtf16
     return mapped
   }
 

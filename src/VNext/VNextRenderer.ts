@@ -33,12 +33,22 @@ import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRe
 import type { VNextDedicatedQueries } from './SemanticOverlays'
 import { extractSourceAttrText, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
 import {
+  readChunkColumnsInternal,
   VNextChildBranch,
   VNextContainerNode,
   VNextSyntaxChunk,
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
-import { VNEXT_BUILTIN_KIND_NAMES, VNEXT_FLAG_HAS_LANDMARK } from './VNextParser'
+import {
+  VNEXT_BUILTIN_KIND_NAMES,
+  VNEXT_EXT_HAS_AUDIO,
+  VNEXT_EXT_HAS_IMAGE,
+  VNEXT_EXT_HAS_IMAGEMAP,
+  VNEXT_EXT_HAS_OSU_CARD,
+  VNEXT_EXT_HAS_VIDEO,
+  VNEXT_FLAG_HAS_DOLLAR,
+  VNEXT_FLAG_HAS_LANDMARK,
+} from './VNextParser'
 import type { VNextExternalResolvers } from './VNextPlugins'
 import { VNextSourceSnapshot } from './SourceSnapshot'
 
@@ -60,8 +70,20 @@ interface ChunkHtmlCacheEntry {
  * per open 500 KB tab indefinitely) with a strict global cap (~3 MB max across all tabs)
  * and explicit eviction hooks for hibernation / disposal.
  */
-const CHUNK_HTML_CACHE_MAX_CHARS = 1_500_000
-const CHUNK_HTML_CACHE_MAX_ENTRIES = 1_024
+const CHUNK_HTML_CACHE_MAX_CHARS = 12_000_000
+const CHUNK_HTML_CACHE_MAX_ENTRIES = 8_192
+const MEDIA_PROXY_EXT_MASK =
+  VNEXT_EXT_HAS_IMAGE |
+  VNEXT_EXT_HAS_VIDEO |
+  VNEXT_EXT_HAS_AUDIO |
+  VNEXT_EXT_HAS_IMAGEMAP |
+  VNEXT_EXT_HAS_OSU_CARD
+const BOX_TITLE_ACCENT_RE = /:(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3}|\$[a-zA-Z0-9_-]+)$/
+const STYLE_ALLOWED_PROPS = new Set([
+  'display', 'opacity', 'color', 'background', 'background-color', 'padding', 'margin',
+  'border', 'border-radius', 'font-weight', 'font-size', 'text-align', 'gap',
+  'flex-direction', 'align-items', 'justify-content',
+])
 const CHUNK_HTML_CACHE = new Map<VNextSyntaxChunk, ChunkHtmlCacheEntry>()
 let chunkHtmlCacheTotalChars = 0
 
@@ -726,12 +748,10 @@ export function renderVNextDocumentHtml(
   const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
   const plugins = options.pluginRegistry
   const hasOsuTitleClaims = Boolean(options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu')
-  const canUseChunkCache =
-    !tokenResolver &&
+  const canUseChunkCacheBase =
     (!plugins || plugins.isEmpty) &&
     !options.mentionResolver &&
     !options.timestampResolver &&
-    !options.mediaProxy &&
     !options.entityLinkResolver
   const baseRenderKey =
     ((isOsu ? 0 : isLyne ? 1 : 2) << 3) |
@@ -1041,18 +1061,51 @@ export function renderVNextDocumentHtml(
           ? storedAttr.startsWith('=')
           : (rawAttr.length > 0 || (leading >= 5 && source.reader.charCodeAt(start + leading - 2) === 61 /* = */))
         const defaultLabel = isOsu ? 'SPOILER' : 'Spoiler'
-        const displayTitle = hasExplicitEq ? (isOsu ? rawAttr : unquoteAttribute(rawAttr)) : (rawAttr || defaultLabel)
+        let displayTitle = hasExplicitEq ? (isOsu ? rawAttr : unquoteAttribute(rawAttr)) : (rawAttr || defaultLabel)
+        let boxAccentColor: string | null = null
+        let titleAttrForSubtree = rawAttr
+        if (!isOsu && hasExplicitEq) {
+          const accentMatch = BOX_TITLE_ACCENT_RE.exec(displayTitle)
+          if (accentMatch) {
+            const candidate = accentMatch[1]
+            const resolvedAccent = tokenResolver ? (resolveTokenValue(candidate, tokenResolver) ?? candidate) : candidate
+            const safeAccent = sanitizeColor(resolvedAccent)
+            if (safeAccent) {
+              boxAccentColor = safeAccent
+              displayTitle = displayTitle.slice(0, accentMatch.index)
+              if (titleSubtree) {
+                const rawAccentMatch = BOX_TITLE_ACCENT_RE.exec(rawAttr)
+                if (rawAccentMatch) titleAttrForSubtree = rawAttr.slice(0, rawAccentMatch.index)
+              }
+            }
+          }
+        }
         const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
-        const rawTitleHtml = titleSubtree
-          ? renderVNextDocumentHtml(titleSubtree, {
-              utf16Length: rawAttr.length,
-              reader: rawAttr,
-              slice: (s, e) => rawAttr.slice(s, e),
+        const paintPlainTitle = (text: string): string => {
+          if (activePaint !== null) {
+            if (paintMuteDepth > 0) {
+              skipEffectPaint(activePaint, text)
+              return escapeHtml(text)
+            }
+            return paintEffectHtml(activePaint, text) ?? escapeHtml(text)
+          }
+          return escapeHtml(text)
+        }
+        const effectiveTitleSubtree = titleSubtree && titleAttrForSubtree === rawAttr
+          ? titleSubtree
+          : titleSubtree && titleAttrForSubtree.length > 0
+            ? createDocumentRevision(titleAttrForSubtree, options.revision?.dialectConfig).syntax
+            : undefined
+        const rawTitleHtml = effectiveTitleSubtree
+          ? renderVNextDocumentHtml(effectiveTitleSubtree, {
+              utf16Length: titleAttrForSubtree.length,
+              reader: titleAttrForSubtree,
+              slice: (s, e) => titleAttrForSubtree.slice(s, e),
               checksumUtf16: () => 0,
             }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined, windowRange: undefined, onlyOccurrenceId: undefined })
           : folioMode
-            ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${escapeHtml(displayTitle)}</span>`
-            : escapeHtml(displayTitle)
+            ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${paintPlainTitle(displayTitle)}</span>`
+            : paintPlainTitle(displayTitle)
         const titleHtml = options.boxTitleLineBreaks === false
           ? (rawTitleHtml.indexOf('<br') !== -1 ? rawTitleHtml.replace(/<br\s*\/?>/g, '\n') : rawTitleHtml)
           : (rawTitleHtml.indexOf('\n') !== -1 || rawTitleHtml.indexOf('\r') !== -1 ? rawTitleHtml.replace(/\r\n?|\n/g, '<br>') : rawTitleHtml)
@@ -1064,13 +1117,19 @@ export function renderVNextDocumentHtml(
           ]
         }
         if (isLyne) {
+          const lyneStyle = boxAccentColor
+            ? ` style="--box-accent:${boxAccentColor};--box-border:initial;--box-bg:initial;"`
+            : ''
           return [
-            `<details class="lyne-box"${idAttr}><summary>${titleHtml}</summary><div${bodyNodeAttr} class="lyne-box__body">`,
+            `<details class="lyne-box"${idAttr}${lyneStyle}><summary>${titleHtml}</summary><div${bodyNodeAttr} class="lyne-box__body">`,
             '</div></details>',
           ]
         }
+        const milStyle = boxAccentColor
+          ? `--box-accent:${boxAccentColor};--box-border:initial;--box-bg:initial;`
+          : '--box-accent:initial;--box-border:initial;--box-bg:initial;'
         return [
-          `<details${idAttr} class="${kind === 'boxw' ? 'box boxw' : 'box'}"${bareTitleAttr} style="--box-accent:initial;--box-border:initial;--box-bg:initial;"><summary><span class="bb-box-heading">${titleHtml}</span></summary><div${bodyNodeAttr} class="bbcode-box-body">`,
+          `<details${idAttr} class="${kind === 'boxw' ? 'box boxw' : 'box'}"${bareTitleAttr} style="${milStyle}"><summary><span class="bb-box-heading">${titleHtml}</span></summary><div${bodyNodeAttr} class="bbcode-box-body">`,
           '</div></details>',
         ]
       }
@@ -1177,14 +1236,13 @@ export function renderVNextDocumentHtml(
       case 'style_tag':
       case 'custom_style': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading)).replace(/^["']|["']$/g, '')
-        const allowedProps = new Set(['display', 'opacity', 'color', 'background', 'background-color', 'padding', 'margin', 'border', 'border-radius', 'font-weight', 'font-size', 'text-align', 'gap', 'flex-direction', 'align-items', 'justify-content'])
         const safeParts: string[] = []
         for (const decl of raw.split(';')) {
           const idx = decl.indexOf(':')
           if (idx <= 0) continue
           const prop = decl.slice(0, idx).trim().toLowerCase()
           const val = decl.slice(idx + 1).trim()
-          if (!allowedProps.has(prop) || /expression\s*\(|javascript:|url\s*\(/i.test(val)) continue
+          if (!STYLE_ALLOWED_PROPS.has(prop) || /expression\s*\(|javascript:|url\s*\(/i.test(val)) continue
           safeParts.push(`${prop}:${val}`)
         }
         return safeParts.length > 0
@@ -1241,30 +1299,83 @@ export function renderVNextDocumentHtml(
   }
 
   const renderChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset, singleSlot?: number) => {
+    const win = options.windowRange
+    const chunkInsideWindow =
+      singleSlot === undefined &&
+      (!win || (baseOff > win.start && baseOff + chunk.utf16Width < win.end))
+    const cacheEligible =
+      singleSlot === undefined &&
+      canUseChunkCacheBase &&
+      (!tokenResolver || (chunk.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) &&
+      (!options.mediaProxy || (chunk.extFlagsMask & MEDIA_PROXY_EXT_MASK) === 0) &&
+      chunkInsideWindow &&
+      suppressAutolinkDepth === 0 &&
+      activePaint === null &&
+      activeClaimedTags.size === 0 &&
+      (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
+    let stateKey = -1
+    let chunkStartIdx = -1
+    let prevMinMutated = Infinity
+    const ytBefore = youtubeEmbeds
+    const imDepthBefore = imOpenings.length
+    const imClosedBefore = imClosed
+    const imCutBefore = imBlockCutCount
+    if (cacheEligible) {
+      const eatIn = eatNewlinesRemaining === Infinity ? 3 : (eatNewlinesRemaining > 2 ? 2 : eatNewlinesRemaining)
+      stateKey = baseRenderKey | (eatIn << 6) | (eatFromGhost ? 256 : 0) | (ghostSwallowedRun ? 512 : 0)
+      const hit = getCachedChunkHtml(chunk)
+      if (hit !== undefined && hit.key === stateKey && (hit.pureInline || imDepthBefore === 0)) {
+        if (hit.html) out.push(hit.html)
+        if (hit.trailingBreak) out.push(hit.trailingBreak)
+        eatNewlinesRemaining = hit.eatOut
+        eatFromGhost = hit.eatFromGhostOut
+        ghostSwallowedRun = hit.ghostSwallowedOut
+        return
+      }
+      chunkStartIdx = out.length
+      prevMinMutated = minMutatedOutIdx
+      minMutatedOutIdx = chunkStartIdx
+    }
+
+    const cols = readChunkColumnsInternal(chunk)
+    const {
+      kindIds: cKinds,
+      subtreeSize: cSub,
+      startDelta: cStart,
+      width: cWidth,
+      leading: cLead,
+      trailing: cTrail,
+      rootSlots: cRoots,
+      attrTexts: cAttr,
+      syntheticTexts: cSyn,
+      titleSubtrees: cTitle,
+    } = cols
+
     /** The prose an effect's body reads as: its text and newline leaves, tags left out. */
     const effectPlainText = (slot: number): string => {
       let text = ''
-      const visit = (idx: number) => {
-        const size = chunk.subtreeSize(idx)
+      const visitSlot = (idx: number) => {
+        const size = cSub[idx]
         if (size === 1) {
-          const kind = kinds[chunk.kindId(idx)]
+          const kind = kinds[cKinds[idx]]
           if (kind !== 'text' && kind !== 'spacing' && kind !== 'empty_line') return
-          const at = baseOff + chunk.startDelta(idx)
-          text += chunk.syntheticText(idx) ?? source.slice(at, at + chunk.width(idx))
+          const at = baseOff + cStart[idx]
+          text += cSyn?.get(idx) ?? source.slice(at, at + cWidth[idx])
           return
         }
-        for (let child = idx + 1; child < idx + size; child += chunk.subtreeSize(child)) visit(child)
+        for (let child = idx + 1; child < idx + size; child += cSub[child]) visitSlot(child)
       }
-      for (let child = slot + 1; child < slot + chunk.subtreeSize(slot); child += chunk.subtreeSize(child)) visit(child)
+      for (let child = slot + 1; child < slot + cSub[slot]; child += cSub[child]) visitSlot(child)
       return text
     }
     const emit = (slot: number) => {
-      const k = kinds[chunk.kindId(slot)]
-      const sz = chunk.subtreeSize(slot)
-      const s = baseOff + chunk.startDelta(slot)
-      const w = chunk.width(slot)
-      const l = chunk.leading(slot)
-      const t = chunk.trailing(slot)
+      const kid = cKinds[slot]
+      const k = kinds[kid]
+      const sz = cSub[slot]
+      const s = baseOff + cStart[slot]
+      const w = cWidth[slot]
+      const l = cLead[slot]
+      const t = cTrail[slot]
       const occId = chunk.occurrenceId(slot)
 
       // Custom plugin tag handler
@@ -1549,7 +1660,6 @@ export function renderVNextDocumentHtml(
         return
       }
 
-      const kid = chunk.kindId(slot)
       const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
       if (k === 'list_item' && !isLyne) {
         convertTrailingBreaksToSwallowed(0, false)
@@ -1560,12 +1670,12 @@ export function renderVNextDocumentHtml(
         ghostSwallowedRun = false
       }
       const hasMedia = k === 'url' ? chunkSubtreeHasMedia(chunk, slot, sz, kinds) : false
-      const storedAttr = chunk.attrText(slot)
+      const storedAttr = cAttr?.get(slot)
       const innerFallback = (k === 'url' || k === 'profile') &&
         !(storedAttr && storedAttr.length > 1) &&
         !(l > 5 && source.reader.charCodeAt(s + (k === 'url' ? 4 : 8)) === 61)
         ? source.slice(s + l, s + w - t) : undefined
-      const [o, cl] = openAndClose(k, occId, s, l, storedAttr, chunk.titleSubtree(slot), hasMedia, innerFallback)
+      const [o, cl] = openAndClose(k, occId, s, l, storedAttr, cTitle?.get(slot), hasMedia, innerFallback)
 
       const cutsOuterInline = isOsu && imOpenings.length > 0 && ((kf & KF_OSU_CUT_BLOCK) !== 0 || (kid >= BUILTIN_KIND_COUNT && OSU_CUT_BLOCK_KINDS.has(k)))
       const isReopenInline = isOsu && (kf & KF_OSU_REOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
@@ -1597,7 +1707,7 @@ export function renderVNextDocumentHtml(
       const end = slot + sz
       while (child < end) {
         emit(child)
-        child += chunk.subtreeSize(child)
+        child += cSub[child]
       }
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
@@ -1626,44 +1736,11 @@ export function renderVNextDocumentHtml(
       emit(singleSlot)
       return
     }
-    const win = options.windowRange
-    const chunkInsideWindow =
-      !win || (baseOff > win.start && baseOff + chunk.utf16Width < win.end)
-    const cacheEligible =
-      canUseChunkCache &&
-      chunkInsideWindow &&
-      suppressAutolinkDepth === 0 &&
-      activePaint === null &&
-      activeClaimedTags.size === 0 &&
-      (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
-    let stateKey = -1
-    let chunkStartIdx = -1
-    let prevMinMutated = Infinity
-    const ytBefore = youtubeEmbeds
-    const imDepthBefore = imOpenings.length
-    const imClosedBefore = imClosed
-    const imCutBefore = imBlockCutCount
-    if (cacheEligible) {
-      const eatIn = eatNewlinesRemaining === Infinity ? 3 : (eatNewlinesRemaining > 2 ? 2 : eatNewlinesRemaining)
-      stateKey = baseRenderKey | (eatIn << 6) | (eatFromGhost ? 256 : 0) | (ghostSwallowedRun ? 512 : 0)
-      const hit = getCachedChunkHtml(chunk)
-      if (hit !== undefined && hit.key === stateKey && (hit.pureInline || imDepthBefore === 0)) {
-        if (hit.html) out.push(hit.html)
-        if (hit.trailingBreak) out.push(hit.trailingBreak)
-        eatNewlinesRemaining = hit.eatOut
-        eatFromGhost = hit.eatFromGhostOut
-        ghostSwallowedRun = hit.ghostSwallowedOut
-        return
-      }
-      chunkStartIdx = out.length
-      prevMinMutated = minMutatedOutIdx
-      minMutatedOutIdx = chunkStartIdx
-    }
     for (let r = 0; r < chunk.rootCount; r++) {
-      const slot = chunk.rootSlot(r)
+      const slot = cRoots[r]
       if (win && !chunkInsideWindow) {
-        const rs = baseOff + chunk.startDelta(slot)
-        const re = rs + chunk.width(slot)
+        const rs = baseOff + cStart[slot]
+        const re = rs + cWidth[slot]
         if (re <= win.start || rs >= win.end) continue
       }
       emit(slot)
@@ -1706,11 +1783,81 @@ export function renderVNextDocumentHtml(
     }
   }
 
+  const extractBranchPlainText = (
+    branch: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk,
+    baseOff: Utf16Offset,
+  ): string => {
+    const parts: string[] = []
+    const walkPlain = (
+      item: VNextChildBranch | VNextContainerNode | VNextSyntaxChunk,
+      off: Utf16Offset,
+    ): void => {
+      if (item.kind === 'chunk') {
+        const cols = readChunkColumnsInternal(item)
+        const n = item.rowCount
+        for (let i = 0; i < n; i++) {
+          if (cols.subtreeSize[i] === 1) {
+            const kind = kinds[cols.kindIds[i]]
+            if (kind === 'text' || kind === 'spacing' || kind === 'empty_line') {
+              const at = off + cols.startDelta[i]
+              parts.push(cols.syntheticTexts?.get(i) ?? source.slice(at, at + cols.width[i]))
+            }
+          }
+        }
+        return
+      }
+      if (item.kind === 'container') {
+        walkPlain(item.body, off + item.leading)
+        return
+      }
+      let cur = off
+      for (let i = 0; i < item.children.length; i++) {
+        const c = item.children[i]
+        walkPlain(c, cur)
+        cur += c.utf16Width
+      }
+    }
+    walkPlain(branch, baseOff)
+    return parts.join('')
+  }
+
   const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
     if (item.kind === 'chunk') {
       renderChunk(item, baseOff)
     } else if (item.kind === 'container') {
       const k = kinds[item.kindId]
+      const pluginDef = plugins?.getByKind(k)
+      if (pluginDef) {
+        const savedLen = out.length
+        visit(item.body, baseOff + item.leading)
+        const childrenHtml = out.splice(savedLen).join('')
+        out.push(pluginDef.render({
+          occurrenceId: item.occurrenceId,
+          kindName: k,
+          utf16Start: baseOff,
+          utf16End: baseOff + item.utf16Width,
+          attrText: item.attrText ?? extractSourceAttrText(source, baseOff, item.leading),
+          innerText: source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing),
+          childrenHtml,
+        }))
+        return
+      }
+      if (EFFECT_KINDS.has(k)) {
+        const attrRaw = stripAttrEq(item.attrText ?? extractSourceAttrText(source, baseOff, item.leading))
+        const plain = extractBranchPlainText(item.body, baseOff + item.leading)
+        const paint = createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw)))
+        if (activePaint) skipEffectPaint(activePaint, plain)
+        const outerPaint = activePaint
+        const outerMute = paintMuteDepth
+        activePaint = paint
+        paintMuteDepth = 0
+        out.push(`<span${inlineNodeAttr(item.occurrenceId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
+        visit(item.body, baseOff + item.leading)
+        out.push('</span>')
+        activePaint = outerPaint
+        paintMuteDepth = outerMute
+        return
+      }
       if (k === 'imagemap') {
         eatNewlinesRemaining = 0
         eatFromGhost = false
@@ -1767,7 +1914,10 @@ export function renderVNextDocumentHtml(
       }
       const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
       if (suppressesAutolink) suppressAutolinkDepth++
+      const mutesPaint = activePaint !== null && k === 'color'
+      if (mutesPaint) paintMuteDepth++
       visit(item.body, baseOff + item.leading)
+      if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
         if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {

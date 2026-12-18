@@ -21,7 +21,6 @@ import type { VNextDocumentRevision } from './DocumentRevision'
 import {
   findVNextAncestorChain,
   findVNextNodeView,
-  getVNextRootView,
   mergeAdjacentNodesPlan,
   unwrapNodePlan,
   type VNextNodeView,
@@ -39,9 +38,9 @@ import {
   type VNextPlannedEdit,
 } from './VNextEditPlan'
 import {
-  flattenOsuNestingVNextRule,
-  shortenHexVNextRule,
-} from './VNextTransforms'
+  VNEXT_FLAG_HAS_BOLD,
+  VNEXT_FLAG_HAS_COLOR,
+} from './VNextParser'
 
 // ─── Code Fix Registry ───────────────────────────────────────────────────────
 
@@ -84,7 +83,87 @@ function resolveAutomatic(p: VNextCodeFixProvider, d: VNextDiagnostic, rev: VNex
   return typeof p.isAutomatic === 'function' ? p.isAutomatic(d, rev) : p.isAutomatic
 }
 
-// ─── Built-in Code Fix Providers (for VNextDiagnostics) ──────────────────────
+const FIX_INLINE_WRAPPERS = new Set([
+  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'url', 'email',
+])
+const FIX_OSU_BLOCKS = new Set([
+  'box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading',
+])
+const FIX_HEX6_RE = /^#([0-9a-f]{6})$/i
+
+function shortenHexEditForColorNode(
+  rev: VNextDocumentRevision,
+  node: VNextNodeView,
+): { start: number; end: number; insertedText: string; label: string } | null {
+  if (node.kindName !== 'color' || node.leading < 15) return null
+  const open = rev.source.slice(node.utf16Start, node.innerStart)
+  const eq = open.indexOf('=')
+  if (eq <= 0 || !open.endsWith(']')) return null
+  const trimmed = open.slice(eq + 1, -1).trim()
+  const quote =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ? trimmed[0]
+      : ''
+  const innerHex = quote ? trimmed.slice(1, -1) : trimmed
+  const m = FIX_HEX6_RE.exec(innerHex)
+  if (!m) return null
+  const h = m[1]
+  if (
+    h[0].toLowerCase() !== h[1].toLowerCase() ||
+    h[2].toLowerCase() !== h[3].toLowerCase() ||
+    h[4].toLowerCase() !== h[5].toLowerCase()
+  ) {
+    return null
+  }
+  const short = `#${h[0]}${h[2]}${h[4]}`
+  const hexIdx = open.indexOf(innerHex, eq + 1)
+  if (hexIdx <= 0) return null
+  return {
+    start: node.utf16Start + hexIdx,
+    end: node.utf16Start + hexIdx + innerHex.length,
+    insertedText: short,
+    label: `Shorten ${innerHex} to ${short}`,
+  }
+}
+
+function liftOsuNestingAtDiagnostic(d: VNextDiagnostic, rev: VNextDocumentRevision): readonly Utf16Edit[] {
+  const ancestors = findVNextAncestorChain(rev.syntax, d.start)
+  for (let i = 1; i < ancestors.length; i++) {
+    const node = ancestors[i]
+    if (
+      !FIX_INLINE_WRAPPERS.has(node.kindName) ||
+      node.leading <= 0 ||
+      node.trailing <= 0 ||
+      node.utf16Start > d.start ||
+      node.utf16End < d.end
+    ) {
+      continue
+    }
+    const kids = node.children()
+    const blockKids = kids.filter((k) => FIX_OSU_BLOCKS.has(k.kindName))
+    if (blockKids.length === 0) continue
+
+    const openTag = rev.source.slice(node.utf16Start, node.innerStart)
+    const closeTag = rev.source.slice(node.innerEnd, node.utf16End)
+    const segments: string[] = []
+    let cursor = node.innerStart
+    for (const blk of blockKids) {
+      if (blk.utf16Start > cursor) {
+        const before = rev.source.slice(cursor, blk.utf16Start)
+        segments.push(before.trim().length > 0 ? openTag + before + closeTag : before)
+      }
+      segments.push(rev.source.slice(blk.utf16Start, blk.utf16End))
+      cursor = blk.utf16End
+    }
+    if (cursor < node.innerEnd) {
+      const tail = rev.source.slice(cursor, node.innerEnd)
+      segments.push(tail.trim().length > 0 ? openTag + tail + closeTag : tail)
+    }
+    return [{ start: node.utf16Start, end: node.utf16End, insertedText: segments.join('') }]
+  }
+  return []
+}
 
 function builtInCodeFixProviders(): VNextCodeFixProvider[] {
   return [
@@ -326,10 +405,7 @@ function builtInCodeFixProviders(): VNextCodeFixProvider[] {
       isAutomatic: false,
       priority: 85,
       computeEdits(d, rev) {
-        const all = flattenOsuNestingVNextRule.run(rev)
-        const hit = all.find((e) => e.start <= d.start && e.end >= d.end)
-        if (!hit) return []
-        return [{ start: hit.start, end: hit.end, insertedText: hit.insertedText }]
+        return liftOsuNestingAtDiagnostic(d, rev)
       },
     },
     {
@@ -409,31 +485,73 @@ export class VNextRefactoringRegistry {
   }
 }
 
-function findAdjacentBoldPair(rev: VNextDocumentRevision, offset: Utf16Offset): [VNextNodeView, VNextNodeView] | null {
-  const visit = (node: VNextNodeView): [VNextNodeView, VNextNodeView] | null => {
-    const kids = node.children()
-    for (let i = 0; i < kids.length; i++) {
-      const cur = kids[i]
-      if (i + 1 < kids.length) {
-        const next = kids[i + 1]
-        if (
-          cur.kindName === 'bold' &&
-          next.kindName === 'bold' &&
-          cur.utf16End === next.utf16Start &&
-          offset >= cur.utf16Start &&
-          offset <= next.utf16End
-        ) {
-          return [cur, next]
+function findAdjacentBoldPair(ctx: VNextRefactoringContext): [VNextNodeView, VNextNodeView] | null {
+  const rev = ctx.revision
+  if ((rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_BOLD) === 0) return null
+  const offset = ctx.offset
+
+  const checkBoldAt = (probeOffset: number): [VNextNodeView, VNextNodeView] | null => {
+    const chain = probeOffset === offset ? ctx.ancestors : findVNextAncestorChain(rev.syntax, probeOffset)
+    for (let i = chain.length - 1; i >= 1; i--) {
+      const node = chain[i]
+      if (node.kindName !== 'bold') continue
+      if (offset < node.utf16Start || offset > node.utf16End) continue
+      const parent = chain[i - 1]
+      // Check immediately adjacent left/right sibling via O(log N) boundary probe
+      if (node.utf16End < parent.innerEnd) {
+        const rightChain = findVNextAncestorChain(rev.syntax, node.utf16End)
+        for (let r = rightChain.length - 1; r >= 1; r--) {
+          if (rightChain[r - 1].occurrenceId === parent.occurrenceId) {
+            const right = rightChain[r]
+            if (right.kindName === 'bold' && right.utf16Start === node.utf16End) {
+              return [node, right]
+            }
+            break
+          }
         }
       }
-      if (offset >= cur.utf16Start && offset <= cur.utf16End) {
-        const inner = visit(cur)
-        if (inner) return inner
+      if (node.utf16Start > parent.innerStart) {
+        const leftChain = findVNextAncestorChain(rev.syntax, node.utf16Start - 1)
+        for (let l = leftChain.length - 1; l >= 1; l--) {
+          if (leftChain[l - 1].occurrenceId === parent.occurrenceId) {
+            const left = leftChain[l]
+            if (left.kindName === 'bold' && left.utf16End === node.utf16Start) {
+              return [left, node]
+            }
+            break
+          }
+        }
       }
     }
     return null
   }
-  return visit(getVNextRootView(rev.syntax))
+
+  const direct = checkBoldAt(offset)
+  if (direct) return direct
+  if (offset > 0) return checkBoldAt(offset - 1)
+  return null
+}
+
+function findShortenableHexAtSpan(ctx: VNextRefactoringContext): { start: number; end: number; insertedText: string; label: string } | null {
+  const rev = ctx.revision
+  if ((rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0) return null
+  const { start, end } = ctx.span
+  for (let i = ctx.ancestors.length - 1; i >= 1; i--) {
+    const a = ctx.ancestors[i]
+    if (a.kindName !== 'color') continue
+    const edit = shortenHexEditForColorNode(rev, a)
+    if (edit && edit.start <= end && edit.end >= start) return edit
+  }
+  if (end > start) {
+    const endChain = findVNextAncestorChain(rev.syntax, end > 0 ? end - 1 : 0)
+    for (let i = endChain.length - 1; i >= 1; i--) {
+      const a = endChain[i]
+      if (a.kindName !== 'color') continue
+      const edit = shortenHexEditForColorNode(rev, a)
+      if (edit && edit.start <= end && edit.end >= start) return edit
+    }
+  }
+  return null
 }
 
 function builtInRefactorings(): VNextRefactoringProvider[] {
@@ -442,9 +560,9 @@ function builtInRefactorings(): VNextRefactoringProvider[] {
       id: 'combine-bolds',
       title: 'Combine adjacent bold sections',
       kinds: ['refactor.rewrite'],
-      matches: (ctx) => findAdjacentBoldPair(ctx.revision, ctx.offset) !== null,
+      matches: (ctx) => findAdjacentBoldPair(ctx) !== null,
       plan: (ctx) => {
-        const pair = findAdjacentBoldPair(ctx.revision, ctx.offset)
+        const pair = findAdjacentBoldPair(ctx)
         if (!pair) return null
         return mergeAdjacentNodesPlan(ctx.revision, pair[0].occurrenceId, pair[1].occurrenceId)
       },
@@ -494,13 +612,9 @@ function builtInRefactorings(): VNextRefactoringProvider[] {
       id: 'shorten-hex-at-cursor',
       title: 'Shorten 6-digit hex color',
       kinds: ['refactor.rewrite'],
-      matches: (ctx) => {
-        const edits = shortenHexVNextRule.run(ctx.revision)
-        return edits.some((e) => e.start <= ctx.span.end && e.end >= ctx.span.start)
-      },
+      matches: (ctx) => findShortenableHexAtSpan(ctx) !== null,
       plan: (ctx) => {
-        const edits = shortenHexVNextRule.run(ctx.revision)
-        const hit = edits.find((e) => e.start <= ctx.span.end && e.end >= ctx.span.start)
+        const hit = findShortenableHexAtSpan(ctx)
         if (!hit) return null
         return createEditPlan(
           ctx.revision,

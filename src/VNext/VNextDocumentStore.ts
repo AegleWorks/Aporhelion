@@ -71,6 +71,7 @@ export interface VNextStoreTelemetry {
 
 export class VNextDocumentStore {
   private _current: VNextDocumentRevision
+  private _savedRevisionId: RevisionId
   private readonly revisions = new Map<RevisionId, VNextDocumentRevision>()
   /** Parent -> ordered child revision IDs (supports branching undo/redo DAG). */
   private readonly children = new Map<RevisionId, RevisionId[]>()
@@ -102,6 +103,7 @@ export class VNextDocumentStore {
 
   private constructor(initial: VNextDocumentRevision, maxHistoryRevisions = 256) {
     this._current = initial
+    this._savedRevisionId = initial.id
     this.maxHistoryRevisions = maxHistoryRevisions
     this.revisions.set(initial.id, initial)
   }
@@ -126,6 +128,8 @@ export class VNextDocumentStore {
   get current(): VNextDocumentRevision { return this._current }
   get canUndo(): boolean { return this._current.parentRevisionId !== null }
   get canRedo(): boolean { return (this.children.get(this._current.id)?.length ?? 0) > 0 }
+  get isDirty(): boolean { return this._current.id !== this._savedRevisionId }
+  markSaved(): void { this._savedRevisionId = this._current.id }
 
   getRevision(id: RevisionId): VNextDocumentRevision | undefined {
     return this.revisions.get(id)
@@ -200,6 +204,7 @@ export class VNextDocumentStore {
       this.children.set(base.id, list)
       this.preferredChild.set(base.id, next.id)
       this._current = next
+      this.diagnosticsOverlay.advanceTagBalance(next)
       this.pruneHistoryIfNeeded()
       const scope = next.deltaFromParent?.repairScope
       this.recordRepairScope(scope)
@@ -291,8 +296,10 @@ export class VNextDocumentStore {
     this.escalated.totalEscalated++
     this.escalated.totalDurationMs += durationMs
     if (durationMs > this.escalated.maxDurationMs) this.escalated.maxDurationMs = durationMs
-    const replaced = base.source.slice(edit.start, edit.end)
-    const hasBrackets = /[\[\]\n]/.test(edit.insertedText) || /[\[\]\n]/.test(replaced)
+    const replacedEnd = Math.min(edit.end, edit.start + 4096)
+    const replaced = replacedEnd > edit.start ? base.source.slice(edit.start, replacedEnd) : ''
+    const insSample = edit.insertedText.length > 4096 ? edit.insertedText.slice(0, 4096) : edit.insertedText
+    const hasBrackets = /[\[\]\n]/.test(insSample) || /[\[\]\n]/.test(replaced)
     if (hasBrackets) {
       this.escalated.causes.structuralBracketEdit++
     } else if (base.dialectConfig.pairing === 'osu') {
@@ -335,6 +342,7 @@ export class VNextDocumentStore {
     const target = this.revisions.get(revisionId)
     if (!target) return null
     this._current = target
+    this.diagnosticsOverlay.advanceTagBalance(target)
     return target
   }
 

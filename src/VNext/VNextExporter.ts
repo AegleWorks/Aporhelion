@@ -8,7 +8,18 @@
  */
 
 import type { SourceSnapshot, Utf16Offset } from './contracts'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk, VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk, type VNextSyntaxSnapshot } from './SyntaxSnapshot'
+import {
+  VNEXT_EXT_HAS_EFFECT,
+  VNEXT_EXT_HAS_IMAGEMAP,
+  VNEXT_EXT_HAS_OSU_UNWRAP,
+  VNEXT_EXT_HAS_RICH_TITLE,
+  VNEXT_EXT_HAS_SYNTHETIC,
+  VNEXT_FLAG_HAS_DOLLAR,
+  VNEXT_FLAG_HAS_FONT_SIZE,
+  VNEXT_FLAG_HAS_HEADING,
+  VNEXT_FLAG_HAS_SAME_NAME_NEST,
+} from './VNextParser'
 import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { toTokenResolver, type TokenResolverFn, type TokenSource } from '../Tokens'
@@ -69,16 +80,20 @@ export interface VNextExportResult {
   readonly materializeMs: number
 }
 
+const OSU_REWRITE_EXT_MASK =
+  VNEXT_EXT_HAS_SYNTHETIC |
+  VNEXT_EXT_HAS_OSU_UNWRAP |
+  VNEXT_EXT_HAS_EFFECT |
+  VNEXT_EXT_HAS_IMAGEMAP |
+  VNEXT_EXT_HAS_RICH_TITLE
+
+const OSU_REWRITE_FLAG_MASK =
+  VNEXT_FLAG_HAS_HEADING |
+  VNEXT_FLAG_HAS_FONT_SIZE |
+  VNEXT_FLAG_HAS_SAME_NAME_NEST
+
 function hasAnySyntheticText(item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch): boolean {
-  if (item.kind === 'chunk') return item.auxSyntheticCount > 0
-  if (item.kind === 'container') {
-    if (item.syntheticText !== undefined) return true
-    return hasAnySyntheticText(item.body)
-  }
-  for (let i = 0; i < item.children.length; i++) {
-    if (hasAnySyntheticText(item.children[i])) return true
-  }
-  return false
+  return (item.extFlagsMask & VNEXT_EXT_HAS_SYNTHETIC) !== 0
 }
 
 const SYNTHETIC_TRANSPARENT_KINDS: ReadonlySet<string> = new Set([
@@ -523,21 +538,34 @@ function serializeVNextSnapshotToBBCode(
   }
 
   const emitChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset) => {
+    const cols = readChunkColumnsInternal(chunk)
+    const cStart = cols.startDelta
+    const cWidth = cols.width
+    const cLead = cols.leading
+    const cTrail = cols.trailing
+    const cSub = cols.subtreeSize
+    const cKinds = cols.kindIds
+    const cAttr = cols.attrTexts
+    const cSyn = cols.syntheticTexts
+    const cTitle = cols.titleSubtrees
+    const cRoots = cols.rootSlots
+    const kinds = snapshot.kinds
+
     const emitSlot = (slot: number) => {
-      const s = baseOff + chunk.startDelta(slot)
-      const w = chunk.width(slot)
-      const sz = chunk.subtreeSize(slot)
+      const s = baseOff + cStart[slot]
+      const w = cWidth[slot]
+      const sz = cSub[slot]
       if (sz === 1) {
-        const kind = snapshot.kinds[chunk.kindId(slot)] ?? 'text'
-        const syn = chunk.syntheticText(slot)
+        const kind = kinds[cKinds[slot]] ?? 'text'
+        const syn = cSyn?.get(slot)
         if (syn !== undefined) {
           const text = tokenResolver && kind === 'text' ? expandTokenRefs(syn, tokenResolver) : syn
           parts.push(kind !== 'text' || text.length === 0 ? text
             : activePaint !== null ? paintText(activePaint, text, pendingColor) : inColor(pendingColor, text))
           return
         }
-        const attr = chunk.attrText(slot) ?? ''
-        if (w === 0 && chunk.leading(slot) === 0 && chunk.trailing(slot) === 0) {
+        const attr = cAttr?.get(slot) ?? ''
+        if (w === 0 && cLead[slot] === 0 && cTrail[slot] === 0) {
           parts.push(formatElementForTarget(kind, attr, '', '', '', target, tokenResolver))
           return
         }
@@ -553,10 +581,10 @@ function serializeVNextSnapshotToBBCode(
         parts.push(kind === 'text' ? inColor(pendingColor, text) : text)
         return
       }
-      const l = chunk.leading(slot)
-      const t = chunk.trailing(slot)
-      const kind = snapshot.kinds[chunk.kindId(slot)] ?? 'document'
-      const attr = chunk.attrText(slot) ?? ''
+      const l = cLead[slot]
+      const t = cTrail[slot]
+      const kind = kinds[cKinds[slot]] ?? 'document'
+      const attr = cAttr?.get(slot) ?? ''
       const openRaw = l > 0 ? source.slice(s, s + l) : ''
       const closeRaw = t > 0 ? source.slice(s + w - t, s + w) : ''
       const emitChildren = () => {
@@ -564,7 +592,7 @@ function serializeVNextSnapshotToBBCode(
         const end = slot + sz
         while (child < end) {
           emitSlot(child)
-          child += chunk.subtreeSize(child)
+          child += cSub[child]
         }
       }
 
@@ -581,7 +609,7 @@ function serializeVNextSnapshotToBBCode(
         const before = parts.length
         emitChildren()
         const inner = parts.splice(before).join('')
-        const titleAttr = osuBoxTitleAttr(kind, chunk.titleSubtree(slot), attr, openRaw)
+        const titleAttr = osuBoxTitleAttr(kind, cTitle?.get(slot), attr, openRaw)
         parts.push(titleAttr !== undefined
           ? `[box${titleAttr}]${inner}[/box]`
           : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
@@ -589,7 +617,7 @@ function serializeVNextSnapshotToBBCode(
 
       const emitNode = () => emitColorScoped(kind, attr, openRaw, () => {
         for (let idx = slot + 1; idx < slot + sz; idx++) {
-          const k = snapshot.kinds[chunk.kindId(idx)]
+          const k = kinds[cKinds[idx]]
           if (k === 'color' || OSU_EFFECT_KINDS.has(k)) return true
         }
         return false
@@ -602,7 +630,7 @@ function serializeVNextSnapshotToBBCode(
 
       emitNode()
     }
-    for (let r = 0; r < chunk.rootCount; r++) emitSlot(chunk.rootSlot(r))
+    for (let r = 0; r < chunk.rootCount; r++) emitSlot(cRoots[r])
   }
 
   const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
@@ -656,6 +684,20 @@ function serializeVNextSnapshotToBBCode(
   return parts.join('')
 }
 
+function readSourcePassThrough(source: SourceSnapshot): string {
+  const len = source.utf16Length
+  if (len === 0) return ''
+  const reader = source.reader
+  if (typeof reader === 'string' || reader.isMaterialized || len <= 16_384) {
+    return source.slice(0, len)
+  }
+  const parts: string[] = []
+  for (let off = 0; off < len; off += 16_384) {
+    parts.push(source.slice(off, Math.min(len, off + 16_384)))
+  }
+  return parts.join('')
+}
+
 /**
  * Detailed lossless BBCode export measuring pass-through decision vs.
  * full string materialization from EditedText separately.
@@ -674,7 +716,7 @@ export function exportVNextBBCodeDetailed(
 
   const t1 = performance.now()
   const text = canPassThrough
-    ? source.slice(0, source.utf16Length)
+    ? readSourcePassThrough(source)
     : serializeVNextSnapshotToBBCode(snapshot, source)
   const materializeMs = performance.now() - t1
 
@@ -690,8 +732,21 @@ export function exportVNextBBCode(
   const target: VNextExportTarget = options?.target ?? 'miliastry'
   const shouldResolve = options?.resolveTokens !== undefined ? options.resolveTokens : target === 'osu'
   const tokenResolver = shouldResolve ? toTokenResolver(options?.tokens) : undefined
-  if (target === 'osu' || target === 'lyne' || tokenResolver !== undefined) {
+  const root = snapshot.root
+  const needsTokens = tokenResolver !== undefined && (root.flagsMask & VNEXT_FLAG_HAS_DOLLAR) !== 0
+  if (target === 'osu') {
+    if (
+      !needsTokens &&
+      snapshot.utf16Width === source.utf16Length &&
+      (root.extFlagsMask & OSU_REWRITE_EXT_MASK) === 0 &&
+      (root.flagsMask & OSU_REWRITE_FLAG_MASK) === 0
+    ) {
+      return readSourcePassThrough(source)
+    }
     return serializeVNextSnapshotToBBCode(snapshot, source, target, tokenResolver)
   }
-  return exportVNextBBCodeDetailed(snapshot, source, !hasAnySyntheticText(snapshot.root)).text
+  if (target === 'lyne' || needsTokens) {
+    return serializeVNextSnapshotToBBCode(snapshot, source, target, tokenResolver)
+  }
+  return exportVNextBBCodeDetailed(snapshot, source, !hasAnySyntheticText(root)).text
 }

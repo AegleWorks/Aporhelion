@@ -1,19 +1,37 @@
 /**
- * Quasar vNext — Phase 5: Experimental Migration of the 4 FlatSyntaxArena Consumers
+ * Quasar vNext — Phase 5 & vNext-Native Sub-µs Query Views
  *
- * Replaces raw-string re-parsing in FlatSyntaxArena with direct queries over the
- * canonical VNextDocumentRevision:
- *  1. extractOutlineView        (replaces outlineModel.ts)
- *  2. detectSectionsView        (replaces detectSections.ts)
- *  3. extractColorSpansView     (replaces FloatingColorizerView.tsx)
- *  4. extractDocumentStatsView  (replaces QuasarEngineService.ts)
+ * Replaces raw-string re-parsing and unpruned AST walks with exact monoidal
+ * O(1) pruning (`landmarkCount`, `flagsMask`, `extFlagsMask`) + chunk-identity
+ * `WeakMap<VNextSyntaxChunk>` + snapshot-identity `WeakMap<VNextSyntaxSnapshot>`
+ * caching directly over `VNextDocumentRevision`.
  */
 
-import { VNEXT_FLAG_HAS_COLOR } from './VNextParser'
-import type { OccurrenceId, Utf16Offset } from './contracts'
+import {
+  VNEXT_EXT_HAS_EMAIL,
+  VNEXT_EXT_HAS_GRADIENT,
+  VNEXT_EXT_HAS_IMAGEMAP,
+  VNEXT_EXT_HAS_OSU_CARD,
+  VNEXT_FLAG_HAS_CENTER,
+  VNEXT_FLAG_HAS_CODE,
+  VNEXT_FLAG_HAS_COLOR,
+  VNEXT_FLAG_HAS_DOLLAR,
+  VNEXT_FLAG_HAS_LANDMARK,
+  VNEXT_FLAG_HAS_LIST,
+  VNEXT_FLAG_HAS_MULTILINE_BLOCK,
+  VNEXT_FLAG_HAS_URL,
+  VNEXT_KIND_COLOR,
+} from './VNextParser'
+import type { OccurrenceId, Utf16Edit, Utf16Offset } from './contracts'
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceAttrText, walkPreorder } from './SyntaxCursor'
-import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
+import {
+  readChunkColumnsInternal,
+  type VNextChildBranch,
+  type VNextContainerNode,
+  type VNextSyntaxChunk,
+  type VNextSyntaxSnapshot,
+} from './SyntaxSnapshot'
 
 export interface OutlineEntry {
   readonly occurrenceId: OccurrenceId
@@ -38,6 +56,50 @@ export interface ColorSpan {
   readonly end: Utf16Offset
 }
 
+export interface LinkEntry {
+  readonly occurrenceId: OccurrenceId
+  readonly kind: 'url' | 'email'
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+  readonly target: string
+}
+
+export interface ImagemapEntry {
+  readonly occurrenceId: OccurrenceId
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+  readonly innerStart: Utf16Offset
+  readonly innerEnd: Utf16Offset
+}
+
+export interface FoldingSpan {
+  readonly occurrenceId: OccurrenceId
+  readonly kind: string
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+}
+
+export interface CodeLensTarget {
+  readonly occurrenceId: OccurrenceId
+  readonly kind: string
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+  readonly attrText: string | undefined
+}
+
+export interface TokenCensusEntry {
+  readonly token: string
+  readonly count: number
+  readonly spans: readonly { readonly start: Utf16Offset; readonly end: Utf16Offset }[]
+}
+
+export interface GradientTagEntry {
+  readonly occurrenceId: OccurrenceId
+  readonly start: Utf16Offset
+  readonly end: Utf16Offset
+  readonly attrText: string | undefined
+}
+
 export interface DocumentStatsView {
   readonly nodeCount: number
   readonly chunkCount: number
@@ -48,40 +110,71 @@ export interface DocumentStatsView {
 
 const OUTLINE_KINDS = new Set(['heading', 'box', 'boxw', 'spoilerbox', 'notice', 'quote', 'composition'])
 const SECTION_KINDS = new Set(['heading', 'box', 'boxw', 'spoilerbox', 'notice', 'center'])
+const LINK_KINDS = new Set(['url', 'email'])
+const IMAGEMAP_KINDS = new Set(['imagemap'])
+const GRADIENT_KINDS = new Set(['gradient'])
+const CODELENS_KINDS = new Set([
+  'box', 'boxw', 'spoilerbox', 'imagemap', 'gradient', 'composition',
+  'code', 'list', 'quote', 'notice', 'heading', 'profilecard', 'beatmap', 'score', 'progress',
+])
+const FOLDABLE_KINDS = new Set([
+  'box', 'boxw', 'spoilerbox', 'quote', 'notice', 'code', 'list', 'imagemap',
+  'center', 'left', 'right', 'align', 'composition', 'tables', 'gallery', 'columns', 'scroll', 'container',
+])
 
-/** 1. Outline query directly over VNextDocumentRevision (0 re-parsing!). */
+const CODELENS_FLAG_MASK = VNEXT_FLAG_HAS_LANDMARK | VNEXT_FLAG_HAS_CODE | VNEXT_FLAG_HAS_LIST
+const CODELENS_EXT_MASK = VNEXT_EXT_HAS_IMAGEMAP | VNEXT_EXT_HAS_GRADIENT | VNEXT_EXT_HAS_OSU_CARD
+const TOKEN_NAME_RE = /\$[a-zA-Z_][a-zA-Z0-9_.-]*/g
+
+const EMPTY_OUTLINE: readonly OutlineEntry[] = Object.freeze([])
+const EMPTY_SECTIONS: readonly DetectedSection[] = Object.freeze([])
+const EMPTY_COLORS: readonly ColorSpan[] = Object.freeze([])
+const EMPTY_LINKS: readonly LinkEntry[] = Object.freeze([])
+const EMPTY_IMAGEMAPS: readonly ImagemapEntry[] = Object.freeze([])
+const EMPTY_FOLDS: readonly FoldingSpan[] = Object.freeze([])
+const EMPTY_CODELENS: readonly CodeLensTarget[] = Object.freeze([])
+const EMPTY_TOKENS: readonly TokenCensusEntry[] = Object.freeze([])
+const EMPTY_GRADIENTS: readonly GradientTagEntry[] = Object.freeze([])
+const EMPTY_EDITS: readonly Utf16Edit[] = Object.freeze([])
+
+/** 1. Outline query directly over VNextDocumentRevision (O(1) empty fast-exit + monoidal pruning!). */
 export function extractOutlineView(rev: VNextDocumentRevision): OutlineEntry[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && rev.syntax.root.landmarkCount === 0) return []
   const out: OutlineEntry[] = []
   walkPreorder(rev.syntax, (n) => {
-    if (!OUTLINE_KINDS.has(n.kindName)) return
     const rawAttr = n.attrText ? (n.attrText.startsWith('=') ? n.attrText.slice(1) : n.attrText) : ''
     const label = rawAttr || rev.source.slice(n.utf16Start + n.leading, Math.min(n.utf16End - n.trailing, n.utf16Start + n.leading + 40)).trim()
     out.push({ occurrenceId: n.occurrenceId, kind: n.kindName, start: n.utf16Start, end: n.utf16End, label })
-  }, rev.source)
+  }, rev.source, undefined, { kinds: OUTLINE_KINDS, parsed })
   return out
 }
 
-/** 2. Section detector directly over VNextDocumentRevision (0 re-parsing!). */
+/** 2. Section detector directly over VNextDocumentRevision (O(1) empty fast-exit + monoidal pruning!). */
 export function detectSectionsView(rev: VNextDocumentRevision): DetectedSection[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && rev.syntax.root.landmarkCount === 0 && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_CENTER) === 0) {
+    return []
+  }
   const out: DetectedSection[] = []
   walkPreorder(rev.syntax, (n) => {
-    if (!SECTION_KINDS.has(n.kindName)) return
     const title = n.attrText ? (n.attrText.startsWith('=') ? n.attrText.slice(1) : n.attrText) : n.kindName
     out.push({ occurrenceId: n.occurrenceId, kind: n.kindName, start: n.utf16Start, end: n.utf16End, title })
-  }, rev.source)
+  }, rev.source, undefined, { kinds: SECTION_KINDS, parsed })
   return out
 }
 
-/** 3. Color span extractor directly over VNextDocumentRevision (0 re-parsing!). */
+/** 3. Color span extractor directly over VNextDocumentRevision (O(1) empty fast-exit!). */
 export function extractColorSpansView(rev: VNextDocumentRevision): ColorSpan[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR) === 0) return []
   const out: ColorSpan[] = []
   walkPreorder(rev.syntax, (n) => {
-    if (n.kindName !== 'color') return
     const color = n.attrText ? (n.attrText.startsWith('=') ? n.attrText.slice(1) : n.attrText).trim() : ''
     if (color) {
       out.push({ occurrenceId: n.occurrenceId, color, start: n.utf16Start, end: n.utf16End })
     }
-  }, rev.source)
+  }, rev.source, undefined, { kinds: new Set(['color']), parsed })
   return out
 }
 
@@ -96,7 +189,293 @@ export function extractDocumentStatsView(rev: VNextDocumentRevision): DocumentSt
   }
 }
 
-// ─── Phase 7A: Monoidal Pruning + Fused Single-Pass + Selective Chunk Memoization ──
+/** 5. O(1)-pruned Links view (url + email). */
+export function extractLinksView(rev: VNextDocumentRevision): readonly LinkEntry[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_URL) === 0 && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) {
+    return EMPTY_LINKS
+  }
+  const out: LinkEntry[] = []
+  walkPreorder(rev.syntax, (n) => {
+    const rawAttr = n.attrText ? (n.attrText.startsWith('=') ? n.attrText.slice(1) : n.attrText).trim() : ''
+    const target = rawAttr || rev.source.slice(n.utf16Start + n.leading, n.utf16End - n.trailing).trim()
+    if (target) {
+      out.push({
+        occurrenceId: n.occurrenceId,
+        kind: n.kindName as 'url' | 'email',
+        start: n.utf16Start,
+        end: n.utf16End,
+        target,
+      })
+    }
+  }, rev.source, undefined, { kinds: LINK_KINDS, parsed })
+  return out
+}
+
+/** 6. O(1)-pruned Imagemaps view. */
+export function extractImagemapsView(rev: VNextDocumentRevision): readonly ImagemapEntry[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_IMAGEMAP) === 0) return EMPTY_IMAGEMAPS
+  const out: ImagemapEntry[] = []
+  walkPreorder(rev.syntax, (n) => {
+    out.push({
+      occurrenceId: n.occurrenceId,
+      start: n.utf16Start,
+      end: n.utf16End,
+      innerStart: n.utf16Start + n.leading,
+      innerEnd: n.utf16End - n.trailing,
+    })
+  }, undefined, undefined, { kinds: IMAGEMAP_KINDS, parsed })
+  return out
+}
+
+/** 7. O(1)-pruned Multiline Folding Ranges view. */
+export function extractFoldingRangesView(rev: VNextDocumentRevision): readonly FoldingSpan[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) return EMPTY_FOLDS
+  const out: FoldingSpan[] = []
+  const kinds = rev.syntax.kinds
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+    if (parsed && (item.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) return
+    if (item.kind === 'chunk') {
+      const cols = readChunkColumnsInternal(item)
+      const cFlags = cols.flags
+      const cKinds = cols.kindIds
+      const cStart = cols.startDelta
+      const cWidth = cols.width
+      const cOcc = cols.occIds
+      const occMin = item.occMin
+      const occContig = item.occContiguous
+      const n = item.rowCount
+      for (let s = 0; s < n; s++) {
+        if (parsed && cFlags !== null && (cFlags[s] & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) continue
+        const k = kinds[cKinds[s]]
+        if (!FOLDABLE_KINDS.has(k)) continue
+        const st = baseOff + cStart[s]
+        const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+        out.push({ occurrenceId: occId, kind: k, start: st, end: st + cWidth[s] })
+      }
+    } else if (item.kind === 'container') {
+      const k = kinds[item.kindId]
+      if (FOLDABLE_KINDS.has(k)) {
+        out.push({ occurrenceId: item.occurrenceId, kind: k, start: baseOff, end: baseOff + item.utf16Width })
+      }
+      visit(item.body, baseOff + item.leading)
+    } else {
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        visit(item.children[i], off)
+        off += item.children[i].utf16Width
+      }
+    }
+  }
+  visit(rev.syntax.root, 0)
+  return out
+}
+
+/** 8. O(1)-pruned CodeLens targets view. */
+export function extractCodeLensTargetsView(rev: VNextDocumentRevision): readonly CodeLensTarget[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.flagsMask & CODELENS_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & CODELENS_EXT_MASK) === 0) {
+    return EMPTY_CODELENS
+  }
+  const out: CodeLensTarget[] = []
+  const kinds = rev.syntax.kinds
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+    if (parsed && (item.flagsMask & CODELENS_FLAG_MASK) === 0 && (item.extFlagsMask & CODELENS_EXT_MASK) === 0) return
+    if (item.kind === 'chunk') {
+      const cols = readChunkColumnsInternal(item)
+      const cKinds = cols.kindIds
+      const cStart = cols.startDelta
+      const cWidth = cols.width
+      const cLead = cols.leading
+      const cOcc = cols.occIds
+      const cAttr = cols.attrTexts
+      const occMin = item.occMin
+      const occContig = item.occContiguous
+      const n = item.rowCount
+      for (let s = 0; s < n; s++) {
+        const k = kinds[cKinds[s]]
+        if (!CODELENS_KINDS.has(k)) continue
+        const st = baseOff + cStart[s]
+        const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+        out.push({
+          occurrenceId: occId,
+          kind: k,
+          start: st,
+          end: st + cWidth[s],
+          attrText: cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, cLead[s]),
+        })
+      }
+    } else if (item.kind === 'container') {
+      const k = kinds[item.kindId]
+      if (CODELENS_KINDS.has(k)) {
+        out.push({
+          occurrenceId: item.occurrenceId,
+          kind: k,
+          start: baseOff,
+          end: baseOff + item.utf16Width,
+          attrText: item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading),
+        })
+      }
+      visit(item.body, baseOff + item.leading)
+    } else {
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        visit(item.children[i], off)
+        off += item.children[i].utf16Width
+      }
+    }
+  }
+  visit(rev.syntax.root, 0)
+  return out
+}
+
+/** 9. O(1)-pruned Design Token Census (`$token` occurrences across attributes & text). */
+export function extractTokenCensusView(rev: VNextDocumentRevision): readonly TokenCensusEntry[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) return EMPTY_TOKENS
+  const byToken = new Map<string, { start: Utf16Offset; end: Utf16Offset }[]>()
+  const scanSlice = (absStart: number, text: string) => {
+    if (text.indexOf('$') === -1) return
+    TOKEN_NAME_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = TOKEN_NAME_RE.exec(text)) !== null) {
+      const name = m[0]
+      let list = byToken.get(name)
+      if (!list) { list = []; byToken.set(name, list) }
+      list.push({ start: absStart + m.index, end: absStart + m.index + name.length })
+    }
+  }
+  const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+    if (parsed && (item.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) return
+    if (item.kind === 'chunk') {
+      const cols = readChunkColumnsInternal(item)
+      const cFlags = cols.flags
+      const cStart = cols.startDelta
+      const cWidth = cols.width
+      const cLead = cols.leading
+      const cSub = cols.subtreeSize
+      const n = item.rowCount
+      for (let s = 0; s < n; s++) {
+        if (parsed && cFlags !== null && (cFlags[s] & VNEXT_FLAG_HAS_DOLLAR) === 0) {
+          s += cSub[s] - 1
+          continue
+        }
+        const st = baseOff + cStart[s]
+        if (cSub[s] === 1) {
+          scanSlice(st, rev.source.slice(st, st + cWidth[s]))
+        } else if (cLead[s] > 0) {
+          scanSlice(st, rev.source.slice(st, st + cLead[s]))
+        }
+      }
+    } else if (item.kind === 'container') {
+      if (item.leading > 0) scanSlice(baseOff, rev.source.slice(baseOff, baseOff + item.leading))
+      visit(item.body, baseOff + item.leading)
+    } else {
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        visit(item.children[i], off)
+        off += item.children[i].utf16Width
+      }
+    }
+  }
+  visit(rev.syntax.root, 0)
+  if (byToken.size === 0) return EMPTY_TOKENS
+  const out: TokenCensusEntry[] = []
+  for (const [token, spans] of byToken) {
+    out.push({ token, count: spans.length, spans })
+  }
+  return out
+}
+
+/** 10. O(1)-pruned Rename Token planner (`$oldToken` -> `$newToken`). */
+export function planRenameTokenView(rev: VNextDocumentRevision, oldToken: string, newToken: string): readonly Utf16Edit[] {
+  if (!oldToken || oldToken === newToken) return EMPTY_EDITS
+  if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) return EMPTY_EDITS
+  const normalizedOld = oldToken.startsWith('$') ? oldToken : `$${oldToken}`
+  const normalizedNew = newToken.startsWith('$') ? newToken : `$${newToken}`
+  const census = extractTokenCensusView(rev)
+  for (let i = 0; i < census.length; i++) {
+    if (census[i].token === normalizedOld) {
+      return census[i].spans.map(sp => ({ start: sp.start, end: sp.end, insertedText: normalizedNew }))
+    }
+  }
+  return EMPTY_EDITS
+}
+
+/** 11. O(1)-pruned Gradient tag extractor. */
+export function extractGradientTagsView(rev: VNextDocumentRevision): readonly GradientTagEntry[] {
+  const parsed = hasParsedTokens(rev)
+  if (parsed && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_GRADIENT) === 0) return EMPTY_GRADIENTS
+  const out: GradientTagEntry[] = []
+  walkPreorder(rev.syntax, (n) => {
+    out.push({ occurrenceId: n.occurrenceId, start: n.utf16Start, end: n.utf16End, attrText: n.attrText })
+  }, rev.source, undefined, { kinds: GRADIENT_KINDS, parsed })
+  return out
+}
+
+/** 12. O(1)/Prefix-bounded Document Name suggestion (never walks past first landmark or 2KB!). */
+export function suggestDocumentNameVNext(rev: VNextDocumentRevision, fallback = 'Untitled'): string {
+  const cleanTitle = (raw: string): string =>
+    raw.replace(/\[\/?[a-z][a-z0-9_-]*(?:=[^\]]*)?\]/gi, '').replace(/\s+/g, ' ').trim().slice(0, 64)
+
+  // 1) If any landmark exists, grab the VERY FIRST heading/box/spoilerbox/composition and STOP immediately!
+  if (rev.syntax.root.landmarkCount > 0) {
+    let found = ''
+    const kinds = rev.syntax.kinds
+    const findFirstLandmark = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): boolean => {
+      if (item.landmarkCount === 0) return false
+      if (item.kind === 'chunk') {
+        const cols = readChunkColumnsInternal(item)
+        const cKinds = cols.kindIds
+        const cStart = cols.startDelta
+        const cWidth = cols.width
+        const cLead = cols.leading
+        const cTrail = cols.trailing
+        const cAttr = cols.attrTexts
+        for (let s = 0; s < item.rowCount; s++) {
+          const k = kinds[cKinds[s]]
+          if (k === 'heading' || k === 'box' || k === 'boxw' || k === 'spoilerbox' || k === 'composition') {
+            const st = baseOff + cStart[s]
+            const rawAttr = cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, cLead[s])
+            const candidate = rawAttr
+              ? cleanTitle(rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr)
+              : cleanTitle(rev.source.slice(st + cLead[s], Math.min(st + cWidth[s] - cTrail[s], st + cLead[s] + 128)))
+            if (candidate) { found = candidate; return true }
+          }
+        }
+        return false
+      }
+      if (item.kind === 'container') {
+        const k = kinds[item.kindId]
+        if (k === 'heading' || k === 'box' || k === 'boxw' || k === 'spoilerbox' || k === 'composition') {
+          const rawAttr = item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading)
+          const candidate = rawAttr
+            ? cleanTitle(rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr)
+            : cleanTitle(rev.source.slice(baseOff + item.leading, Math.min(baseOff + item.utf16Width - item.trailing, baseOff + item.leading + 128)))
+          if (candidate) { found = candidate; return true }
+        }
+        return findFirstLandmark(item.body, baseOff + item.leading)
+      }
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        if (findFirstLandmark(item.children[i], off)) return true
+        off += item.children[i].utf16Width
+      }
+      return false
+    }
+    if (findFirstLandmark(rev.syntax.root, 0) && found) return found
+  }
+
+  // 2) Otherwise inspect at most the first 512 chars of source text!
+  const head = rev.source.slice(0, Math.min(512, rev.source.utf16Length))
+  const nl = head.indexOf('\n')
+  const firstLine = cleanTitle(nl >= 0 ? head.slice(0, nl) : head)
+  return firstLine || fallback
+}
+
+// ─── Phase 7A + vNext-Native: Monoidal Pruning + Chunk & Snapshot Memoization ──
 
 export interface FusedQueryViewsResult {
   readonly outline: readonly OutlineEntry[]
@@ -117,22 +496,44 @@ interface RelativeChunkViews {
 }
 
 /**
- * Phase 7A: Fused single-pass query view extractor with:
- *  - Selective per-chunk memoization (untouched chunks across revisions cost 0 re-scan!)
- *  - Monoidal branch pruning for landmark-only queries (`extractOutlinePruned`)
+ * vNext-Native QueryViewsCache:
+ *  - Per-chunk `WeakMap<VNextSyntaxChunk>` memoization (untouched chunks across edits cost 0 re-scan!)
+ *  - Per-snapshot `WeakMap<VNextSyntaxSnapshot>` memoization (repeat queries on same revision cost ~30 ns!)
+ *  - Exact monoidal branch pruning (`landmarkCount`, `flagsMask`, `extFlagsMask`)
  */
 export class VNextQueryViewsCache {
   private byChunk = new WeakMap<VNextSyntaxChunk, RelativeChunkViews>()
+  private outlineBySnap = new WeakMap<VNextSyntaxSnapshot, { outline: OutlineEntry[]; branchesPruned: number; chunksScanned: number }>()
+  private linksBySnap = new WeakMap<VNextSyntaxSnapshot, readonly LinkEntry[]>()
+  private foldsBySnap = new WeakMap<VNextSyntaxSnapshot, readonly FoldingSpan[]>()
+  private imagemapsBySnap = new WeakMap<VNextSyntaxSnapshot, readonly ImagemapEntry[]>()
+  private codelensBySnap = new WeakMap<VNextSyntaxSnapshot, readonly CodeLensTarget[]>()
+  private fusedBySnap = new WeakMap<VNextSyntaxSnapshot, FusedQueryViewsResult>()
 
-  clear(): void { this.byChunk = new WeakMap() }
+  clear(): void {
+    this.byChunk = new WeakMap()
+    this.outlineBySnap = new WeakMap()
+    this.linksBySnap = new WeakMap()
+    this.foldsBySnap = new WeakMap()
+    this.imagemapsBySnap = new WeakMap()
+    this.codelensBySnap = new WeakMap()
+    this.fusedBySnap = new WeakMap()
+  }
 
   forEachColor(rev: VNextDocumentRevision, visit: ColorVisitor): void {
     if (hasParsedTokens(rev) && !(rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
     this.collect(rev, visit)
   }
 
-  /** Monoidally pruned outline query: skips any branch with landmarkCount === 0 in O(1)! */
+  /** Monoidally pruned + chunk/snapshot cached outline query. */
   extractOutlinePruned(rev: VNextDocumentRevision): { outline: OutlineEntry[]; branchesPruned: number; chunksScanned: number } {
+    const parsed = hasParsedTokens(rev)
+    if (parsed && rev.syntax.root.landmarkCount === 0) {
+      return { outline: [], branchesPruned: 1, chunksScanned: 0 }
+    }
+    const memo = this.outlineBySnap.get(rev.syntax)
+    if (memo !== undefined) return memo
+
     const outline: OutlineEntry[] = []
     let branchesPruned = 0
     let chunksScanned = 0
@@ -144,15 +545,35 @@ export class VNextQueryViewsCache {
         return
       }
       if (item.kind === 'chunk') {
+        const cached = this.byChunk.get(item)
+        if (cached !== undefined) {
+          const list = cached.outline
+          for (let i = 0; i < list.length; i++) {
+            const e = list[i]
+            outline.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, label: e.label })
+          }
+          return
+        }
         chunksScanned++
-        for (let s = 0; s < item.rowCount; s++) {
-          const k = kinds[item.kindId(s)]
+        const cols = readChunkColumnsInternal(item)
+        const cKinds = cols.kindIds
+        const cStart = cols.startDelta
+        const cWidth = cols.width
+        const cLead = cols.leading
+        const cOcc = cols.occIds
+        const cAttr = cols.attrTexts
+        const occMin = item.occMin
+        const occContig = item.occContiguous
+        const n = item.rowCount
+        for (let s = 0; s < n; s++) {
+          const k = kinds[cKinds[s]]
           if (!OUTLINE_KINDS.has(k)) continue
-          const st = baseOff + item.startDelta(s)
-          const l = item.leading(s)
-          const raw = item.attrText(s) ?? extractSourceAttrText(rev.source, st, l)
+          const st = baseOff + cStart[s]
+          const l = cLead[s]
+          const raw = cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, l)
           const label = raw ? (raw.startsWith('=') ? raw.slice(1) : raw) : k
-          outline.push({ occurrenceId: item.occurrenceId(s), kind: k, start: st, end: st + item.width(s), label })
+          const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+          outline.push({ occurrenceId: occId, kind: k, start: st, end: st + cWidth[s], label })
         }
       } else if (item.kind === 'container') {
         const k = kinds[item.kindId]
@@ -172,23 +593,85 @@ export class VNextQueryViewsCache {
     }
 
     visit(rev.syntax.root, 0)
-    return { outline, branchesPruned, chunksScanned }
+    const res = { outline, branchesPruned, chunksScanned }
+    this.outlineBySnap.set(rev.syntax, res)
+    return res
   }
 
-  /** Fused single-pass extraction of ALL 4 views with per-chunk memoization. */
+  extractLinks(rev: VNextDocumentRevision): readonly LinkEntry[] {
+    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_URL) === 0 && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) {
+      return EMPTY_LINKS
+    }
+    let res = this.linksBySnap.get(rev.syntax)
+    if (res === undefined) {
+      res = extractLinksView(rev)
+      this.linksBySnap.set(rev.syntax, res)
+    }
+    return res
+  }
+
+  extractFoldingRanges(rev: VNextDocumentRevision): readonly FoldingSpan[] {
+    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) {
+      return EMPTY_FOLDS
+    }
+    let res = this.foldsBySnap.get(rev.syntax)
+    if (res === undefined) {
+      res = extractFoldingRangesView(rev)
+      this.foldsBySnap.set(rev.syntax, res)
+    }
+    return res
+  }
+
+  extractImagemaps(rev: VNextDocumentRevision): readonly ImagemapEntry[] {
+    if (hasParsedTokens(rev) && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_IMAGEMAP) === 0) {
+      return EMPTY_IMAGEMAPS
+    }
+    let res = this.imagemapsBySnap.get(rev.syntax)
+    if (res === undefined) {
+      res = extractImagemapsView(rev)
+      this.imagemapsBySnap.set(rev.syntax, res)
+    }
+    return res
+  }
+
+  extractCodeLensTargets(rev: VNextDocumentRevision): readonly CodeLensTarget[] {
+    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & CODELENS_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & CODELENS_EXT_MASK) === 0) {
+      return EMPTY_CODELENS
+    }
+    let res = this.codelensBySnap.get(rev.syntax)
+    if (res === undefined) {
+      res = extractCodeLensTargetsView(rev)
+      this.codelensBySnap.set(rev.syntax, res)
+    }
+    return res
+  }
+
+  /** Fused single-pass extraction of ALL 4 views with per-chunk & per-snapshot memoization. */
   extractAllViewsFused(rev: VNextDocumentRevision): FusedQueryViewsResult {
-    return this.collect(rev)
+    const cached = this.fusedBySnap.get(rev.syntax)
+    if (cached !== undefined) {
+      return {
+        ...cached,
+        chunksReused: rev.syntax.chunkCount,
+        chunksScanned: 0,
+      }
+    }
+    const res = this.collect(rev)
+    this.fusedBySnap.set(rev.syntax, res)
+    return res
   }
 
   private collect(rev: VNextDocumentRevision, onColor?: ColorVisitor): FusedQueryViewsResult {
     // Synthetic trees have no token pages or parser flags.
-    const pruneColors = onColor && hasParsedTokens(rev)
+    const parsed = hasParsedTokens(rev)
+    const pruneColors = Boolean(onColor) && parsed
     const outline: OutlineEntry[] = []
     const sections: DetectedSection[] = []
     const colors: ColorSpan[] = []
     const kinds = rev.syntax.kinds
     let chunksReused = 0
     let chunksScanned = 0
+    let branchesPruned = 0
 
     const scanChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset): RelativeChunkViews => {
       const cached = this.byChunk.get(chunk)
@@ -201,19 +684,30 @@ export class VNextQueryViewsCache {
       const cSec: { occId: OccurrenceId; kind: string; relStart: number; relEnd: number; title: string }[] = []
       const cCol: { occId: OccurrenceId; color: string; relStart: number; relEnd: number }[] = []
 
-      for (let s = 0; s < chunk.rowCount; s++) {
-        const k = kinds[chunk.kindId(s)]
-        const isOut = OUTLINE_KINDS.has(k)
-        const isSec = SECTION_KINDS.has(k)
-        const isCol = k === 'color'
+      const cols = readChunkColumnsInternal(chunk)
+      const cKinds = cols.kindIds
+      const cStart = cols.startDelta
+      const cWidth = cols.width
+      const cLead = cols.leading
+      const cOcc = cols.occIds
+      const cAttr = cols.attrTexts
+      const occMin = chunk.occMin
+      const occContig = chunk.occContiguous
+      const n = chunk.rowCount
+      for (let s = 0; s < n; s++) {
+        const kid = cKinds[s]
+        const k = kinds[kid]
+        const isCol = kid === VNEXT_KIND_COLOR || k === 'color'
+        const isOut = !isCol && OUTLINE_KINDS.has(k)
+        const isSec = !isCol && SECTION_KINDS.has(k)
         if (!isOut && !isSec && !isCol) continue
-        const relS = chunk.startDelta(s)
-        const relE = relS + chunk.width(s)
+        const relS = cStart[s]
+        const relE = relS + cWidth[s]
         const absS = baseOff + relS
-        const l = chunk.leading(s)
-        const raw = chunk.attrText(s) ?? extractSourceAttrText(rev.source, absS, l)
+        const l = cLead[s]
+        const raw = cAttr?.get(s) ?? extractSourceAttrText(rev.source, absS, l)
         const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
-        const occId = chunk.occurrenceId(s)
+        const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
         if (isOut) cOut.push({ occId, kind: k, relStart: relS, relEnd: relE, label: val || k })
         if (isSec) cSec.push({ occId, kind: k, relStart: relS, relEnd: relE, title: val || k })
         if (isCol && val) cCol.push({ occId, color: val, relStart: relS, relEnd: relE })
@@ -225,10 +719,18 @@ export class VNextQueryViewsCache {
     }
 
     const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
-      if (pruneColors && !(item.flagsMask & VNEXT_FLAG_HAS_COLOR)) return
+      if (pruneColors && !(item.flagsMask & VNEXT_FLAG_HAS_COLOR)) {
+        if (item.kind === 'branch') branchesPruned++
+        return
+      }
+      if (!onColor && parsed && item.landmarkCount === 0 && (item.flagsMask & (VNEXT_FLAG_HAS_COLOR | VNEXT_FLAG_HAS_CENTER)) === 0) {
+        if (item.kind === 'branch') branchesPruned++
+        return
+      }
       if (item.kind === 'chunk') {
         const v = scanChunk(item, baseOff)
-        for (const c of v.colors) {
+        for (let i = 0; i < v.colors.length; i++) {
+          const c = v.colors[i]
           const start = baseOff + c.relStart
           const end = baseOff + c.relEnd
           if (onColor) onColor(c.color, start, end)
@@ -265,13 +767,13 @@ export class VNextQueryViewsCache {
 
     visit(rev.syntax.root, 0)
     return {
-      outline,
-      sections,
-      colors,
+      outline: outline.length > 0 ? outline : (EMPTY_OUTLINE as OutlineEntry[]),
+      sections: sections.length > 0 ? sections : (EMPTY_SECTIONS as DetectedSection[]),
+      colors: colors.length > 0 ? colors : (EMPTY_COLORS as ColorSpan[]),
       stats: extractDocumentStatsView(rev),
       chunksReused,
       chunksScanned,
-      branchesPruned: 0,
+      branchesPruned,
     }
   }
 }
