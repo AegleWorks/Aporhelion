@@ -597,7 +597,7 @@
   transform-origin: 2px 50%;
   transition: transform 0.12s ease;
 }
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .js-spoilerbox--open .bbcode-spoilerbox__link-icon::before {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .js-spoilerbox--open > .bbcode-spoilerbox__link > .bbcode-spoilerbox__link-icon::before {
   transform: translateY(-50%) rotate(90deg);
 }
 
