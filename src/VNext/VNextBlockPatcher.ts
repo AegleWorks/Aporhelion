@@ -74,15 +74,15 @@ function syncElementAttributes(oldEl: Element, newEl: Element): number {
   for (const attr of Array.from(oldEl.attributes)) {
     if (attr.name === 'open' && tag === 'DETAILS') continue
     if (attr.name.startsWith('data-user-')) continue
-    if (attr.name === 'class' && preservedClasses.length > 0) {
-      const merged = preservedClasses.join(' ')
-      if (oldEl.getAttribute('class') !== merged) {
-        oldEl.setAttribute('class', merged)
-        mutations++
-      }
-      continue
-    }
     if (!newEl.hasAttribute(attr.name)) {
+      if (attr.name === 'class' && preservedClasses.length > 0) {
+        const merged = preservedClasses.join(' ')
+        if (oldEl.getAttribute('class') !== merged) {
+          oldEl.setAttribute('class', merged)
+          mutations++
+        }
+        continue
+      }
       oldEl.removeAttribute(attr.name)
       mutations++
     }
