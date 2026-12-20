@@ -233,6 +233,9 @@
   padding-left: var(--bb-list-indent, 20px);
   list-style: decimal var(--bb-list-position, outside);
 }
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) ol.unordered {
+  list-style: disc var(--bb-list-position, outside);
+}
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) li {
   margin: 0;
   line-height: 1.5;

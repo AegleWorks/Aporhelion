@@ -827,6 +827,73 @@ export function renderVNextDocumentHtml(
     return BLOCK_NEWLINE_EATER_KINDS.has(kind) ? 1 : 0
   }
 
+  const LEADING_SWALLOWED_RE = /^<span data-bb-nl hidden[^>]*><\/span>/
+  const ALL_SWALLOWED_RE = /<span data-bb-nl hidden[^>]*><\/span>/g
+  const stripLeadingSwallowed = (idx: number): void => {
+    if (out.length > idx && out[idx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
+      out[idx] = out[idx].replace(LEADING_SWALLOWED_RE, '')
+    }
+  }
+
+  /**
+   * osu! renders `[list]` preamble content before the first `[*]` (or a `[list]`
+   * with zero `[*]` items) inside `<ul class="bbcode__list-title"><li>...</li></ul>`.
+   * Rewrites `out[openIdx .. out.length)` in-place when `isOsu` sees visible preamble.
+   */
+  const rewriteOsuListPreamble = (openIdx: number, bodyStartIdx: number): boolean => {
+    if (!isOsu || bodyStartIdx >= out.length) return false
+    // Locate first `<li` across emitted body pieces (including collapsed cached chunks).
+    let firstLiPiece = -1
+    let firstLiOffset = -1
+    for (let i = bodyStartIdx; i < out.length; i++) {
+      const piece = out[i]
+      if (!piece) continue
+      if (piece.startsWith('<li') && (piece.length === 3 || piece[3] === '>' || piece[3] === ' ')) {
+        firstLiPiece = i
+        firstLiOffset = 0
+        break
+      }
+      const m = /<li[\s>]/.exec(piece)
+      if (m) {
+        firstLiPiece = i
+        firstLiOffset = m.index
+        break
+      }
+    }
+
+    const preambleParts: string[] = []
+    if (firstLiPiece === -1) {
+      for (let i = bodyStartIdx; i < out.length; i++) if (out[i]) preambleParts.push(out[i])
+    } else {
+      for (let i = bodyStartIdx; i < firstLiPiece; i++) if (out[i]) preambleParts.push(out[i])
+      if (firstLiOffset > 0) preambleParts.push(out[firstLiPiece].slice(0, firstLiOffset))
+    }
+
+    const preambleHtml = preambleParts.join('')
+    if (preambleHtml.replace(ALL_SWALLOWED_RE, '').trim() === '') return false
+
+    const openTag = out[openIdx]
+    if (firstLiPiece === -1) {
+      // No `[*]` items at all: replace `<ul/ol ...>` with `<ul class="bbcode__list-title" ...><li>...</li></ul>`.
+      const openAttrs = openTag.replace(/^<(?:ul|ol)\b/, '').replace(/>$/, '')
+      out.length = openIdx
+      out.push(`<ul class="bbcode__list-title"${openAttrs}><li>${preambleHtml}</li></ul>`)
+      return true
+    }
+
+    // Preamble followed by real `[*]` items: emit `<ul class="bbcode__list-title"><li>...</li></ul>` before `<ul/ol>`.
+    const restParts: string[] = []
+    if (firstLiOffset > 0) restParts.push(out[firstLiPiece].slice(firstLiOffset))
+    else restParts.push(out[firstLiPiece])
+    for (let i = firstLiPiece + 1; i < out.length; i++) if (out[i]) restParts.push(out[i])
+
+    out.length = openIdx
+    out.push(`<ul class="bbcode__list-title"><li>${preambleHtml}</li></ul>`)
+    out.push(openTag)
+    for (const part of restParts) out.push(part)
+    return false
+  }
+
   const convertTrailingBreaksToSwallowed = (startIdx: number, trimOneOsuEdge: boolean): void => {
     // Convert all trailing `<br>` / `<div class="bb-empty-line"><br></div>` before a block closer
     // into swallowed newline markers (`<span data-bb-nl hidden></span>`).
@@ -1537,10 +1604,14 @@ export function renderVNextDocumentHtml(
         eatNewlinesRemaining = 0
         const inner = source.slice(s + l, s + w - t).trim()
         const proxied = options.mediaProxy ? options.mediaProxy(inner) : inner
-        const href = safeHref(proxied)
+        const href = isOsu ? (() => { const p = osuPurifiedHref(proxied); return p ? escapeHtml(p) : null })() : safeHref(proxied)
         if (href) {
           const idPart = inlineNodeAttr(occId)
-          out.push(`<div class="${isLyne ? 'lx-audio lyne-audio-player' : 'bbcode-audio-player'}" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></div>`)
+          out.push(
+            isLyne
+              ? `<div class="lx-audio lyne-audio-player" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></div>`
+              : `<span class="bbcode-audio-player" style="display:inline-block" data-volume="0.2"${idPart}><audio controls preload="none" src="${href}"></audio></span>`,
+          )
         }
         return
       }
@@ -1586,6 +1657,7 @@ export function renderVNextDocumentHtml(
           out.push(html)
         }
         eatNewlinesRemaining = afterCloseBudget('imagemap')
+        eatFromGhost = isOsu && !folioMode
         return
       }
 
@@ -1603,7 +1675,12 @@ export function renderVNextDocumentHtml(
         const isSafeLocalBlob =
           options.allowBlobImages === true &&
           /^blob:(?:https?:\/\/[^\s"'<>]+|null\/[^\s"'<>]+|[a-zA-Z0-9._-]+)$/.test(proxied)
-        const href = isSafeLocalBlob ? escapeHtml(proxied) : safeHref(proxied)
+        const purifiedOsu = isOsu ? osuPurifiedHref(proxied) : null
+        const href = isSafeLocalBlob
+          ? escapeHtml(proxied)
+          : isOsu
+            ? (purifiedOsu !== null ? escapeHtml(purifiedOsu) : null)
+            : safeHref(proxied)
         if (href) {
           const imgAttr = parseImgAttr(rawAttr || null)
           const styles: string[] = []
@@ -1739,6 +1816,7 @@ export function renderVNextDocumentHtml(
       } else if (isReopenInline || isNonReopenInline) {
         inlineDepth = imEnterInline(o, cl, isReopenInline)
       }
+      const openIdx = out.length
       if (o) out.push(o)
 
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
@@ -1770,17 +1848,17 @@ export function renderVNextDocumentHtml(
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
-        if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-          out[bodyStartIdx] = ''
-        }
+        if (trimInner) stripLeadingSwallowed(bodyStartIdx)
         convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
-      } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-        out[bodyStartIdx] = ''
+      } else if (trimInner) {
+        stripLeadingSwallowed(bodyStartIdx)
       }
+
+      const listClosedByTitle = isOsu && k === 'list' && o.length > 0 && rewriteOsuListPreamble(openIdx, bodyStartIdx)
 
       if (inlineDepth >= 0) {
         if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
-      } else if (cl) {
+      } else if (cl && !listClosedByTitle) {
         out.push(cl)
       }
       if (blockTail) out.push(blockTail)
@@ -1929,6 +2007,7 @@ export function renderVNextDocumentHtml(
           out.push(html)
         }
         eatNewlinesRemaining = afterCloseBudget('imagemap')
+        eatFromGhost = isOsu && !folioMode
         return
       }
       const kid = item.kindId
@@ -1960,6 +2039,7 @@ export function renderVNextDocumentHtml(
       } else if (isReopenInline || isNonReopenInline) {
         inlineDepth = imEnterInline(o, cl, isReopenInline)
       }
+      const openIdx = out.length
       if (o) out.push(o)
 
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
@@ -2000,17 +2080,17 @@ export function renderVNextDocumentHtml(
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
-        if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-          out[bodyStartIdx] = ''
-        }
+        if (trimInner) stripLeadingSwallowed(bodyStartIdx)
         convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
-      } else if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-        out[bodyStartIdx] = ''
+      } else if (trimInner) {
+        stripLeadingSwallowed(bodyStartIdx)
       }
+
+      const listClosedByTitle = isOsu && k === 'list' && o.length > 0 && rewriteOsuListPreamble(openIdx, bodyStartIdx)
 
       if (inlineDepth >= 0) {
         if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
-      } else if (cl) {
+      } else if (cl && !listClosedByTitle) {
         out.push(cl)
       }
       if (blockTail) out.push(blockTail)

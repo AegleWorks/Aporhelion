@@ -37,29 +37,49 @@ export interface VNextDomPoint {
 
 // ─── OccurrenceId DOM Attribute Helper ───────────────────────────────────────
 
-/** Reads a numeric `OccurrenceId` from `data-occ-id` (or `data-node-id="occ-N"`). */
+/** Reads a numeric `OccurrenceId` from `data-occ-id`, `data-bb-leaf`, or `data-node-id` (`"42"` or `"occ-42"`). */
 export function readElementOccurrenceId(el: Element | null): OccurrenceId | null {
   if (!el) return null
-  const raw = el.getAttribute('data-occ-id')
-  if (raw !== null) {
-    const n = Number(raw)
-    if (Number.isInteger(n) && n > 0) return n as OccurrenceId
-  }
-  const nodeId = el.getAttribute('data-node-id')
-  if (nodeId && nodeId.startsWith('occ-')) {
-    const n = Number(nodeId.slice(4))
-    if (Number.isInteger(n) && n > 0) return n as OccurrenceId
+  for (const attr of ['data-occ-id', 'data-bb-leaf', 'data-node-id'] as const) {
+    const raw = el.getAttribute(attr)
+    if (raw === null) continue
+    const numStr = raw.startsWith('occ-') ? raw.slice(4) : raw
+    if (/^\d+$/.test(numStr)) {
+      const n = Number(numStr)
+      if (Number.isInteger(n) && n > 0) return n as OccurrenceId
+    }
   }
   return null
 }
 
 function queryElementByOccId(container: HTMLElement, occId: OccurrenceId): Element | null {
   return (
+    container.querySelector(`[data-bb-leaf="${occId}"]`) ??
     container.querySelector(`[data-occ-id="${occId}"]:not([data-vnext-block])`) ??
     container.querySelector(`[data-occ-id="${occId}"]`) ??
+    container.querySelector(`[data-node-id="${occId}"]`) ??
     container.querySelector(`[data-node-id="occ-${occId}"]`)
   )
 }
+
+/** Container kinds whose inner syntax text leaves do not render as prose DOM Text nodes. */
+const OPAQUE_DOM_KINDS = new Set([
+  'image',
+  'imagemap',
+  'audio',
+  'video',
+  'youtube',
+  'svg',
+  'separator',
+  'hr',
+  'discarded_tag',
+  'discarded_box_close',
+  'error_close',
+  'profilecard',
+  'beatmap',
+  'score',
+  'progress',
+])
 
 // ─── Text Leaf & DOM Text Pairing ────────────────────────────────────────────
 
@@ -73,6 +93,7 @@ function collectTextLeaves(
   node: VNextNodeView,
   out: VNextLeafSpan[] = [],
 ): VNextLeafSpan[] {
+  if (OPAQUE_DOM_KINDS.has(node.kindName)) return out
   if (node.kindName === 'text') {
     out.push({ node, text: rev.source.slice(node.utf16Start, node.utf16End) })
     return out
@@ -264,6 +285,30 @@ function locateDomPoint(
     if (!textNode) return { offset: 0, exact: true }
   }
 
+  // Fast O(1) direct leaf hit when rendered with Folio `data-bb-leaf="<occId>"` spans.
+  const directLeafEl = textNode.parentElement?.closest('[data-bb-leaf]')
+  if (directLeafEl && container.contains(directLeafEl)) {
+    const rawLeafId = directLeafEl.getAttribute('data-bb-leaf')
+    if (rawLeafId && /^\d+$/.test(rawLeafId)) {
+      const leafView = findVNextNodeView(rev.syntax, Number(rawLeafId) as OccurrenceId)
+      if (leafView && leafView.kindName === 'text') {
+        const leafTexts = domTextNodes(directLeafEl)
+        let beforeChars = 0
+        for (const t of leafTexts) {
+          if (t === textNode) {
+            beforeChars += visibleBefore(t.nodeValue ?? '', at)
+            const width = leafView.utf16End - leafView.utf16Start
+            return {
+              offset: leafView.utf16Start + Math.min(width, beforeChars),
+              exact: true,
+            }
+          }
+          beforeChars += visibleTextOf(t).length
+        }
+      }
+    }
+  }
+
   const { el, node: scope } = scopeOfDomNode(rev, container, textNode)
   const pairs = pairDomTextsToLeaves(rev, el, scope)
   const piece = pairs.get(textNode)
@@ -427,11 +472,7 @@ export function domPointOfSourceOffsetVNext(
   const leaf = holding ?? nearestTextLeaf(rev, clamped)
   if (!leaf) return null
 
-  const root = getVNextRootView(rev.syntax)
-  for (const [textNode, { leaf: paired, from }] of pairDomTextsToLeaves(rev, container, root)) {
-    if (paired.node.occurrenceId !== leaf.node.occurrenceId) continue
-    const within = Math.max(0, Math.min(clamped, leaf.node.utf16End) - leaf.node.utf16Start) - from
-    if (within > visibleTextOf(textNode).length) continue
+  const mapWithinTextNode = (textNode: Text, within: number): VNextDomPoint => {
     if (within === visibleTextOf(textNode).length && isRawTailBr(textNode.nextSibling)) {
       return {
         node: textNode.parentNode!,
@@ -446,6 +487,34 @@ export function domPointOfSourceOffsetVNext(
       i++
     }
     return { node: textNode, offset: i }
+  }
+
+  // Fast O(1) lookup for Folio-rendered `<span data-bb-leaf="<occId>">` leaves.
+  const directEl = container.querySelector(`[data-bb-leaf="${leaf.node.occurrenceId}"]`)
+  if (directEl) {
+    const leafTexts = domTextNodes(directEl)
+    const targetWithin = Math.max(0, Math.min(clamped, leaf.node.utf16End) - leaf.node.utf16Start)
+    let consumed = 0
+    for (const textNode of leafTexts) {
+      const vLen = visibleTextOf(textNode).length
+      if (targetWithin <= consumed + vLen) {
+        return mapWithinTextNode(textNode, targetWithin - consumed)
+      }
+      consumed += vLen
+    }
+    if (leafTexts.length > 0) {
+      const last = leafTexts[leafTexts.length - 1]
+      return mapWithinTextNode(last, visibleTextOf(last).length)
+    }
+    return { node: directEl, offset: 0 }
+  }
+
+  const root = getVNextRootView(rev.syntax)
+  for (const [textNode, { leaf: paired, from }] of pairDomTextsToLeaves(rev, container, root)) {
+    if (paired.node.occurrenceId !== leaf.node.occurrenceId) continue
+    const within = Math.max(0, Math.min(clamped, leaf.node.utf16End) - leaf.node.utf16Start) - from
+    if (within > visibleTextOf(textNode).length) continue
+    return mapWithinTextNode(textNode, within)
   }
   return null
 }
