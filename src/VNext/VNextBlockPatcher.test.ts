@@ -143,12 +143,11 @@ function toBackendDelta(rev: ReturnType<typeof createDocumentRevision>): Backend
   if (!d) return null
   return {
     baseRevisionId: d.baseRevisionId,
-    nextRevisionId: d.nextRevisionId,
-    editKind: d.editKind,
+    targetRevisionId: rev.id,
     repairScope: d.repairScope ?? 'full-document',
     utf16Edits: d.utf16Edits,
-    movedOccurrences: d.movedOccurrences,
-    tagBalanceUnchanged: d.tagBalanceUnchanged,
+    chunksCreated: d.chunksCreated,
+    bytesAllocated: d.bytesAllocated,
   }
 }
 
