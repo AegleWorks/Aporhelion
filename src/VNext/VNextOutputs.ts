@@ -9,6 +9,7 @@
  */
 
 import { parseCompositionSpec } from '../Composition/compositionSpec'
+import { extractSourceTagSpec } from './SyntaxCursor'
 import { newlineRule } from '../Semantic/osu/newlineRules'
 import {
   bindBoxDrawer,
@@ -300,7 +301,7 @@ function parseKeyValueAttrs(openTag: string): Record<string, string> {
 
 export function isVNextSvgComposition(rev: VNextDocumentRevision, node: VNextNodeView): boolean {
   if (node.kindName !== 'composition') return false
-  const spec = stripLeadingEq(node.attrText(rev.source))
+  const spec = extractSourceTagSpec(rev.source, node.utf16Start, node.leading)
   return parseCompositionSpec(spec).mode === 'svg'
 }
 

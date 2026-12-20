@@ -23,6 +23,7 @@ import {
 } from '../Composition/OsuTextMeasurer'
 import type { Utf16Edit, Utf16Span } from './contracts'
 import type { VNextDocumentRevision } from './DocumentRevision'
+import { extractSourceTagSpec } from './SyntaxCursor'
 import { getVNextRootView, type VNextNodeView } from './VNextCommands'
 import {
   applyEditPlanToRevision,
@@ -101,14 +102,7 @@ const BREAK_KINDS = new Set(['spacing', 'empty_line'])
  * -> `width=300`, `[pane=50% right]` -> `50% right`, `[pane centre]` -> `centre`).
  */
 function extractTagSpec(rev: VNextDocumentRevision, node: VNextNodeView): string | undefined {
-  if (node.leading < 3) return undefined
-  const open = rev.source.slice(node.utf16Start, node.innerStart)
-  if (!open.startsWith('[') || !open.endsWith(']')) return undefined
-  const body = open.slice(1, -1)
-  const sep = body.search(/[\s=]/)
-  if (sep < 0) return undefined
-  const rest = body.slice(sep).replace(/^=/, '').trim()
-  return rest.length > 0 ? rest : undefined
+  return extractSourceTagSpec(rev.source, node.utf16Start, node.leading)
 }
 
 function extractAttrValue(rev: VNextDocumentRevision, node: VNextNodeView): string {

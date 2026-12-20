@@ -17,6 +17,7 @@ import {
 } from './VNextComposition'
 import { exportVNextBBCode } from './VNextExporter'
 import { getVNextRootView } from './VNextCommands'
+import { renderVNextDocumentHtml, renderVNextSourceHtml } from './VNextRenderer'
 import { spaceWidth } from '../Composition/OsuTextMeasurer'
 
 function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne'): VNextDocumentRevision {
@@ -29,6 +30,61 @@ function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne')
 }
 
 describe('VNextOutputs (SVG, Markdown, Raster & Visuals)', () => {
+  it.each(['osu', 'miliastry', 'lyne'] as const)('lays out three centered text panes in the %s preview theme', (theme) => {
+    const source = [
+      '[composition width=680]',
+      '[pane=centre]', '[b]Setup[/b]', '[url=https://example.com]Laptop[/url]', '[/pane]',
+      '[pane centre]', 'Peripherals', '[/pane]',
+      '[pane align=center]', 'Gameplay', '[/pane]',
+      '[/composition]',
+    ].join('\n')
+    const host = document.createElement('div')
+    host.innerHTML = renderVNextSourceHtml(source, { theme, emitNodeIds: true, emitOccurrenceIds: true })
+    const composition = host.querySelector<HTMLElement>('.bbcode-composition')!
+    const grid = composition.querySelector<HTMLElement>('.bbcode-composition-grid')!
+    const panes = [...grid.children] as HTMLElement[]
+    expect(composition.dataset).toMatchObject({ width: '680', mode: 'text' })
+    expect(grid.style.gridTemplateColumns).toBe('minmax(0,30.980392%) '.repeat(3).trim())
+    expect(grid.style.columnGap).toBe('3.529412%')
+    expect(panes.map((pane) => pane.style.textAlign)).toEqual(['center', 'center', 'center'])
+    expect(panes.every((pane) => pane.dataset.nodeId === pane.dataset.occId && pane.dataset.nodeId)).toBe(true)
+    expect(panes[0].querySelector('strong')?.textContent).toBe('Setup')
+    expect(panes[0].querySelector('a')?.textContent).toBe('Laptop')
+    expect(grid.querySelectorAll('br')).toHaveLength(1)
+  })
+
+  it.each(['=svg', ' mode=svg'])('lays out mixed widths, including an empty pane, in [composition%s]', (mode) => {
+    const source = `[composition${mode} width=640px gap=16px][pane width=25% align=left]A[/pane]`
+      + '[pane=220px right][/pane][pane=auto centre]C[/pane]Loose text[/composition]'
+    const rev = makeRev(source, 'miliastry')
+    const host = document.createElement('div')
+    host.innerHTML = renderVNextDocumentHtml(rev.syntax, rev.source)
+    const composition = host.querySelector<HTMLElement>('.bbcode-composition')!
+    const grid = composition.querySelector<HTMLElement>('.bbcode-composition-grid')!
+    const panes = [...grid.children] as HTMLElement[]
+    expect(composition.dataset).toMatchObject({ width: '640', mode: 'svg' })
+    expect(grid.style.gridTemplateColumns).toBe('minmax(0,23.750000%) minmax(0,34.375000%) minmax(0,36.875000%)')
+    expect(grid.style.columnGap).toBe('2.5%')
+    expect(panes.map((pane) => pane.style.textAlign)).toEqual(['left', 'right', 'center'])
+    expect(panes.map((pane) => pane.textContent)).toEqual(['A', '', 'C'])
+    expect(grid.nextSibling?.textContent).toBe('Loose text')
+    expect(collectVNextRasterNodes(rev).map((node) => node.kindName)).toEqual(['composition'])
+  })
+
+  it('uses the same column layout for large compositions stored as containers', () => {
+    const source = '[composition=svg width=720 gap=0][pane=50%]' + '[b]large[/b] '.repeat(1200)
+      + '[/pane][pane=right]Right[/pane][/composition]'
+    const rev = makeRev(source, 'miliastry')
+    const host = document.createElement('div')
+    host.innerHTML = renderVNextDocumentHtml(rev.syntax, rev.source, { emitNodeIds: true })
+    const grid = host.querySelector<HTMLElement>('.bbcode-composition-grid')!
+    expect(grid.style.gridTemplateColumns).toBe('minmax(0,50.000000%) minmax(0,50.000000%)')
+    expect(grid.style.columnGap).toBe('0%')
+    expect(grid.children).toHaveLength(2)
+    expect(grid.children[0].querySelectorAll('strong')).toHaveLength(1200)
+    expect(grid.children[1].textContent).toBe('Right')
+  })
+
   it('renders SVG foreignObject directly from VNextRenderer', () => {
     const rev = makeRev('[b]Hello[/b] [color=#ff66ab]osu![/color]')
     const svg = renderVNextSvg(rev, { width: 800, height: 400 })

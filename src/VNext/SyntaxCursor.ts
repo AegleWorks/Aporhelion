@@ -34,6 +34,20 @@ export function extractSourceAttrText(
   return openTag.slice(eq, openTag.length - 1)
 }
 
+/** Reads layout arguments after the tag name, including the space-separated form. */
+export function extractSourceTagSpec(
+  source: Pick<SourceSnapshot, 'slice'>,
+  start: Utf16Offset,
+  leading: Utf16Length,
+): string | undefined {
+  if (leading < 3) return undefined
+  const open = source.slice(start, start + leading)
+  if (!open.startsWith('[') || !open.endsWith(']')) return undefined
+  const separator = open.slice(1, -1).search(/[\s=]/)
+  if (separator < 0) return undefined
+  return open.slice(separator + 1, -1).replace(/^=/, '').trim() || undefined
+}
+
 export interface VNextCursor extends CursorPath {
   readonly snapshot: VNextSyntaxSnapshot
   readonly target: VNextSyntaxChunk | VNextContainerNode

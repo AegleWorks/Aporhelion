@@ -27,11 +27,11 @@ import { toTokenResolver, resolveTokenValue } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
 import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
-import { parseCompositionSpec, parsePaneSpec, placePanes } from '../Composition/compositionSpec'
+import { parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import type { VNextDedicatedQueries } from './SemanticOverlays'
-import { extractSourceAttrText, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
+import { extractSourceAttrText, extractSourceTagSpec, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
 import {
   readChunkColumnsInternal,
   VNextChildBranch,
@@ -227,7 +227,7 @@ const MEDIA_CHILD_KINDS: ReadonlySet<string> = new Set([
 
 const OSU_CUT_BLOCK_KINDS: ReadonlySet<string> = new Set([
   'box', 'boxw', 'spoilerbox', 'notice', 'wnotice', 'quote', 'heading', 'code',
-  'list', 'list_item', 'center', 'right', 'left', 'imagemap',
+  'list', 'list_item', 'center', 'right', 'left', 'imagemap', 'composition', 'pane',
 ])
 
 const OSU_REOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
@@ -834,7 +834,7 @@ export function renderVNextDocumentHtml(
     while (idx >= startIdx) {
       const piece = out[idx]
       if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>')) || piece.startsWith('<div class="bb-empty-line"')) {
-        const id = piece.match(/ data-occ-id="\d+"/)?.[0] ?? ''
+        const id = piece.match(/ data-(?:node|occ)-id="\d+"/g)?.join('') ?? ''
         out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden${id}></span>`
         if (idx < minMutatedOutIdx) minMutatedOutIdx = idx
         idx--
@@ -949,6 +949,52 @@ export function renderVNextDocumentHtml(
       combo: kv.combo ?? '',
       pp: kv.pp ?? '',
     }, escapeHtml)
+  }
+
+  type RenderCompositionChild = (
+    kind: string,
+    start: Utf16Offset,
+    width: Utf16Length,
+    leading: Utf16Length,
+    render: () => void,
+  ) => void
+
+  const renderCompositionBody = (
+    start: Utf16Offset,
+    leading: Utf16Length,
+    renderChildren: (renderChild: RenderCompositionChild) => void,
+  ) => {
+    const bodyStart = out.length
+    const panes: { spec: PaneSpec; html: string }[] = []
+    const loose: string[] = []
+    let hasLooseContent = false
+    renderChildren((kind, childStart, width, childLeading, render) => {
+      render()
+      const html = out.splice(bodyStart).join('')
+      if (kind === 'pane') {
+        const raw = extractSourceTagSpec(source, childStart, childLeading)
+        panes.push({ spec: parsePaneSpec(raw), html })
+      } else {
+        loose.push(html)
+        hasLooseContent ||= source.slice(childStart, childStart + width).trim() !== ''
+      }
+    })
+    if (panes.length === 0) {
+      out.push(loose.join(''))
+      return
+    }
+    const spec = parseCompositionSpec(extractSourceTagSpec(source, start, leading))
+    const slots = placePanes(spec, panes.map((pane) => pane.spec))
+    const tracks = slots.map(({ width }) => `minmax(0,${Math.min(100, (width / spec.width) * 100).toFixed(6)}%)`).join(' ')
+    const gap = `${((spec.gap / spec.width) * 100).toFixed(6)}%`
+    out.push(`<div class="bbcode-composition-grid" style="display:grid;align-items:start;grid-template-columns:${tracks};column-gap:${gap}">`)
+    for (const pane of panes) out.push(pane.html)
+    out.push('</div>')
+    // The compiler also places loose content after the columns. Keep formatting
+    // breaks available to the preview's source mapping without creating grid cells.
+    if (loose.length > 0) {
+      out.push(hasLooseContent ? loose.join('') : `<div hidden>${loose.join('')}</div>`)
+    }
   }
 
   const openAndClose = (
@@ -1134,15 +1180,12 @@ export function renderVNextDocumentHtml(
         ]
       }
       case 'composition': {
-        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
-        const spec = parseCompositionSpec(raw)
-        return [`<div class="bbcode-composition" data-mode="${escapeHtml(spec.mode)}" data-width="${spec.width}"${idAttr}>`, '</div>']
+        const spec = parseCompositionSpec(extractSourceTagSpec(source, start, leading))
+        return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%"${idAttr}>`, '</div>']
       }
       case 'pane': {
-        const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
-        const spec = parsePaneSpec(raw)
-        void placePanes
-        return [`<div class="bbcode-pane" data-align="${escapeHtml(spec.align ?? 'left')}"${idAttr}>`, '</div>']
+        const { align } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
+        return [`<div class="bbcode-pane" data-align="${align}" style="text-align:${align === 'centre' ? 'center' : align};overflow-wrap:anywhere"${idAttr}>`, '</div>']
       }
       case 'font': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
@@ -1577,7 +1620,7 @@ export function renderVNextDocumentHtml(
       }
 
       // A childless box still has a title and needs the normal block wrapper.
-      if (sz === 1 && k !== 'box' && k !== 'boxw' && k !== 'spoilerbox') {
+      if (sz === 1 && k !== 'box' && k !== 'boxw' && k !== 'spoilerbox' && k !== 'pane' && k !== 'composition') {
         if (k === 'text') {
           eatNewlinesRemaining = 0
           eatFromGhost = false
@@ -1693,7 +1736,7 @@ export function renderVNextDocumentHtml(
 
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
       const bodyStartIdx = out.length
-      if (!isLyne) {
+      if (!isLyne || k === 'pane') {
         const openBudget = kid < BUILTIN_KIND_COUNT
           ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
           : afterOpenBudget(k)
@@ -1705,13 +1748,21 @@ export function renderVNextDocumentHtml(
       if (mutesPaint) paintMuteDepth++
       let child = slot + 1
       const end = slot + sz
-      while (child < end) {
-        emit(child)
-        child += cSub[child]
+      if (k === 'composition') {
+        renderCompositionBody(s, l, (renderChild) => {
+          for (let i = child; i < end; i += cSub[i]) {
+            renderChild(kinds[cKinds[i]], baseOff + cStart[i], cWidth[i], cLead[i], () => emit(i))
+          }
+        })
+      } else {
+        while (child < end) {
+          emit(child)
+          child += cSub[child]
+        }
       }
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
-      if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
+      if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
         if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
           out[bodyStartIdx] = ''
         }
@@ -1906,7 +1957,7 @@ export function renderVNextDocumentHtml(
 
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
       const bodyStartIdx = out.length
-      if (!isLyne) {
+      if (!isLyne || k === 'pane') {
         const openBudget = kid < BUILTIN_KIND_COUNT
           ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
           : afterOpenBudget(k)
@@ -1916,10 +1967,32 @@ export function renderVNextDocumentHtml(
       if (suppressesAutolink) suppressAutolinkDepth++
       const mutesPaint = activePaint !== null && k === 'color'
       if (mutesPaint) paintMuteDepth++
-      visit(item.body, baseOff + item.leading)
+      if (k === 'composition') {
+        renderCompositionBody(baseOff, item.leading, (renderChild) => {
+          const visitChildren = (tree: ChunkHtmlTree, at: Utf16Offset): void => {
+            if (tree.kind === 'branch') {
+              for (const child of tree.children) {
+                visitChildren(child, at)
+                at += child.utf16Width
+              }
+            } else if (tree.kind === 'container') {
+              renderChild(kinds[tree.kindId], at, tree.utf16Width, tree.leading, () => visit(tree, at))
+            } else {
+              for (let i = 0; i < tree.rootCount; i++) {
+                const slot = tree.rootSlot(i)
+                renderChild(kinds[tree.kindId(slot)], at + tree.startDelta(slot), tree.width(slot), tree.leading(slot),
+                  () => renderChunk(tree, at, slot))
+              }
+            }
+          }
+          visitChildren(item.body, baseOff + item.leading)
+        })
+      } else {
+        visit(item.body, baseOff + item.leading)
+      }
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
-      if (!isLyne && (kf & KF_BEFORE_CLOSE) !== 0) {
+      if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
         if (trimInner && out.length > bodyStartIdx && out[bodyStartIdx].startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
           out[bodyStartIdx] = ''
         }

@@ -132,6 +132,8 @@ export const NEWLINE_RULES: Readonly<Record<string, NewlineRule>> = {
   left:       { afterOpen: 'one', beforeClose: 'none', beforeOpen: 'none', afterClose: 1 },
   right:      { afterOpen: 'one', beforeClose: 'none', beforeOpen: 'none', afterClose: 1 },
   align:      { afterOpen: 'one', beforeClose: 'none', beforeOpen: 'none', afterClose: 1 },
+  // Pane delimiters sit on their own source lines.
+  pane:       { afterOpen: 'all', beforeClose: 'all', beforeOpen: 'none', afterClose: 0 },
   heading:    { afterOpen: 'none', beforeClose: 'none', beforeOpen: 'none', afterClose: 1 },
   imagemap:   { afterOpen: 'none', beforeClose: 'none', beforeOpen: 'none', afterClose: 1 },
   // `[img]` is inline in osu and swallows nothing at all.
