@@ -317,7 +317,7 @@ export class TagBalanceIndex {
             const occId = (occContig || occIds === null ? occMin + slot : occIds[slot]) as OccurrenceId
             index.record(source, kind, occId, start, widthArr[slot], leading, trailing)
           }
-          slot += kind === 'code' || kind === 'inline_code' ? subtreeSize[slot] : 1
+          slot += kind === 'code' ? subtreeSize[slot] : 1
         }
       } else if (item.kind === 'container') {
         if (!window || base >= window.start) {

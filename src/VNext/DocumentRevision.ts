@@ -102,6 +102,8 @@ import {
   COL_WIDTH,
   computeDirectCloseFlags,
   getVNextDialectTagTable,
+  isFastCleanHex6Attr,
+  isFastCleanUrlAttr,
   isKnownVNextTagId,
   isVNextCountedBlockKind,
   isVNextLandmarkKind,
@@ -143,6 +145,7 @@ import {
   VNEXT_KIND_EMPTY_CHECK,
   VNEXT_KIND_EMPTY_LINE,
   VNEXT_KIND_EXT_FLAG,
+  VNEXT_KIND_IMAGE,
   VNEXT_KIND_IS_BLOCK_DIAG_TARGET,
   VNEXT_KIND_IS_COUNTED_BLOCK,
   VNEXT_KIND_IS_INLINE_DIAG_PARENT,
@@ -150,7 +153,9 @@ import {
   VNEXT_KIND_ITALIC,
   VNEXT_KIND_LIST,
   VNEXT_KIND_NO_CLOSE_REQUIRED,
+  VNEXT_KIND_OSU_SINGLE_LINE,
   VNEXT_KIND_PARAGRAPH,
+  VNEXT_KIND_PROFILE,
   VNEXT_KIND_SPACING,
   VNEXT_KIND_SPOILERBOX,
   VNEXT_KIND_STRIKETHROUGH,
@@ -821,6 +826,8 @@ function computeColdCloseDirect(
   childExt: number,
   colors: number,
   source: string,
+  slot: number,
+  closeTokStart: number,
 ): number {
   const summary = computeDirectCloseFlags(
     fKindId, tagId, openTokFlags, closeHasUpper, aStart, aEnd, leadW, closeW,
@@ -829,40 +836,41 @@ function computeColdCloseDirect(
   if (VNEXT_KIND_EMPTY_CHECK[fKindId] === 1 && leadW > 0 && w === leadW + closeW) {
     childExt |= VNEXT_EXT_HAS_EMPTY_TAG
   }
-  if ((fKindId === VNEXT_KIND_BOX || fKindId === VNEXT_KIND_SPOILERBOX) && leadW > 0 && aEnd <= aStart) {
+  if ((openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0 || closeHasUpper) {
+    childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+  }
+  if (fKindId < VNEXT_KIND_OSU_SINGLE_LINE.length && VNEXT_KIND_OSU_SINGLE_LINE[fKindId] === 1 && (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0) {
+    childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+  }
+  if (fKindId === VNEXT_KIND_BOX && leadW > 0 && aEnd <= aStart) {
     childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
   }
+  if (fKindId === VNEXT_KIND_SPOILERBOX && leadW > 0 && aEnd > aStart) {
+    childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+  }
   if (fKindId === VNEXT_KIND_COLOR && leadW > 0 && (openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) === 0) {
-    const aLen = aEnd - aStart
-    const fastHex =
-      (aLen === 8 || aLen === 5) &&
-      source.charCodeAt(aStart) === 61 &&
-      source.charCodeAt(aStart + 1) === 35 &&
-      isHexCode(source.charCodeAt(aStart + 2)) &&
-      isHexCode(source.charCodeAt(aStart + 3)) &&
-      isHexCode(source.charCodeAt(aStart + 4)) &&
-      (aLen === 5 || (
-        isHexCode(source.charCodeAt(aStart + 5)) &&
-        isHexCode(source.charCodeAt(aStart + 6)) &&
-        isHexCode(source.charCodeAt(aStart + 7))
-      ))
-    if (!fastHex) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    if (!isFastCleanHex6Attr(source, aStart, aEnd)) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
   } else if (fKindId === VNEXT_KIND_URL && leadW > 0) {
-    const aLen = aEnd - aStart
-    let fastUrl = false
-    if (aLen >= 9 && source.charCodeAt(aStart) === 61 &&
-        (source.charCodeAt(aStart + 1) | 32) === 104 &&
-        (source.charCodeAt(aStart + 2) | 32) === 116 &&
-        (source.charCodeAt(aStart + 3) | 32) === 116 &&
-        (source.charCodeAt(aStart + 4) | 32) === 112) {
-      const c5 = source.charCodeAt(aStart + 5) | 32
-      if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
-        fastUrl = aLen > 8
-      } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
-        fastUrl = true
+    if (!isFastCleanUrlAttr(source, aStart, aEnd, len, childFlags)) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+  } else if (fKindId === VNEXT_KIND_IMAGE && leadW > 0) {
+    if (
+      aEnd > aStart ||
+      len !== 1 ||
+      (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0 ||
+      (childExt & VNEXT_EXT_HAS_LITERAL_BRACKET) !== 0 ||
+      dirKind[slot + 1] !== VNEXT_KIND_TEXT
+    ) {
+      childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    } else {
+      const bodyLen = w - leadW - closeW
+      const bodyStart = closeTokStart - bodyLen
+      for (let j = bodyStart; j < closeTokStart; j++) {
+        const ch = source.charCodeAt(j)
+        if (ch === 91 /* [ */ || ch > 0x7f) { childExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
       }
     }
-    if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+  } else if (fKindId === VNEXT_KIND_PROFILE && leadW > 0) {
+    if (aEnd > aStart || len === 0) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
   }
   coldCloseExtOut = childExt
   return summary
@@ -1139,7 +1147,8 @@ function streamQuasarDirectSlice(
         }
       }
       let selfExt = VNEXT_KIND_EXT_FLAG[kindId]
-      if (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) selfExt |= VNEXT_EXT_HAS_DEPRECATED
+      if (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR || tagId === VNEXT_TAG_CENTER) selfExt |= VNEXT_EXT_HAS_DEPRECATED
+      if ((openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
       if (sp > 0 && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
         for (let s = sp - 1; s >= 0; s--) {
           if (VNEXT_KIND_IS_INLINE_DIAG_PARENT[dirSt[(s << 4) + DST_KIND]] === 1) { selfExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
@@ -1243,20 +1252,7 @@ function streamQuasarDirectSlice(
             if (source.charCodeAt(j) === 35) { summary |= VNEXT_FLAG_HAS_FRAGMENT_URL; break }
           }
         }
-        let fastUrl = false
-        if (aLen >= 9 && c0 === 61 &&
-            (source.charCodeAt(aStart + 1) | 32) === 104 &&
-            (source.charCodeAt(aStart + 2) | 32) === 116 &&
-            (source.charCodeAt(aStart + 3) | 32) === 116 &&
-            (source.charCodeAt(aStart + 4) | 32) === 112) {
-          const c5 = source.charCodeAt(aStart + 5) | 32
-          if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
-            fastUrl = aLen > 8
-          } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
-            fastUrl = true
-          }
-        }
-        if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+        if (!isFastCleanUrlAttr(source, aStart, aEnd, len, childFlags)) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
       } else if (!openHasUpper && !closeHasUpper && fKindId === VNEXT_KIND_COLOR && (openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) !== 0 && closeW === 8) {
         if ((childFlags & VNEXT_FLAG_HAS_COLOR) !== 0) summary |= VNEXT_FLAG_HAS_SAME_NAME_NEST
         summary |= VNEXT_FLAG_HAS_COLOR
@@ -1271,7 +1267,7 @@ function streamQuasarDirectSlice(
       } else {
         summary = computeColdCloseDirect(
           fKindId, tagId, openTokFlags, closeHasUpper, aStart, aEnd, leadW, closeW,
-          w, len, childFlags, childExt, colors, source,
+          w, len, childFlags, childExt, colors, source, slot, starts[i],
         )
         childExt = coldCloseExtOut
       }

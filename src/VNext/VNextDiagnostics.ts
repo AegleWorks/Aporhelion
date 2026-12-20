@@ -10,13 +10,13 @@
  * Covers all 17 SemanticAnalyzer diagnostic codes with zero WeakMap side-effects.
  */
 
-import { sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
+import { osuCssColor, sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
 import { maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { isVNextCollapsibleColorSequence } from './VNextGradientDetect'
 import type { ChunkId, OccurrenceId, Utf16Offset, Utf16Span } from './contracts'
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
-import { extractSourceAttrText } from './SyntaxCursor'
+import { extractSourceAttrText, visitAncestorsAtOffset } from './SyntaxCursor'
 import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk } from './SyntaxSnapshot'
 import type { VNextPluginRegistry } from './VNextPlugins'
 import { CLOSING_NAME_RE, TagBalanceIndex, type TagBalanceShift } from './TagBalanceDiagnostics'
@@ -30,6 +30,7 @@ import {
   VNEXT_EXT_HAS_EMAIL,
   VNEXT_EXT_HAS_EMPTY_TAG,
   VNEXT_EXT_HAS_FONT,
+  VNEXT_EXT_HAS_IMAGEMAP,
   VNEXT_EXT_HAS_LITERAL_BRACKET,
   VNEXT_EXT_HAS_QUOTE,
   VNEXT_EXT_HAS_ROOT_COLOR,
@@ -64,7 +65,8 @@ const DIAG_DIRTY_EXT =
   VNEXT_EXT_HAS_QUOTE |
   VNEXT_EXT_HAS_DEEP_NEST |
   VNEXT_EXT_HAS_DIAG_ATTR |
-  VNEXT_EXT_HAS_ROOT_COLOR
+  VNEXT_EXT_HAS_ROOT_COLOR |
+  VNEXT_EXT_HAS_IMAGEMAP
 
 export type VNextDiagnosticSeverity = 'error' | 'warning' | 'info' | 'hint'
 export type DiagnosticRuleTier = 'local' | 'contextual' | 'global'
@@ -119,7 +121,7 @@ interface AncestorContext {
   readonly quoteDepth: number
   readonly activeFormattingMask: number
   readonly activeStructureMask: number
-  readonly insideInline: boolean
+  readonly inlineMask: number
 }
 
 const FMT_BIT: Readonly<Record<string, number>> = {
@@ -132,43 +134,98 @@ const FMT_BIT: Readonly<Record<string, number>> = {
   right: 1 << 6,
 }
 
+const ALIGN_FMT_MASK = FMT_BIT.center | FMT_BIT.left | FMT_BIT.right
+
 const STRUCT_BIT: Readonly<Record<string, number>> = {
   url: 1 << 0,
   email: 1 << 1,
   spoiler: 1 << 2,
   heading: 1 << 3,
+  notice: 1 << 4,
+  inline_code: 1 << 5,
+  font_size: 1 << 6,
+  color: 1 << 7,
 }
 
-const BLOCK_IN_INLINE_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading'])
-const INLINE_WRAPPER_KINDS = new Set(['bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'url', 'email'])
+const OSU_NON_NESTING_STRUCT_MASK = STRUCT_BIT.notice | STRUCT_BIT.inline_code | STRUCT_BIT.font_size
+
+const INLINE_BIT_SPAN = 1 << 0 // color, font_size, spoiler — HTMLPurifier closes <span> before any block
+const INLINE_BIT_LINK = 1 << 1 // url, email — HTMLPurifier strips nested <a> (breaks box headers/links)
+const INLINE_BIT_FMT = 1 << 2  // bold, italic, underline, strikethrough
+
+const INLINE_BIT_FOR_KIND: Readonly<Record<string, number>> = {
+  color: INLINE_BIT_SPAN,
+  font_size: INLINE_BIT_SPAN,
+  spoiler: INLINE_BIT_SPAN,
+  url: INLINE_BIT_LINK,
+  email: INLINE_BIT_LINK,
+  bold: INLINE_BIT_FMT,
+  italic: INLINE_BIT_FMT,
+  underline: INLINE_BIT_FMT,
+  strikethrough: INLINE_BIT_FMT,
+}
+
+const BLOCK_IN_FMT_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'code', 'imagemap'])
+const BLOCK_IN_SPAN_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'center', 'left', 'right', 'code', 'imagemap'])
+const BLOCK_IN_LINK_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'code', 'imagemap', 'profile'])
 const EMPTY_CHECK_KINDS = new Set(['bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'spoiler', 'heading', 'notice', 'list_item'])
+const OSU_SINGLE_LINE_KINDS = new Set(['heading', 'inline_code', 'url', 'email', 'audio', 'profile', 'video'])
+const OSU_NATIVE_KINDS = new Set([
+  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size',
+  'inline_code', 'code', 'spoiler', 'center', 'left', 'right',
+  'url', 'email', 'profile', 'image', 'video', 'audio',
+  'imagemap', 'quote', 'notice', 'spoilerbox', 'box', 'list', 'heading',
+])
 const BUILTIN_KIND_COUNT = VNEXT_BUILTIN_KIND_NAMES.length
 const FMT_BIT_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
-const STRUCT_BIT_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
-const BLOCK_IN_INLINE_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
-const INLINE_WRAPPER_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
+const STRUCT_BIT_BY_KIND = new Uint16Array(BUILTIN_KIND_COUNT)
+const BLOCK_TARGET_MASK_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
+const INLINE_BIT_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
 const EMPTY_CHECK_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
 for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   const k = VNEXT_BUILTIN_KIND_NAMES[i]
   FMT_BIT_BY_KIND[i] = FMT_BIT[k] ?? 0
   STRUCT_BIT_BY_KIND[i] = STRUCT_BIT[k] ?? 0
-  if (BLOCK_IN_INLINE_KINDS.has(k)) BLOCK_IN_INLINE_BY_KIND[i] = 1
-  if (INLINE_WRAPPER_KINDS.has(k)) INLINE_WRAPPER_BY_KIND[i] = 1
+  let bm = 0
+  if (BLOCK_IN_SPAN_KINDS.has(k)) bm |= INLINE_BIT_SPAN
+  if (BLOCK_IN_LINK_KINDS.has(k)) bm |= INLINE_BIT_LINK
+  if (BLOCK_IN_FMT_KINDS.has(k)) bm |= INLINE_BIT_FMT
+  BLOCK_TARGET_MASK_BY_KIND[i] = bm
+  INLINE_BIT_BY_KIND[i] = INLINE_BIT_FOR_KIND[k] ?? 0
   if (EMPTY_CHECK_KINDS.has(k)) EMPTY_CHECK_BY_KIND[i] = 1
 }
-const DEPRECATED_TAG_RE = /^\[(strike|colour)(?:=|\])/i
-const ORPHAN_CLOSE_RE = /^\[\/([a-z0-9_-]+)\]$/i
+const DEPRECATED_TAG_RE = /^\[(strike|colour|center)(?:=|\])/i
 const LITERAL_OPEN_RE = /^\[([a-z][a-z0-9_-]*)(?:=[^\]]*)?\]$/i
+const OSU_URL_RE = /^(?:https?|ftp):\/\/.+$/i
+const OSU_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z-]+$/
+const OSU_IMAGEMAP_BODY_RE = /^\n\s*https?:\/\/.+\n(?:\s*(?:[0-9.]+ ){4}(?:#|https?:\/\/[^\s]+|mailto:[^\s]+)(?: .*)?\n)+\s*$/
+const OSU_QUOTE_ATTR_RE = /^="[^"]+"$/
+const MD_LINK_RE = /\[(https?:\/\/[^\]\s]+)\]\((https?:\/\/[^)\s]+)\)/i
+const PAREN_URL_RE = /\((https?:\/\/[^)\s]+)\)/i
 
 const UNKNOWN_TAG_ALIASES: Record<string, string> = {
   bold: 'b',
+  strong: 'b',
   italic: 'i',
+  italics: 'i',
+  em: 'i',
   underline: 'u',
   strike: 's',
   strikethrough: 's',
+  strikeout: 's',
+  del: 's',
   image: 'img',
+  picture: 'img',
+  pic: 'img',
   header: 'heading',
+  title: 'heading',
+  h1: 'heading',
+  h2: 'heading',
+  h3: 'heading',
   link: 'url',
+  video: 'youtube',
+  yt: 'youtube',
+  hide: 'spoiler',
   colour: 'color',
   center: 'centre',
   spoilerbox: 'box',
@@ -176,8 +233,111 @@ const UNKNOWN_TAG_ALIASES: Record<string, string> = {
 
 const KNOWN_OSU_TAGS = [
   'b', 'i', 'u', 's', 'color', 'size', 'url', 'email', 'img', 'audio', 'c', 'code',
-  'spoiler', 'quote', 'notice', 'centre', 'heading', 'list', 'box', 'imagemap', 'profile', 'youtube',
+  'spoiler', 'quote', 'notice', 'centre', 'left', 'right', 'heading', 'list', 'box',
+  'spoilerbox', 'imagemap', 'profile', 'youtube',
 ]
+
+const KNOWN_OSU_TAG_SET = new Set([...KNOWN_OSU_TAGS, 'strike', 'center', 'colour'])
+
+const OSU_TAG_TO_KIND_NAME: Readonly<Record<string, string>> = {
+  b: 'bold',
+  i: 'italic',
+  u: 'underline',
+  s: 'strikethrough',
+  strike: 'strikethrough',
+  color: 'color',
+  colour: 'color',
+  size: 'font_size',
+  c: 'inline_code',
+  code: 'code',
+  spoiler: 'spoiler',
+  centre: 'center',
+  center: 'center',
+  left: 'left',
+  right: 'right',
+  url: 'url',
+  email: 'email',
+  profile: 'profile',
+  img: 'image',
+  youtube: 'video',
+  audio: 'audio',
+  imagemap: 'imagemap',
+  quote: 'quote',
+  notice: 'notice',
+  spoilerbox: 'spoilerbox',
+  box: 'box',
+  list: 'list',
+  heading: 'heading',
+}
+
+const KIND_DISPLAY_TAG: Readonly<Record<string, string>> = {
+  bold: 'b',
+  italic: 'i',
+  underline: 'u',
+  strikethrough: 's',
+  font_size: 'size',
+  inline_code: 'c',
+  center: 'centre',
+  image: 'img',
+  video: 'youtube',
+}
+
+function displayTagForKind(kind: string): string {
+  return KIND_DISPLAY_TAG[kind] ?? kind
+}
+
+function hasAsciiUpperSpan(s: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i)
+    if (c >= 65 && c <= 90) return true
+  }
+  return false
+}
+
+function hasNonAsciiInSource(source: { charCodeAt(offset: number): number }, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (source.charCodeAt(i) > 0x7f) return true
+  }
+  return false
+}
+
+function withoutTrackingParams(url: string): string {
+  const q = url.indexOf('?')
+  if (q < 0) return url
+  const kept = url.slice(q + 1).split('&').filter((p) => p && !/^utm_/i.test(p))
+  return kept.length ? `${url.slice(0, q)}?${kept.join('&')}` : url.slice(0, q)
+}
+
+function intendedMarkdownUrl(href: string): string | null {
+  const md = MD_LINK_RE.exec(href)
+  if (md) return withoutTrackingParams(md[1])
+  const paren = PAREN_URL_RE.exec(href)
+  if (paren) return withoutTrackingParams(paren[1])
+  return null
+}
+
+function findStyledUrlsRel(text: string, relBase: number): { start: number; end: number; text: string }[] {
+  const out: { start: number; end: number; text: string }[] = []
+  let ascii = true
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) { ascii = false; break }
+  }
+  if (ascii) return out
+  const token = /[^\s[\]=]+/g
+  let m: RegExpExecArray | null
+  while ((m = token.exec(text)) !== null) {
+    const raw = m[0]
+    let nonAscii = false
+    for (let i = 0; i < raw.length; i++) {
+      if (raw.charCodeAt(i) > 0x7f) { nonAscii = true; break }
+    }
+    if (!nonAscii) continue
+    const plain = raw.normalize('NFKC')
+    if (plain === raw || !/^(?:https?:\/\/|mailto:)/i.test(plain)) continue
+    out.push({ start: relBase + m.index, end: relBase + m.index + raw.length, text: plain })
+  }
+  return out
+}
 
 function levenshtein(a: string, b: string): number {
   const m = a.length
@@ -201,10 +361,12 @@ function levenshtein(a: string, b: string): number {
 function suggestKnownTag(tag: string): string | undefined {
   const lower = tag.toLowerCase()
   if (UNKNOWN_TAG_ALIASES[lower]) return UNKNOWN_TAG_ALIASES[lower]
+  if (KNOWN_OSU_TAG_SET.has(lower)) return undefined
   if (lower.length < 4) return undefined
   let best: string | undefined
   let bestDist = 3
   for (const candidate of KNOWN_OSU_TAGS) {
+    if (candidate === lower) continue
     if (Math.abs(candidate.length - lower.length) > 2) continue
     const d = levenshtein(lower, candidate)
     if (d < bestDist) {
@@ -216,7 +378,7 @@ function suggestKnownTag(tag: string): string | undefined {
 }
 
 function ancestorContextKey(ctx: AncestorContext): string {
-  return `${ctx.depth}:${ctx.quoteDepth}:${ctx.activeFormattingMask}:${ctx.activeStructureMask}:${ctx.insideInline ? 1 : 0}`
+  return `${ctx.depth}:${ctx.quoteDepth}:${ctx.activeFormattingMask}:${ctx.activeStructureMask}:${ctx.inlineMask}`
 }
 
 function pushAncestor(ctx: AncestorContext, kind: string): AncestorContext {
@@ -225,7 +387,7 @@ function pushAncestor(ctx: AncestorContext, kind: string): AncestorContext {
     quoteDepth: ctx.quoteDepth + (kind === 'quote' ? 1 : 0),
     activeFormattingMask: ctx.activeFormattingMask | (FMT_BIT[kind] ?? 0),
     activeStructureMask: ctx.activeStructureMask | (STRUCT_BIT[kind] ?? 0),
-    insideInline: ctx.insideInline || INLINE_WRAPPER_KINDS.has(kind),
+    inlineMask: ctx.inlineMask | (INLINE_BIT_FOR_KIND[kind] ?? 0),
   }
 }
 
@@ -251,17 +413,38 @@ function materializeDiagData(raw: unknown, offset: Utf16Offset): unknown {
   const obj = raw as Record<string, unknown>
   if (obj.__relRange && typeof obj.__relRange === 'object') {
     const r = obj.__relRange as { start: number; end: number }
-    return { range: { start: offset + r.start, end: offset + r.end } }
+    const out: Record<string, unknown> = { range: { start: offset + r.start, end: offset + r.end } }
+    if (obj.url !== undefined) out.url = obj.url
+    if (obj.color !== undefined) out.color = obj.color
+    if (obj.openTag !== undefined) out.openTag = obj.openTag
+    return out
   }
   if (obj.__relOpenRange && typeof obj.__relOpenRange === 'object') {
     const o = obj.__relOpenRange as { start: number; end: number }
     const c = obj.__relCloseRange as { start: number; end: number } | null
-    return {
-      spelling: obj.spelling,
-      replacement: obj.replacement,
+    const out: Record<string, unknown> = {
       openRange: { start: offset + o.start, end: offset + o.end },
       closeRange: c ? { start: offset + c.start, end: offset + c.end } : null,
     }
+    if (obj.spelling !== undefined) out.spelling = obj.spelling
+    if (obj.replacement !== undefined) out.replacement = obj.replacement
+    if (obj.name !== undefined) out.name = obj.name
+    return out
+  }
+  if (obj.__relSpoilerOpen && typeof obj.__relSpoilerOpen === 'object') {
+    const o = obj.__relSpoilerOpen as { start: number; end: number }
+    const c = obj.__relSpoilerClose as { start: number; end: number } | null
+    return c
+      ? { open: { start: offset + o.start, end: offset + o.end }, close: { start: offset + c.start, end: offset + c.end } }
+      : undefined
+  }
+  if (Array.isArray(obj.__relEdits)) {
+    const edits = (obj.__relEdits as { start: number; end: number; text: string }[]).map((e) => ({
+      start: offset + e.start,
+      end: offset + e.end,
+      text: e.text,
+    }))
+    return { edits }
   }
   return raw
 }
@@ -406,6 +589,7 @@ export class VNextDiagnosticsOverlay {
     }
 
     const dialect = rev.dialectConfig.dialect
+    const isOsuTarget = dialect === 'osu' || dialect === 'miliastry'
     const pluginVer = options.pluginRegistry?.version ?? rev.dialectConfig.tagRegistryVersion
     const pass = ++this.scan
     // A mutable resolver/palette without a version cannot safely reuse local facts.
@@ -457,7 +641,7 @@ export class VNextDiagnosticsOverlay {
     // Slots are overwritten before a child can read them. Reuse work arrays
     // across sequential chunks, not across documents, callbacks or analyses.
     let inCodeWork = new Uint8Array(0)
-    let contextWork: { depth: Uint16Array; quote: Uint16Array; fmt: Uint8Array; struct: Uint8Array; inline: Uint8Array } | undefined
+    let contextWork: { depth: Uint16Array; quote: Uint16Array; fmt: Uint8Array; struct: Uint16Array; inline: Uint8Array } | undefined
 
     const runLocalNode = (
       kind: string,
@@ -476,26 +660,39 @@ export class VNextDiagnosticsOverlay {
       if ((kid < BUILTIN_KIND_COUNT ? EMPTY_CHECK_BY_KIND[kid] === 1 : EMPTY_CHECK_KINDS.has(kind)) && leading > 0 && width === leading + trailing) {
         target.push({ code: 'empty-tag', tier: 'local', severity: 'hint', message: `Empty [${kind}] tag has no visible content`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind, data: { __relRange: { start: relStart, end: relStart + width } } })
       }
-      // 4. deprecated-tag ([strike], [colour]) with chunk-relative Fix-All offsets
-      if (leading >= 8 && (kind === 'strikethrough' || kind === 'color')) {
+      // 3b. empty [code] renders as literal text in osu! (BBCodeForDB::parseCode uses `.+?`)
+      if (isOsuTarget && kind === 'code' && leading > 0 && trailing > 0 && width === leading + trailing) {
+        target.push({ code: 'empty-tag', tier: 'local', severity: 'warning', message: 'Empty [code] tag renders as literal text in osu!', occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: 'code', data: { __relRange: { start: relStart, end: relStart + width } } })
+      }
+      // 4. deprecated-tag ([strike], [colour], [center]) with chunk-relative Fix-All offsets
+      if (leading >= 8 && (kind === 'strikethrough' || kind === 'color' || kind === 'center')) {
         const probe = kind === 'color'
           ? source.charCodeAt(absStart + 5) // 'u'/'U' in [colour
-          : source.charCodeAt(absStart + 2) // 't'/'T' in [strike
-        if ((kind === 'color' && (probe === 117 || probe === 85)) || (kind === 'strikethrough' && (probe === 116 || probe === 84))) {
+          : kind === 'center'
+            ? source.charCodeAt(absStart + 5) // 'e'/'E' in [center (vs 'r' in [centre)
+            : source.charCodeAt(absStart + 2) // 't'/'T' in [strike
+        if (
+          (kind === 'color' && (probe === 117 || probe === 85)) ||
+          (kind === 'center' && (probe === 101 || probe === 69)) ||
+          (kind === 'strikethrough' && (probe === 116 || probe === 84))
+        ) {
           const openTag = source.slice(absStart, absStart + Math.min(leading, 10))
           const dm = DEPRECATED_TAG_RE.exec(openTag)
           if (dm) {
             const spelling = dm[1].toLowerCase()
-            const replacement = spelling === 'strike' ? 's' : 'color'
+            const replacement = spelling === 'strike' ? 's' : spelling === 'center' ? 'centre' : 'color'
             const relOpenRange = { start: relStart + 1, end: relStart + 1 + spelling.length }
             const relCloseRange = trailing >= spelling.length + 3
               ? { start: relStart + width - trailing + 2, end: relStart + width - trailing + 2 + spelling.length }
               : null
+            const breaksInOsu = isOsuTarget && (spelling === 'center' || spelling === 'colour')
             target.push({
               code: 'deprecated-tag',
               tier: 'local',
-              severity: 'info',
-              message: `Deprecated tag [${spelling}]; use [${replacement}] instead`,
+              severity: breaksInOsu ? 'warning' : 'info',
+              message: breaksInOsu
+                ? `Deprecated tag [${spelling}] is not recognized by osu!; use [${replacement}] instead`
+                : `Deprecated tag [${spelling}]; use [${replacement}] instead`,
               occurrenceId: occId,
               relStart,
               relEnd: relStart + leading,
@@ -503,6 +700,52 @@ export class VNextDiagnosticsOverlay {
               data: { spelling, replacement, __relOpenRange: relOpenRange, __relCloseRange: relCloseRange },
             })
           }
+        }
+      }
+      // 4b. osu-uppercase-tag: osu! BBCode is strictly case-sensitive
+      if (isOsuTarget && leading >= 3 && OSU_NATIVE_KINDS.has(kind)) {
+        const openEnd = Math.min(leading, 20)
+        let nameLen = 0
+        let openUpper = false
+        for (let i = 1; i < openEnd; i++) {
+          const c = source.charCodeAt(absStart + i)
+          if (c === 61 || c === 93 || c === 32) break
+          if (c >= 65 && c <= 90) openUpper = true
+          nameLen++
+        }
+        let closeUpper = false
+        let closeNameLen = 0
+        if (trailing >= 4) {
+          const closeAbs = absStart + width - trailing
+          const closeEnd = Math.min(trailing, 20)
+          for (let i = 2; i < closeEnd; i++) {
+            const c = source.charCodeAt(closeAbs + i)
+            if (c === 93) break
+            if (c >= 65 && c <= 90) closeUpper = true
+            closeNameLen++
+          }
+        }
+        if (openUpper || closeUpper) {
+          const rawName = source.slice(absStart + 1, absStart + 1 + nameLen)
+          const lowerName = rawName.toLowerCase()
+          target.push({
+            code: 'osu-uppercase-tag',
+            tier: 'local',
+            severity: 'warning',
+            message: `[${rawName}] uses uppercase letters — osu! BBCode is case-sensitive and renders it as literal text`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: kind,
+            data: {
+              spelling: rawName,
+              replacement: lowerName,
+              __relOpenRange: { start: relStart + 1, end: relStart + 1 + nameLen },
+              __relCloseRange: closeNameLen > 0
+                ? { start: relStart + width - trailing + 2, end: relStart + width - trailing + 2 + closeNameLen }
+                : null,
+            },
+          })
         }
       }
       // 5. unsupported [font] in osu! (orphan-closing-tag & unknown-tag are paired in Tier 3 to respect [code] & literal pairs)
@@ -541,10 +784,10 @@ export class VNextDiagnosticsOverlay {
           target.push({ code: 'unknown-tag', tier: 'local', severity: 'warning', message: `Unknown tag [${tagName}]`, occurrenceId: occId, relStart, relEnd: relStart + leading })
         }
       }
-      // 7. box-missing-equals
-      if ((kind === 'box' || kind === 'spoilerbox') && leading > 0) {
-        const hasFastEq = storedAttr === undefined && leading >= kind.length + 3 &&
-          source.charCodeAt(absStart + kind.length + 1) === 61 /* = */
+      // 7. box-missing-equals (only [box] requires '='; [spoilerbox] forbids '=')
+      if (kind === 'box' && leading > 0) {
+        const hasFastEq = storedAttr === undefined && leading >= 6 &&
+          source.charCodeAt(absStart + 4) === 61 /* = */
         if (!hasFastEq) {
           const attr = storedAttr ?? extractSourceAttrText(source, absStart, leading)
           if (!attr) {
@@ -553,19 +796,43 @@ export class VNextDiagnosticsOverlay {
               code: 'box-missing-equals',
               tier: 'local',
               severity: 'warning',
-              message: `[${kind}] without '=' title does not collapse in osu!`,
+              message: `[box] without '=' title does not collapse in osu!`,
               occurrenceId: occId,
               relStart,
               relEnd: relStart + leading,
-              data: openTag.endsWith(']') ? { openTag } : undefined,
+              data: openTag.endsWith(']') ? { openTag, __relRange: { start: relStart, end: relStart + leading } } : undefined,
             })
           }
+        }
+      }
+      // 7b. osu-titled-spoilerbox: [spoilerbox=Title] does not exist in osu!
+      if (isOsuTarget && kind === 'spoilerbox' && leading > 12) {
+        const attr = storedAttr ?? extractSourceAttrText(source, absStart, leading)
+        if (attr) {
+          const hasClose = trailing === 13 && source.slice(absStart + width - trailing, absStart + width).toLowerCase() === '[/spoilerbox]'
+          target.push({
+            code: 'osu-titled-spoilerbox',
+            tier: 'local',
+            severity: dialect === 'osu' ? 'warning' : 'info',
+            message: '[spoilerbox=...] does not exist in osu! — use [box=...] instead',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: 'spoilerbox',
+            data: hasClose
+              ? {
+                  __relSpoilerOpen: { start: relStart, end: relStart + 11 },
+                  __relSpoilerClose: { start: relStart + width - trailing, end: relStart + width },
+                }
+              : undefined,
+          })
         }
       }
       // 8. color: hash-before-token, unresolved-token, INVALID_COLOR
       if (kind === 'color' && leading > 0) {
         const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
-        const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
+        const rawAfterEq = raw ? (raw.startsWith('=') ? raw.slice(1) : raw) : ''
+        const val = rawAfterEq.trim()
         if (val.startsWith('#$')) {
           target.push({ code: 'hash-before-token', tier: 'local', severity: 'warning', message: `Remove '#' before design token '${val.slice(1)}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
         } else if (val.startsWith('$')) {
@@ -573,32 +840,285 @@ export class VNextDiagnosticsOverlay {
           if (!resolved || resolved === val) {
             target.push({ code: 'unresolved-token', tier: 'local', severity: 'warning', message: `Unresolved design token '${val}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
           }
-        } else if (val && !sanitizeColor(val)) {
-          target.push({ code: 'INVALID_COLOR', tier: 'local', severity: 'warning', message: `Invalid color value '${val}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+        } else if (val) {
+          const valid = isOsuTarget ? osuCssColor(rawAfterEq) !== null : sanitizeColor(val) !== null
+          if (!valid) {
+            target.push({
+              code: 'INVALID_COLOR',
+              tier: 'local',
+              severity: 'warning',
+              message: isOsuTarget
+                ? `Invalid osu! color '${rawAfterEq}' (osu! requires #RRGGBB or a CSS color name)`
+                : `Invalid color value '${val}'`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + leading,
+            })
+          }
+        } else if (isOsuTarget) {
+          target.push({ code: 'INVALID_COLOR', tier: 'local', severity: 'warning', message: 'Missing color value in [color]', occurrenceId: occId, relStart, relEnd: relStart + leading })
         }
         return val
       }
       // 9. font_size: INVALID_SIZE, SIZE_EXCEEDS_DIALECT_CAP
       if (kind === 'font_size' && leading > 0) {
         const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
-        const val = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
+        const rawAfterEq = raw ? (raw.startsWith('=') ? raw.slice(1) : raw) : ''
+        const val = rawAfterEq.trim()
         const resolved = tokenResolver ? (resolveTokenValue(val, tokenResolver) ?? val) : val
-        const safe = sanitizeFontSize(resolved)
+        const safe = isOsuTarget
+          ? (/^\d+$/.test(resolved) && (val.startsWith('$') || rawAfterEq === val) ? resolved : null)
+          : sanitizeFontSize(resolved)
         if (!safe) {
-          target.push({ code: 'INVALID_SIZE', tier: 'local', severity: 'warning', message: `Invalid [size] value '${val}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+          target.push({
+            code: 'INVALID_SIZE',
+            tier: 'local',
+            severity: 'warning',
+            message: isOsuTarget
+              ? `Invalid osu! [size] value '${rawAfterEq}' (must be an integer)`
+              : `Invalid [size] value '${val}'`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+          })
         } else if (maxSize !== null && Number(safe) > maxSize) {
           target.push({ code: 'SIZE_EXCEEDS_DIALECT_CAP', tier: 'local', severity: 'info', message: `[size=${safe}] exceeds ${dialect} cap of ${maxSize}`, occurrenceId: occId, relStart, relEnd: relStart + leading })
         }
       }
-      // 10. url / email: empty-link & invalid-url-protocol
+      // 9b. osu-multiline-tag: BBCodeForDB parses these without /s (dotall), so any newline renders literal tags
+      if (isOsuTarget && OSU_SINGLE_LINE_KINDS.has(kind) && width > leading + trailing) {
+        const body = source.slice(absStart + leading, absStart + width - trailing)
+        if (body.indexOf('\n') !== -1 || body.indexOf('\r') !== -1) {
+          const tagLabel = displayTagForKind(kind)
+          target.push({
+            code: 'osu-multiline-tag',
+            tier: 'local',
+            severity: 'warning',
+            message: `[${tagLabel}] cannot span multiple lines in osu! — it renders as literal text`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: kind,
+          })
+        }
+      }
+      // 10. url / email: url-markdown-link, unicode-url, empty-link, invalid-url-protocol
       if ((kind === 'url' || kind === 'email') && leading > 0) {
         const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
         const attrVal = raw ? (raw.startsWith('=') ? raw.slice(1) : raw).trim() : ''
-        const targetUrl = attrVal || source.slice(absStart + leading, absStart + width - trailing).trim()
-        if (!targetUrl) {
+        const bodyVal = source.slice(absStart + leading, absStart + width - trailing).trim()
+        const targetUrl = attrVal || bodyVal
+        if (kind === 'url' && attrVal && (attrVal.includes('[') || attrVal.includes(']('))) {
+          const idx = source.slice(absStart, absStart + leading).indexOf(attrVal)
+          const rStart = idx >= 0 ? relStart + idx : relStart
+          const rEnd = idx >= 0 ? rStart + attrVal.length : relStart + leading
+          const recovered = intendedMarkdownUrl(attrVal)
+          target.push({
+            code: 'url-markdown-link',
+            tier: 'local',
+            severity: 'error',
+            message: 'This link carries Markdown ([text](address)): osu! cuts the address at the first "]", so the link breaks',
+            occurrenceId: occId,
+            relStart: rStart,
+            relEnd: rEnd,
+            nodeKind: 'url',
+            data: recovered && idx >= 0 ? { __relRange: { start: rStart, end: rEnd }, url: recovered } : undefined,
+          })
+        } else if (kind === 'url' && hasNonAsciiInSource(source, absStart, absStart + width)) {
+          const edits = findStyledUrlsRel(source.slice(absStart, absStart + width), relStart)
+          if (edits.length > 0) {
+            target.push({
+              code: 'unicode-url',
+              tier: 'local',
+              severity: 'error',
+              message: 'Address written in styled Unicode letters — osu! only recognises plain ASCII https://',
+              occurrenceId: occId,
+              relStart: edits[0].start,
+              relEnd: edits[edits.length - 1].end,
+              nodeKind: 'url',
+              data: { __relEdits: edits },
+            })
+          }
+        }
+        if (!targetUrl || (isOsuTarget && !bodyVal)) {
           target.push({ code: 'empty-link', tier: 'local', severity: 'warning', message: `Empty [${kind}] link`, occurrenceId: occId, relStart, relEnd: relStart + width })
-        } else if (kind === 'url' && !/^(?:https?:\/\/|mailto:|\/|#)/i.test(targetUrl)) {
-          target.push({ code: 'invalid-url-protocol', tier: 'local', severity: 'warning', message: `Unsafe or invalid URL protocol in '${targetUrl.slice(0, 32)}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+        } else if (kind === 'url') {
+          const protoOk = isOsuTarget ? OSU_URL_RE.test(targetUrl) : /^(?:https?:\/\/|mailto:|\/|#)/i.test(targetUrl)
+          if (!protoOk && !(attrVal && (attrVal.includes('[') || attrVal.includes('](')))) {
+            target.push({
+              code: 'invalid-url-protocol',
+              tier: 'local',
+              severity: 'warning',
+              message: isOsuTarget
+                ? `Invalid osu! URL '${targetUrl.slice(0, 32)}' (must start with http://, https://, or ftp://)`
+                : `Unsafe or invalid URL protocol in '${targetUrl.slice(0, 32)}'`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + leading,
+            })
+          }
+        } else if (kind === 'email' && isOsuTarget && !OSU_EMAIL_RE.test(targetUrl)) {
+          target.push({
+            code: 'invalid-url-protocol',
+            tier: 'local',
+            severity: 'warning',
+            message: `Invalid email address '${targetUrl.slice(0, 32)}' for osu! [email]`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+          })
+        }
+      }
+      // 10b. image: osu! [img] rejects attributes, empty body, '[' or nested tags, newlines, styled Unicode URLs
+      if (isOsuTarget && kind === 'image' && leading > 0) {
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
+        const body = source.slice(absStart + leading, absStart + width - trailing)
+        if (raw) {
+          target.push({
+            code: 'osu-invalid-img',
+            tier: 'local',
+            severity: 'warning',
+            message: '[img=...] attributes are not supported in osu! — it renders as literal text',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: 'image',
+          })
+        } else if (body.length === 0) {
+          target.push({
+            code: 'osu-invalid-img',
+            tier: 'local',
+            severity: 'warning',
+            message: 'Empty [img] tag renders as literal text in osu!',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: 'image',
+          })
+        } else if (body.indexOf('[') !== -1) {
+          target.push({
+            code: 'osu-invalid-img',
+            tier: 'local',
+            severity: 'warning',
+            message: "[img] cannot contain '[' or nested tags in osu! — it renders as literal text",
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: 'image',
+          })
+        } else if (body.indexOf('\n') !== -1 || body.indexOf('\r') !== -1) {
+          target.push({
+            code: 'osu-invalid-img',
+            tier: 'local',
+            severity: 'warning',
+            message: '[img] URL contains a line break and breaks in osu!',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: 'image',
+          })
+        } else if (hasNonAsciiInSource(source, absStart + leading, absStart + width - trailing)) {
+          const edits = findStyledUrlsRel(body, relStart + leading)
+          if (edits.length > 0) {
+            target.push({
+              code: 'unicode-url',
+              tier: 'local',
+              severity: 'error',
+              message: 'Image URL written in styled Unicode letters — osu! only recognises plain ASCII https://',
+              occurrenceId: occId,
+              relStart: edits[0].start,
+              relEnd: edits[edits.length - 1].end,
+              nodeKind: 'image',
+              data: { __relEdits: edits },
+            })
+          }
+        }
+      }
+      // 10c. quote: osu! requires double quotes around author ([quote="Author"])
+      if (isOsuTarget && kind === 'quote' && leading > 7) {
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
+        if (raw && !OSU_QUOTE_ATTR_RE.test(raw)) {
+          target.push({
+            code: 'osu-invalid-quote',
+            tier: 'local',
+            severity: 'warning',
+            message: '[quote=...] requires double quotes in osu! (use [quote="Author"])',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: 'quote',
+          })
+        }
+      }
+      // 10d. profile: osu! [profile=ID] requires numeric ID and non-empty username
+      if (isOsuTarget && kind === 'profile' && leading > 0) {
+        const raw = storedAttr ?? extractSourceAttrText(source, absStart, leading)
+        const idVal = raw ? (raw.startsWith('=') ? raw.slice(1) : raw) : ''
+        const bodyLen = width - leading - trailing
+        if (raw && !/^[0-9]+$/.test(idVal)) {
+          target.push({
+            code: 'osu-invalid-profile',
+            tier: 'local',
+            severity: 'warning',
+            message: `[profile=${idVal}] requires a numeric user ID in osu!`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: 'profile',
+          })
+        } else if (bodyLen <= 0) {
+          target.push({
+            code: 'osu-invalid-profile',
+            tier: 'local',
+            severity: 'warning',
+            message: 'Empty [profile] tag renders as literal text in osu!',
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: 'profile',
+          })
+        }
+      }
+      // 10e. imagemap: strict osu! BBCodeFromDB grammar validation + unicode-url check
+      if (isOsuTarget && kind === 'imagemap' && leading > 0 && trailing > 0) {
+        const rawBody = source.slice(absStart + leading, absStart + width - trailing)
+        const unified = rawBody.indexOf('\r') !== -1 ? rawBody.replace(/\r\n?/g, '\n') : rawBody
+        if (hasNonAsciiInSource(source, absStart + leading, absStart + width - trailing)) {
+          const edits = findStyledUrlsRel(rawBody, relStart + leading)
+          if (edits.length > 0) {
+            target.push({
+              code: 'unicode-url',
+              tier: 'local',
+              severity: 'error',
+              message: 'Imagemap URL written in styled Unicode letters — osu! renders the whole [imagemap] as raw text',
+              occurrenceId: occId,
+              relStart: edits[0].start,
+              relEnd: edits[edits.length - 1].end,
+              nodeKind: 'imagemap',
+              data: { __relEdits: edits },
+            })
+          }
+        }
+        // Miliastry's osu! exporter normalizes leading/trailing newlines around [imagemap],
+        // whereas raw osu! BBCode requires them verbatim.
+        const toTest = dialect === 'miliastry'
+          ? `${unified.startsWith('\n') ? '' : '\n'}${unified}${unified.endsWith('\n') ? '' : '\n'}`
+          : unified
+        if (!OSU_IMAGEMAP_BODY_RE.test(toTest)) {
+          let detail = 'Invalid [imagemap] syntax — osu! renders the entire block as literal text'
+          if (dialect === 'osu' && (!unified.startsWith('\n') || !unified.endsWith('\n'))) {
+            detail = '[imagemap] must start and end on its own line in osu! — otherwise it renders as literal text'
+          }
+          target.push({
+            code: 'osu-invalid-imagemap',
+            tier: 'local',
+            severity: 'warning',
+            message: detail,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: 'imagemap',
+          })
         }
       }
       return undefined
@@ -610,22 +1130,113 @@ export class VNextDiagnosticsOverlay {
       occId: OccurrenceId,
       relStart: number,
       width: number,
+      leading: number,
+      trailing: number,
       ctx: AncestorContext,
       target: RelativeDiagnostic[],
     ) => {
-      // 11. redundant-nesting
+      // 11. redundant-nesting & osu-nested-alignment
       const fBit = FMT_BIT[kind]
       if (fBit && (ctx.activeFormattingMask & fBit) !== 0) {
-        target.push({ code: 'redundant-nesting', tier: 'contextual', severity: 'info', message: `Redundant nested [${kind}]`, occurrenceId: occId, relStart, relEnd: relStart + width })
+        if (isOsuTarget && (fBit & ALIGN_FMT_MASK) !== 0) {
+          const tagLabel = displayTagForKind(kind)
+          target.push({
+            code: 'osu-nested-alignment',
+            tier: 'contextual',
+            severity: 'warning',
+            message: `[${tagLabel}] inside another [${tagLabel}] breaks in osu! — the first closer ends the outer tag and prints literal tags`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: kind,
+            data: leading > 0 && trailing > 0
+              ? {
+                  __relOpenRange: { start: relStart, end: relStart + leading },
+                  __relCloseRange: { start: relStart + width - trailing, end: relStart + width },
+                }
+              : undefined,
+          })
+        } else {
+          const tagLabel = displayTagForKind(kind)
+          target.push({
+            code: 'redundant-nesting',
+            tier: 'contextual',
+            severity: isOsuTarget ? 'warning' : 'info',
+            message: isOsuTarget
+              ? `Nested [${tagLabel}] breaks in osu! — osu! pairs the outer tag with the first closer and prints literal tags`
+              : `Redundant nested [${kind}]`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: kind,
+            data: leading > 0 && trailing > 0
+              ? {
+                  name: tagLabel,
+                  __relOpenRange: { start: relStart, end: relStart + leading },
+                  __relCloseRange: { start: relStart + width - trailing, end: relStart + width },
+                }
+              : undefined,
+          })
+        }
       }
-      // 12. nested-structure
+      // 12. nested-structure & osu non-nesting tags ([size], [notice], [c])
       const sBit = STRUCT_BIT[kind]
       if (sBit && (ctx.activeStructureMask & sBit) !== 0) {
-        target.push({ code: 'nested-structure', tier: 'contextual', severity: 'warning', message: `Nested [${kind}] inside [${kind}]`, occurrenceId: occId, relStart, relEnd: relStart + width })
+        if (sBit === STRUCT_BIT.color) {
+          // Miliastry's osu! exporter splits outer [color] around inner [color]; only raw osu! breaks.
+          if (dialect === 'osu') {
+            target.push({
+              code: 'osu-unsupported-nesting',
+              tier: 'contextual',
+              severity: 'warning',
+              message: '[color] inside another [color] breaks in osu! and deletes the inner text',
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + width,
+              nodeKind: kind,
+            })
+          }
+        } else if ((sBit & OSU_NON_NESTING_STRUCT_MASK) !== 0) {
+          if (isOsuTarget) {
+            const tagLabel = displayTagForKind(kind)
+            target.push({
+              code: 'osu-unsupported-nesting',
+              tier: 'contextual',
+              severity: 'warning',
+              message: `[${tagLabel}] inside another [${tagLabel}] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + width,
+              nodeKind: kind,
+            })
+          }
+        } else {
+          target.push({ code: 'nested-structure', tier: 'contextual', severity: 'warning', message: `Nested [${kind}] inside [${kind}]`, occurrenceId: occId, relStart, relEnd: relStart + width, nodeKind: kind })
+        }
       }
-      // 13. osu-unsupported-nesting
-      if (dialect === 'osu' && ctx.insideInline && BLOCK_IN_INLINE_KINDS.has(kind)) {
-        target.push({ code: 'osu-unsupported-nesting', tier: 'contextual', severity: 'warning', message: `Block [${kind}] nested inside inline tag in osu!`, occurrenceId: occId, relStart, relEnd: relStart + width })
+      // 13. osu-unsupported-nesting (block inside inline wrapper — HTMLPurifier drops <span> styles / breaks <a> links)
+      if (isOsuTarget && ctx.inlineMask !== 0) {
+        const spanBreak = (ctx.inlineMask & INLINE_BIT_SPAN) !== 0 && BLOCK_IN_SPAN_KINDS.has(kind)
+        const linkBreak = (ctx.inlineMask & INLINE_BIT_LINK) !== 0 && BLOCK_IN_LINK_KINDS.has(kind)
+        const fmtBreak = (ctx.inlineMask & INLINE_BIT_FMT) !== 0 && BLOCK_IN_FMT_KINDS.has(kind)
+        if (spanBreak || linkBreak || fmtBreak) {
+          const tagLabel = displayTagForKind(kind)
+          const msg = spanBreak
+            ? `Block [${tagLabel}] inside [color]/[size]/[spoiler] loses its formatting in osu! (HTMLPurifier closes <span> before the block)`
+            : linkBreak
+              ? `[${tagLabel}] inside [url]/[email] breaks links in osu! (nested <a> is stripped by HTMLPurifier)`
+              : `Block [${tagLabel}] nested inside inline tag in osu!`
+          target.push({
+            code: 'osu-unsupported-nesting',
+            tier: 'contextual',
+            severity: 'warning',
+            message: msg,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + width,
+            nodeKind: kind,
+          })
+        }
       }
       // 14. nesting-too-deep
       if (ctx.depth > 16) {
@@ -699,7 +1310,7 @@ export class VNextDiagnosticsOverlay {
             const kind = kinds[cKindIds[slot]]
             const pDelta = cParentDelta[slot]
             const parentInCode = pDelta === 0 ? 0 : inCodeSlot[slot - pDelta]
-            inCodeSlot[slot] = parentInCode || (kind === 'code' || kind === 'inline_code' ? 1 : 0)
+            inCodeSlot[slot] = parentInCode || (kind === 'code' ? 1 : 0)
             if (parentInCode === 0) {
               const l = cLeading[slot]
               const t = cTrailing[slot]
@@ -779,18 +1390,18 @@ export class VNextDiagnosticsOverlay {
           const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
           if (needInCode) {
             const parentInCode = pDelta === 0 ? 0 : inCodeSlot[pSlot]
-            inCodeSlot[slot] = parentInCode || (kind === 'code' || kind === 'inline_code' ? 1 : 0)
+            inCodeSlot[slot] = parentInCode || (kind === 'code' ? 1 : 0)
             if (parentInCode === 0) {
-              if (hasLiteralBrackets && kind === 'text' && w >= 3 && w <= 64) {
+              if (hasLiteralBrackets && kind === 'text' && w >= 3 && w <= 512) {
                 const c0 = source.charCodeAt(absStart)
-                if (c0 === 91 /* [ */ || c0 <= 32) {
+                if (c0 === 91 /* [ */ || (c0 <= 32 && w <= 64)) {
                   const raw = source.slice(absStart, absStart + w)
                   const om = c0 === 91 ? LITERAL_OPEN_RE.exec(raw) : null
                   if (om && !options.pluginRegistry?.hasTag(om[1])) {
                     const tagName = om[1].toLowerCase()
                     ;(chunkLitOpen ??= []).push({ occId, tagName, relStart: s, relEnd: s + w, relNameStart: s + 1, relNameEnd: s + 1 + om[1].length })
                     literalOpeners.push({ occId, tagName, start: absStart, end: absStart + w, nameStart: absStart + 1, nameEnd: absStart + 1 + om[1].length })
-                  } else {
+                  } else if (w <= 64) {
                     const cm = CLOSING_NAME_RE.exec(raw.trim())
                     if (cm) {
                       const trimLead = raw.indexOf('[')
@@ -872,15 +1483,14 @@ export class VNextDiagnosticsOverlay {
         const list: RelativeDiagnostic[] = []
         if (!contextWork || contextWork.depth.length < n) {
           contextWork = { depth: new Uint16Array(n), quote: new Uint16Array(n), fmt: new Uint8Array(n),
-            struct: new Uint8Array(n), inline: new Uint8Array(n) }
+            struct: new Uint16Array(n), inline: new Uint8Array(n) }
         }
         const { depth: sDepth, quote: sQuote, fmt: sFmt, struct: sStruct, inline: sInline } = contextWork
         const incDepth = incomingCtx.depth
         const incQuote = incomingCtx.quoteDepth
         const incFmt = incomingCtx.activeFormattingMask
         const incStruct = incomingCtx.activeStructureMask
-        const incInline = incomingCtx.insideInline ? 1 : 0
-        const isOsuDialect = dialect === 'osu'
+        const incInline = incomingCtx.inlineMask
         for (let slot = 0; slot < n; slot++) {
           const pd = cParentDelta[slot]
           const pSlot = pd === 0 ? -1 : slot - pd
@@ -892,7 +1502,8 @@ export class VNextDiagnosticsOverlay {
           const kid = cKindIds[slot]
           const fBit = kid < BUILTIN_KIND_COUNT ? FMT_BIT_BY_KIND[kid] : (FMT_BIT[kinds[kid]] ?? 0)
           const sBit = kid < BUILTIN_KIND_COUNT ? STRUCT_BIT_BY_KIND[kid] : (STRUCT_BIT[kinds[kid]] ?? 0)
-          const isBlockInInline = isOsuDialect && inInline === 1 && (kid < BUILTIN_KIND_COUNT ? BLOCK_IN_INLINE_BY_KIND[kid] === 1 : BLOCK_IN_INLINE_KINDS.has(kinds[kid]))
+          const blockTargetMask = kid < BUILTIN_KIND_COUNT ? BLOCK_TARGET_MASK_BY_KIND[kid] : 0
+          const isBlockInInline = isOsuTarget && (inInline & blockTargetMask) !== 0
           if (
             (fBit !== 0 && (fmtMask & fBit) !== 0) ||
             (sBit !== 0 && (structMask & sBit) !== 0) ||
@@ -902,8 +1513,8 @@ export class VNextDiagnosticsOverlay {
           ) {
             const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
             runContextualNode(
-              kinds[kid], occId, cStartDelta[slot], cWidth[slot],
-              { depth, quoteDepth: qDepth, activeFormattingMask: fmtMask, activeStructureMask: structMask, insideInline: inInline === 1 },
+              kinds[kid], occId, cStartDelta[slot], cWidth[slot], cLeading[slot], cTrailing[slot],
+              { depth, quoteDepth: qDepth, activeFormattingMask: fmtMask, activeStructureMask: structMask, inlineMask: inInline },
               list,
             )
           }
@@ -912,7 +1523,7 @@ export class VNextDiagnosticsOverlay {
             sQuote[slot] = qDepth + (kinds[kid] === 'quote' ? 1 : 0)
             sFmt[slot] = fmtMask | fBit
             sStruct[slot] = structMask | sBit
-            sInline[slot] = inInline | (kid < BUILTIN_KIND_COUNT ? INLINE_WRAPPER_BY_KIND[kid] : (INLINE_WRAPPER_KINDS.has(kinds[kid]) ? 1 : 0))
+            sInline[slot] = inInline | (kid < BUILTIN_KIND_COUNT ? INLINE_BIT_BY_KIND[kid] : (INLINE_BIT_FOR_KIND[kinds[kid]] ?? 0))
           }
         }
         ctxList = list
@@ -945,7 +1556,7 @@ export class VNextDiagnosticsOverlay {
         ctx.quoteDepth === 0 &&
         ctx.activeFormattingMask === 0 &&
         ctx.activeStructureMask === 0 &&
-        !ctx.insideInline &&
+        ctx.inlineMask === 0 &&
         (item.flagsMask & DIAG_DIRTY_FLAGS) === 0 &&
         (item.extFlagsMask & DIAG_DIRTY_EXT) === 0
       ) {
@@ -977,14 +1588,14 @@ export class VNextDiagnosticsOverlay {
         const ctxTmp: RelativeDiagnostic[] = []
         newTagBalance?.record(rev.source, kind, item.occurrenceId, baseOff, item.utf16Width, item.leading, item.trailing)
         runLocalNode(kind, item.kindId, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, baseOff, item.attrText, localTmp)
-        if (kind !== 'document') runContextualNode(kind, item.occurrenceId, 0, item.utf16Width, ctx, ctxTmp)
+        if (kind !== 'document') runContextualNode(kind, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, ctx, ctxTmp)
         for (const d of localTmp) {
           localCount++
-          out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: d.data, related: d.related })
+          out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
         }
         for (const d of ctxTmp) {
           contextualCount++
-          out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: d.data, related: d.related })
+          out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
         }
         const childCtx = kind === 'document' ? ctx : pushAncestor(ctx, kind)
         const ownColorRun: { current: ActiveColorRun | null } = { current: null }
@@ -999,7 +1610,7 @@ export class VNextDiagnosticsOverlay {
       }
     }
 
-    const rootCtx: AncestorContext = { depth: 0, quoteDepth: 0, activeFormattingMask: 0, activeStructureMask: 0, insideInline: false }
+    const rootCtx: AncestorContext = { depth: 0, quoteDepth: 0, activeFormattingMask: 0, activeStructureMask: 0, inlineMask: 0 }
     const rootColorRun: { current: ActiveColorRun | null } = { current: null }
     visit(rev.syntax.root, 0, rootCtx, rootColorRun)
     rootColorRun.current = flushAbsColorRun(rootColorRun.current)
@@ -1012,7 +1623,7 @@ export class VNextDiagnosticsOverlay {
     tagBalance.index.appendDiagnostics(out, undefined, tagBalance.shift ? rev.syntax : undefined, tagBalance.shift ?? undefined)
     globalCount += out.length - beforeTagBalance
 
-    // ── Tier 3b: Literal unknown-tag pairing vs orphan-closing-tag ──
+    // ── Tier 3b: Demoted known osu! tags vs truly unknown tags vs orphan closers ──
     // Literal leaves are in source order. Pop each tag's earliest closer,
     // skipping those that are too early for this and all subsequent leaves.
     const literalClosersByTag = new Map<string, (typeof literalClosers)[number][]>()
@@ -1026,10 +1637,217 @@ export class VNextDiagnosticsOverlay {
     // Source may alternate several unknown spellings. Cache negative answers too,
     // but never keep a document-sized dictionary or retain it across passes.
     const suggestions = new Map<string, string | null>()
+    const hasAncestorKindAt = (offset: Utf16Offset, targetKind: string): boolean => {
+      let found = false
+      visitAncestorsAtOffset(rev.syntax, offset, (k) => {
+        if (k === targetKind) found = true
+      })
+      return found
+    }
+
     for (const op of literalOpeners) {
       const matches = literalClosersByTag.get(op.tagName)
       let cl = matches?.pop()
       while (cl && cl.start < op.end) cl = matches?.pop()
+
+      // Known osu! tags that ended up as literal text were demoted by osu! pairing
+      // (uppercase, invalid attr, multiline, non-nesting, unclosed, etc.).
+      // Diagnose the exact osu! cause instead of misreporting them as `unknown-tag`
+      // or silently dropping unclosed/nested demoted openers!
+      if (isOsuTarget && KNOWN_OSU_TAG_SET.has(op.tagName)) {
+        if (cl) usedLiteralClosers.add(cl)
+        const rawOpen = source.slice(op.start, op.end)
+        const rawTagName = source.slice(op.nameStart, op.nameEnd)
+        const eqIdx = rawOpen.indexOf('=')
+        const rawAttr = eqIdx >= 0 ? rawOpen.slice(eqIdx + 1, -1) : ''
+        const hasAttr = eqIdx >= 0
+        const hasUpperOpen = hasAsciiUpperSpan(rawTagName, 0, rawTagName.length)
+        const hasUpperClose = cl ? hasAsciiUpperSpan(source.slice(cl.nameStart, cl.nameEnd), 0, cl.nameEnd - cl.nameStart) : false
+        const targetKind = OSU_TAG_TO_KIND_NAME[op.tagName]
+        const related = cl ? [{ message: `Matching closing [/${cl.tagName}]`, start: cl.start, end: cl.end }] : undefined
+        const bodySlice = cl && cl.start > op.end && cl.start - op.end <= 8192 ? source.slice(op.end, cl.start) : ''
+        const bodyHasNewline = cl !== undefined && cl.start > op.end && (
+          cl.start - op.end <= 8192
+            ? (bodySlice.indexOf('\n') !== -1 || bodySlice.indexOf('\r') !== -1)
+            : source.slice(op.end, op.end + 8192).indexOf('\n') !== -1
+        )
+        const emitDemoted = (code: string, message: string, severity: VNextDiagnosticSeverity = 'warning', data?: unknown, end: Utf16Offset = op.end) => {
+          globalCount++
+          out.push({ code, tier: 'global', severity, message, occurrenceId: op.occId, start: op.start, end, nodeKind: targetKind ?? 'text', related, data })
+        }
+
+        if (op.tagName === 'center' || op.tagName === 'colour') {
+          const replacement = op.tagName === 'center' ? 'centre' : 'color'
+          emitDemoted(
+            'deprecated-tag',
+            `Deprecated tag [${op.tagName}] is not recognized by osu!; use [${replacement}] instead`,
+            'warning',
+            {
+              spelling: op.tagName,
+              replacement,
+              openRange: { start: op.nameStart, end: op.nameEnd },
+              closeRange: cl ? { start: cl.nameStart, end: cl.nameEnd } : null,
+            },
+          )
+        } else if (hasUpperOpen || hasUpperClose) {
+          emitDemoted(
+            'osu-uppercase-tag',
+            `[${rawTagName}] uses uppercase letters — osu! BBCode is case-sensitive and renders it as literal text`,
+            'warning',
+            {
+              spelling: rawTagName,
+              replacement: op.tagName,
+              openRange: { start: op.nameStart, end: op.nameEnd },
+              closeRange: cl ? { start: cl.nameStart, end: cl.nameEnd } : null,
+            },
+          )
+        } else if (op.tagName === 'box' && !hasAttr) {
+          emitDemoted(
+            'box-missing-equals',
+            `[box] without '=' title does not collapse in osu!`,
+            'warning',
+            { openTag: rawOpen, range: { start: op.start, end: op.end } },
+          )
+        } else if (op.tagName === 'spoilerbox' && hasAttr) {
+          emitDemoted(
+            'osu-titled-spoilerbox',
+            '[spoilerbox=...] does not exist in osu! — use [box=...] instead',
+            'warning',
+            cl ? { open: { start: op.start, end: op.start + 11 }, close: { start: cl.start, end: cl.end } } : undefined,
+          )
+        } else if (op.tagName === 'color') {
+          const val = rawAttr.trim()
+          if (val.startsWith('#$')) {
+            emitDemoted('hash-before-token', `Remove '#' before design token '${val.slice(1)}'`)
+          } else if (val.startsWith('$')) {
+            const resolved = tokenResolver ? resolveTokenValue(val, tokenResolver) : undefined
+            if (!resolved || resolved === val) emitDemoted('unresolved-token', `Unresolved design token '${val}'`)
+            else if (hasAncestorKindAt(op.start, 'color')) emitDemoted('osu-unsupported-nesting', '[color] inside another [color] breaks in osu! and deletes the inner text')
+            else emitDemoted('unclosed-tag', 'Unclosed [color] tag — osu! renders it as literal text', 'warning', { name: 'color', position: op.end })
+          } else if (!hasAttr || osuCssColor(rawAttr) === null) {
+            emitDemoted('INVALID_COLOR', `Invalid osu! color '${rawAttr}' (osu! requires #RRGGBB or a CSS color name)`)
+          } else if (hasAncestorKindAt(op.start, 'color')) {
+            emitDemoted('osu-unsupported-nesting', '[color] inside another [color] breaks in osu! and deletes the inner text')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [color] tag — osu! renders it as literal text', 'warning', { name: 'color', position: op.end })
+          }
+        } else if (op.tagName === 'size') {
+          if (!hasAttr || !/^\d+$/.test(rawAttr)) {
+            emitDemoted('INVALID_SIZE', `Invalid osu! [size] value '${rawAttr}' (must be an integer)`)
+          } else if (hasAncestorKindAt(op.start, 'font_size')) {
+            emitDemoted('osu-unsupported-nesting', '[size] inside another [size] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [size] tag — osu! renders it as literal text', 'warning', { name: 'size', position: op.end })
+          }
+        } else if (op.tagName === 'url') {
+          const urlTarget = hasAttr ? rawAttr : bodySlice.trim()
+          if (hasAttr && (rawAttr.includes('[') || rawAttr.includes(']('))) {
+            const recovered = intendedMarkdownUrl(rawAttr)
+            const rStart = op.start + eqIdx + 1
+            const rEnd = op.end - 1
+            emitDemoted('url-markdown-link', 'This link carries Markdown ([text](address)): osu! cuts the address at the first "]", so the link breaks', 'error', recovered ? { range: { start: rStart, end: rEnd }, url: recovered } : undefined)
+          } else if (cl && cl.start === op.end) {
+            emitDemoted('empty-link', 'Empty [url] link')
+          } else if (bodyHasNewline) {
+            emitDemoted('osu-multiline-tag', '[url] cannot span multiple lines in osu! — it renders as literal text')
+          } else if (urlTarget && !OSU_URL_RE.test(urlTarget)) {
+            emitDemoted('invalid-url-protocol', `Invalid osu! URL '${urlTarget.slice(0, 32)}' (must start with http://, https://, or ftp://)`)
+          } else if (hasAncestorKindAt(op.start, 'url')) {
+            emitDemoted('nested-structure', 'Nested [url] inside [url]')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [url] tag — osu! renders it as literal text', 'warning', { name: 'url', position: op.end })
+          }
+        } else if (op.tagName === 'email') {
+          const emailTarget = hasAttr ? rawAttr : bodySlice.trim()
+          if (cl && cl.start === op.end) {
+            emitDemoted('empty-link', 'Empty [email] link')
+          } else if (bodyHasNewline) {
+            emitDemoted('osu-multiline-tag', '[email] cannot span multiple lines in osu! — it renders as literal text')
+          } else if (emailTarget && !OSU_EMAIL_RE.test(emailTarget)) {
+            emitDemoted('invalid-url-protocol', `Invalid email address '${emailTarget.slice(0, 32)}' for osu! [email]`)
+          } else if (hasAncestorKindAt(op.start, 'email')) {
+            emitDemoted('nested-structure', 'Nested [email] inside [email]')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [email] tag — osu! renders it as literal text', 'warning', { name: 'email', position: op.end })
+          }
+        } else if (op.tagName === 'img') {
+          if (hasAttr) {
+            emitDemoted('osu-invalid-img', '[img=...] attributes are not supported in osu! — it renders as literal text')
+          } else if (cl && cl.start === op.end) {
+            emitDemoted('osu-invalid-img', 'Empty [img] tag renders as literal text in osu!')
+          } else if (cl && bodySlice.indexOf('[') !== -1) {
+            emitDemoted('osu-invalid-img', "[img] cannot contain '[' or nested tags in osu! — it renders as literal text")
+          } else if (cl) {
+            emitDemoted('osu-invalid-img', 'Invalid [img] tag renders as literal text in osu!')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [img] tag — osu! renders it as literal text', 'warning', { name: 'img', position: op.end })
+          }
+        } else if (op.tagName === 'imagemap') {
+          if (cl) {
+            emitDemoted('osu-invalid-imagemap', 'Invalid [imagemap] syntax — osu! renders the entire block as literal text')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [imagemap] tag — osu! renders it as literal text', 'warning', { name: 'imagemap', position: op.end })
+          }
+        } else if (op.tagName === 'quote') {
+          if (hasAttr && !OSU_QUOTE_ATTR_RE.test(`=${rawAttr}`)) {
+            emitDemoted('osu-invalid-quote', '[quote=...] requires double quotes in osu! (use [quote="Author"])')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [quote] tag — osu! renders it as literal text', 'warning', { name: 'quote', position: op.end })
+          }
+        } else if (op.tagName === 'profile') {
+          if (hasAttr && !/^[0-9]+$/.test(rawAttr)) {
+            emitDemoted('osu-invalid-profile', `[profile=${rawAttr}] requires a numeric user ID in osu!`)
+          } else if (cl && cl.start === op.end) {
+            emitDemoted('osu-invalid-profile', 'Empty [profile] tag renders as literal text in osu!')
+          } else if (bodyHasNewline) {
+            emitDemoted('osu-multiline-tag', '[profile] cannot span multiple lines in osu! — it renders as literal text')
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [profile] tag — osu! renders it as literal text', 'warning', { name: 'profile', position: op.end })
+          }
+        } else if (op.tagName === 'code') {
+          if (cl && cl.start === op.end) {
+            emitDemoted('empty-tag', 'Empty [code] tag renders as literal text in osu!', 'warning', { range: { start: op.start, end: cl.end } }, cl.end)
+          } else {
+            emitDemoted('unclosed-tag', 'Unclosed [code] tag — osu! renders it as literal text', 'warning', { name: 'code', position: op.end })
+          }
+        } else if (
+          (op.tagName === 'heading' || op.tagName === 'c' || op.tagName === 'audio' || op.tagName === 'youtube') &&
+          bodyHasNewline
+        ) {
+          emitDemoted('osu-multiline-tag', `[${op.tagName}] cannot span multiple lines in osu! — it renders as literal text`)
+        } else if ((op.tagName === 'centre' || op.tagName === 'left' || op.tagName === 'right') && targetKind && hasAncestorKindAt(op.start, targetKind)) {
+          emitDemoted(
+            'osu-nested-alignment',
+            `[${op.tagName}] inside another [${op.tagName}] breaks in osu! — the first closer ends the outer tag and prints literal tags`,
+            'warning',
+            cl ? { openRange: { start: op.start, end: op.end }, closeRange: { start: cl.start, end: cl.end } } : undefined,
+          )
+        } else if (
+          (op.tagName === 'b' || op.tagName === 'i' || op.tagName === 'u' || op.tagName === 's' || op.tagName === 'strike') &&
+          targetKind &&
+          hasAncestorKindAt(op.start, targetKind)
+        ) {
+          emitDemoted(
+            'redundant-nesting',
+            `Nested [${op.tagName}] breaks in osu! — osu! pairs the outer tag with the first closer and prints literal tags`,
+            'warning',
+            cl ? { name: op.tagName, openRange: { start: op.start, end: op.end }, closeRange: { start: cl.start, end: cl.end } } : undefined,
+          )
+        } else if (
+          (op.tagName === 'notice' || op.tagName === 'heading' || op.tagName === 'c' || op.tagName === 'spoiler') &&
+          targetKind &&
+          hasAncestorKindAt(op.start, targetKind)
+        ) {
+          emitDemoted(
+            op.tagName === 'spoiler' || op.tagName === 'heading' ? 'nested-structure' : 'osu-unsupported-nesting',
+            `[${op.tagName}] inside another [${op.tagName}] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag`,
+          )
+        } else {
+          emitDemoted('unclosed-tag', `Unclosed [${op.tagName}] tag — osu! renders it as literal text`, 'warning', { name: op.tagName, position: op.end })
+        }
+        continue
+      }
+
       if (cl) {
         usedLiteralClosers.add(cl)
         let cached = suggestions.get(op.tagName)

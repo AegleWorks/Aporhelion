@@ -89,6 +89,26 @@ const BUILTIN_FIXES: BuiltinFix[] = [
     },
   },
   {
+    code: 'osu-uppercase-tag',
+    meta: {
+      isAutomatic: true,
+      title: (d: Diagnostic) => {
+        const data = (d.data ?? {}) as { spelling?: string; replacement?: string }
+        return `Replace [${data.spelling}] with [${data.replacement}]`
+      },
+    },
+    fix: (data) => {
+      const open = rangeOf(data.openRange)
+      if (!open || typeof data.replacement !== 'string') return []
+      const ops: FixOperation[] = [
+        { kind: 'replace_text', range: open, newText: data.replacement },
+      ]
+      const close = rangeOf(data.closeRange)
+      if (close) ops.push({ kind: 'replace_text', range: close, newText: data.replacement })
+      return ops
+    },
+  },
+  {
     code: 'empty-tag',
     meta: { title: 'Remove the empty tag', isAutomatic: true },
     fix: (data) => {

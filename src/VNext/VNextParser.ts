@@ -413,17 +413,63 @@ for (const k of [
 ]) {
   VNEXT_KIND_NO_CLOSE_REQUIRED[k] = 1
 }
+export const VNEXT_KIND_OSU_SINGLE_LINE = new Uint8Array(BUILTIN_KIND_COUNT)
+for (const k of [
+  VNEXT_KIND_HEADING, VNEXT_KIND_INLINE_CODE, VNEXT_KIND_URL, VNEXT_KIND_EMAIL,
+  VNEXT_KIND_AUDIO, VNEXT_KIND_VIDEO, VNEXT_KIND_PROFILE,
+]) {
+  VNEXT_KIND_OSU_SINGLE_LINE[k] = 1
+}
 for (const k of [
   VNEXT_KIND_BOX, VNEXT_KIND_BOXW, VNEXT_KIND_SPOILERBOX,
   VNEXT_KIND_QUOTE, VNEXT_KIND_LIST, VNEXT_KIND_NOTICE, VNEXT_KIND_HEADING,
+  VNEXT_KIND_CENTER, VNEXT_KIND_LEFT, VNEXT_KIND_RIGHT, VNEXT_KIND_CODE,
+  VNEXT_KIND_IMAGEMAP, VNEXT_KIND_PROFILE,
 ]) {
   VNEXT_KIND_IS_BLOCK_DIAG_TARGET[k] = 1
 }
 for (const k of [
   VNEXT_KIND_BOLD, VNEXT_KIND_ITALIC, VNEXT_KIND_UNDERLINE, VNEXT_KIND_STRIKETHROUGH,
-  VNEXT_KIND_COLOR, VNEXT_KIND_FONT_SIZE, VNEXT_KIND_URL, VNEXT_KIND_EMAIL,
+  VNEXT_KIND_COLOR, VNEXT_KIND_FONT_SIZE, VNEXT_KIND_URL, VNEXT_KIND_EMAIL, VNEXT_KIND_SPOILER,
 ]) {
   VNEXT_KIND_IS_INLINE_DIAG_PARENT[k] = 1
+}
+
+export function isFastCleanUrlAttr(source: string, aStart: number, aEnd: number, childCount: number, childFlags: number): boolean {
+  if (childCount === 0 || (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0) return false
+  const aLen = aEnd - aStart
+  if (aLen < 9 || source.charCodeAt(aStart) !== 61 /* = */) return false
+  const c1 = source.charCodeAt(aStart + 1) | 32
+  const c2 = source.charCodeAt(aStart + 2) | 32
+  const c3 = source.charCodeAt(aStart + 3) | 32
+  const c4 = source.charCodeAt(aStart + 4) | 32
+  let ok = false
+  if (c1 === 104 && c2 === 116 && c3 === 116 && c4 === 112) {
+    const c5 = source.charCodeAt(aStart + 5) | 32
+    if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
+      ok = aLen > 8
+    } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
+      ok = true
+    }
+  }
+  if (!ok) return false
+  for (let i = aStart + 1; i < aEnd; i++) {
+    const ch = source.charCodeAt(i)
+    if (ch > 0x7f || ch === 91 /* [ */ || ch === 40 /* ( */ || ch <= 32) return false
+  }
+  return true
+}
+
+export function isFastCleanHex6Attr(source: string, aStart: number, aEnd: number): boolean {
+  if (aEnd - aStart !== 8 || source.charCodeAt(aStart) !== 61 || source.charCodeAt(aStart + 1) !== 35) return false
+  return (
+    isHexDigit(source.charCodeAt(aStart + 2)) &&
+    isHexDigit(source.charCodeAt(aStart + 3)) &&
+    isHexDigit(source.charCodeAt(aStart + 4)) &&
+    isHexDigit(source.charCodeAt(aStart + 5)) &&
+    isHexDigit(source.charCodeAt(aStart + 6)) &&
+    isHexDigit(source.charCodeAt(aStart + 7))
+  )
 }
 
 /**
@@ -969,8 +1015,11 @@ export class VNextNativeCollector {
     if (isBuiltin && VNEXT_KIND_EMPTY_CHECK[kindId] === 1 && leading > 0 && width === leading + trailing) {
       childExt |= VNEXT_EXT_HAS_EMPTY_TAG
     }
-    if ((kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_SPOILERBOX) && leading > 0) {
-      if (attrEnd <= attrStart) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+    if (kindId === VNEXT_KIND_BOX && leading > 0 && attrEnd <= attrStart) {
+      childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+    }
+    if (kindId === VNEXT_KIND_SPOILERBOX && leading > 0 && attrEnd > attrStart) {
+      childExt |= VNEXT_EXT_HAS_DIAG_ATTR
     }
     if ((kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_BOXW || kindId === VNEXT_KIND_SPOILERBOX) && attrEnd > attrStart) {
       if (openTokFlags === -1 || (openTokFlags & 256) !== 0) {
@@ -978,42 +1027,40 @@ export class VNextNativeCollector {
         if (idx !== -1 && idx < attrEnd) childExt |= VNEXT_EXT_HAS_RICH_TITLE
       }
     }
+    if (isBuiltin && VNEXT_KIND_OSU_SINGLE_LINE[kindId] === 1 && (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0) {
+      childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    }
     if (kindId === VNEXT_KIND_COLOR && leading > 0) {
-      const aLen = attrEnd - attrStart
-      const src = this.source
-      const fastHex = syntheticAttr === undefined &&
-        (aLen === 8 || aLen === 5) &&
-        src.charCodeAt(attrStart) === 61 &&
-        src.charCodeAt(attrStart + 1) === 35 &&
-        isHexDigit(src.charCodeAt(attrStart + 2)) &&
-        isHexDigit(src.charCodeAt(attrStart + 3)) &&
-        isHexDigit(src.charCodeAt(attrStart + 4)) &&
-        (aLen === 5 || (
-          isHexDigit(src.charCodeAt(attrStart + 5)) &&
-          isHexDigit(src.charCodeAt(attrStart + 6)) &&
-          isHexDigit(src.charCodeAt(attrStart + 7))
-        ))
-      if (!fastHex) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+      if (syntheticAttr !== undefined || !isFastCleanHex6Attr(this.source, attrStart, attrEnd)) {
+        childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+      }
     } else if (kindId === VNEXT_KIND_URL && leading > 0) {
-      const aLen = attrEnd - attrStart
-      const src = this.source
-      // Fast check for `=https://x` or `=http://x` (guaranteed valid protocol & non-empty)
-      let fastUrl = false
-      if (syntheticAttr === undefined && aLen >= 9 && src.charCodeAt(attrStart) === 61) {
-        const c1 = src.charCodeAt(attrStart + 1) | 32
-        const c2 = src.charCodeAt(attrStart + 2) | 32
-        const c3 = src.charCodeAt(attrStart + 3) | 32
-        const c4 = src.charCodeAt(attrStart + 4) | 32
-        if (c1 === 104 && c2 === 116 && c3 === 116 && c4 === 112) {
-          const c5 = src.charCodeAt(attrStart + 5) | 32
-          if (c5 === 58 && src.charCodeAt(attrStart + 6) === 47 && src.charCodeAt(attrStart + 7) === 47) {
-            fastUrl = aLen > 8
-          } else if (c5 === 115 && aLen > 9 && src.charCodeAt(attrStart + 6) === 58 && src.charCodeAt(attrStart + 7) === 47 && src.charCodeAt(attrStart + 8) === 47) {
-            fastUrl = true
+      if (syntheticAttr !== undefined || !isFastCleanUrlAttr(this.source, attrStart, attrEnd, len, childFlags)) {
+        childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+      }
+    } else if (kindId === VNEXT_KIND_IMAGE && leading > 0) {
+      if (
+        attrEnd > attrStart ||
+        len !== 1 ||
+        (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0 ||
+        (childExt & VNEXT_EXT_HAS_LITERAL_BRACKET) !== 0
+      ) {
+        childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+      } else {
+        const c0 = this.children[first] << 4
+        if (this.nodes[c0 + COL_KIND] !== VNEXT_KIND_TEXT) {
+          childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+        } else {
+          const ts = this.nodes[c0 + COL_ATTR_START]
+          const te = this.nodes[c0 + COL_ATTR_END]
+          for (let j = ts; j < te; j++) {
+            const ch = this.source.charCodeAt(j)
+            if (ch === 91 /* [ */ || ch > 0x7f) { childExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
           }
         }
       }
-      if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+    } else if (kindId === VNEXT_KIND_PROFILE && leading > 0) {
+      if (attrEnd > attrStart || len === 0) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
     }
 
     const idx = this.count++
@@ -2173,7 +2220,8 @@ function handleOpenColdQuasar(
   }
 
   if (st.autoClosed !== null && st.autoClosed.size > 0) st.autoClosed.delete(tagId)
-  let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+  let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR || tagId === VNEXT_TAG_CENTER) ? VNEXT_EXT_HAS_DEPRECATED : 0
+  if ((openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
   if (st.sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
   if (st.sp > 0 && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
     for (let s = st.sp - 1; s >= 0; s--) {
@@ -2486,7 +2534,8 @@ function parseVNextTokensQuasarFast(
         }
       }
 
-      let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+      let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR || tagId === VNEXT_TAG_CENTER) ? VNEXT_EXT_HAS_DEPRECATED : 0
+      if ((openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
       if (sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
       if (sp > 0 && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
         for (let s = sp - 1; s >= 0; s--) {
@@ -2604,20 +2653,7 @@ function parseVNextTokensQuasarFast(
           if (aLen > 0 && (openTokFlags & 1024) === 0 && spanHasChar(source, aStart, aEnd, 35)) {
             summary |= VNEXT_FLAG_HAS_FRAGMENT_URL
           }
-          let fastUrl = false
-          if (aLen >= 9 && c0 === 61 &&
-              (source.charCodeAt(aStart + 1) | 32) === 104 &&
-              (source.charCodeAt(aStart + 2) | 32) === 116 &&
-              (source.charCodeAt(aStart + 3) | 32) === 116 &&
-              (source.charCodeAt(aStart + 4) | 32) === 112) {
-            const c5 = source.charCodeAt(aStart + 5) | 32
-            if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
-              fastUrl = aLen > 8
-            } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
-              fastUrl = true
-            }
-          }
-          if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          if (!isFastCleanUrlAttr(source, aStart, aEnd, len, childFlags)) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
           if (len > 0) {
             const lb = cChildren[first + len - 1] << 4
             if (nodes[lb + COL_LEADING] > 0 && nodes[lb + COL_TRAILING] === 0) summary |= VNEXT_FLAG_HAS_CROSSING
@@ -2661,45 +2697,46 @@ function parseVNextTokensQuasarFast(
           if (VNEXT_KIND_EMPTY_CHECK[fKindId] === 1 && leadW > 0 && width === leadW + closeWidth) {
             childExt |= VNEXT_EXT_HAS_EMPTY_TAG
           }
+          if (openHasUpper || closeHasUpper) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          if (fKindId < BUILTIN_KIND_COUNT && VNEXT_KIND_OSU_SINGLE_LINE[fKindId] === 1 && (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0) {
+            childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          }
           if (fKindId === VNEXT_KIND_BOX || fKindId === VNEXT_KIND_SPOILERBOX || fKindId === VNEXT_KIND_BOXW) {
-            if (fKindId !== VNEXT_KIND_BOXW && leadW > 0 && aEnd <= aStart) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+            if (fKindId === VNEXT_KIND_BOX && leadW > 0 && aEnd <= aStart) childExt |= VNEXT_EXT_HAS_BOX_MISSING_EQ
+            if (fKindId === VNEXT_KIND_SPOILERBOX && leadW > 0 && aEnd > aStart) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
             if (aEnd > aStart && (openTokFlags & 256) !== 0) {
               const bi = source.indexOf('[', aStart)
               if (bi !== -1 && bi < aEnd) childExt |= VNEXT_EXT_HAS_RICH_TITLE
             }
           } else if (fKindId === VNEXT_KIND_COLOR && leadW > 0) {
-            if ((openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) === 0) {
-              const aLen = aEnd - aStart
-              const fastHex =
-                (aLen === 8 || aLen === 5) &&
-                source.charCodeAt(aStart) === 61 &&
-                source.charCodeAt(aStart + 1) === 35 &&
-                isHexDigit(source.charCodeAt(aStart + 2)) &&
-                isHexDigit(source.charCodeAt(aStart + 3)) &&
-                isHexDigit(source.charCodeAt(aStart + 4)) &&
-                (aLen === 5 || (
-                  isHexDigit(source.charCodeAt(aStart + 5)) &&
-                  isHexDigit(source.charCodeAt(aStart + 6)) &&
-                  isHexDigit(source.charCodeAt(aStart + 7))
-                ))
-              if (!fastHex) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+            if ((openTokFlags & VNEXT_TOK_FLAG_FAST_HEX_COLOR) === 0 && !isFastCleanHex6Attr(source, aStart, aEnd)) {
+              childExt |= VNEXT_EXT_HAS_DIAG_ATTR
             }
           } else if (fKindId === VNEXT_KIND_URL && leadW > 0) {
-            const aLen = aEnd - aStart
-            let fastUrl = false
-            if (aLen >= 9 && source.charCodeAt(aStart) === 61 &&
-                (source.charCodeAt(aStart + 1) | 32) === 104 &&
-                (source.charCodeAt(aStart + 2) | 32) === 116 &&
-                (source.charCodeAt(aStart + 3) | 32) === 116 &&
-                (source.charCodeAt(aStart + 4) | 32) === 112) {
-              const c5 = source.charCodeAt(aStart + 5) | 32
-              if (c5 === 58 && source.charCodeAt(aStart + 6) === 47 && source.charCodeAt(aStart + 7) === 47) {
-                fastUrl = aLen > 8
-              } else if (c5 === 115 && aLen > 9 && source.charCodeAt(aStart + 6) === 58 && source.charCodeAt(aStart + 7) === 47 && source.charCodeAt(aStart + 8) === 47) {
-                fastUrl = true
+            if (!isFastCleanUrlAttr(source, aStart, aEnd, len, childFlags)) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          } else if (fKindId === VNEXT_KIND_IMAGE && leadW > 0) {
+            if (
+              aEnd > aStart ||
+              len !== 1 ||
+              (childFlags & VNEXT_FLAG_HAS_NEWLINE) !== 0 ||
+              (childExt & VNEXT_EXT_HAS_LITERAL_BRACKET) !== 0
+            ) {
+              childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+            } else {
+              const c0 = cChildren[first] << 4
+              if (nodes[c0 + COL_KIND] !== VNEXT_KIND_TEXT) {
+                childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+              } else {
+                const ts = nodes[c0 + COL_ATTR_START]
+                const te = nodes[c0 + COL_ATTR_END]
+                for (let j = ts; j < te; j++) {
+                  const ch = source.charCodeAt(j)
+                  if (ch === 91 /* [ */ || ch > 0x7f) { childExt |= VNEXT_EXT_HAS_DIAG_ATTR; break }
+                }
               }
             }
-            if (!fastUrl) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
+          } else if (fKindId === VNEXT_KIND_PROFILE && leadW > 0) {
+            if (aEnd > aStart || len === 0) childExt |= VNEXT_EXT_HAS_DIAG_ATTR
           }
         }
 
@@ -2836,7 +2873,8 @@ function emitCloseFrameQuasarFast(
   const leadW = stLeading[fIdx]
   const base = stChildBase[fIdx]
   let selfExt = stSelfExt[fIdx]
-  if (fTagId === VNEXT_TAG_STRIKE || fTagId === VNEXT_TAG_COLOUR) selfExt |= VNEXT_EXT_HAS_DEPRECATED
+  if (fTagId === VNEXT_TAG_STRIKE || fTagId === VNEXT_TAG_COLOUR || fTagId === VNEXT_TAG_CENTER) selfExt |= VNEXT_EXT_HAS_DEPRECATED
+  if (openHasUpper || closeHasUpper) selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
   let synAttr: string | undefined
   if (stSyntheticAttr !== null) {
     synAttr = stSyntheticAttr[fIdx]
@@ -3021,8 +3059,11 @@ export function parseVNextTokens(
     const bodyClosed = stBodyClosed[idx] === 1
     const base = stChildBase[idx]
     let selfExt = stSelfExt[idx]
-    if (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) {
+    if (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR || tagId === VNEXT_TAG_CENTER) {
       selfExt |= VNEXT_EXT_HAS_DEPRECATED
+    }
+    if (openHasUpper || closeHasUpper) {
+      selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
     }
     let syntheticAttr: string | undefined
     if (stSyntheticAttr !== null) {
@@ -3286,17 +3327,13 @@ export function parseVNextTokens(
     }
 
     if (autoClosed !== null && autoClosed.size > 0) autoClosed.delete(tagId)
-    let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR) ? VNEXT_EXT_HAS_DEPRECATED : 0
+    let selfExt = (tagId === VNEXT_TAG_STRIKE || tagId === VNEXT_TAG_COLOUR || tagId === VNEXT_TAG_CENTER) ? VNEXT_EXT_HAS_DEPRECATED : 0
+    if ((openTokFlags & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
     if (sp >= 16) selfExt |= VNEXT_EXT_HAS_DEEP_NEST
-    if (sp > 0 && (
-      kindId === VNEXT_KIND_BOX || kindId === VNEXT_KIND_BOXW || kindId === VNEXT_KIND_SPOILERBOX ||
-      kindId === VNEXT_KIND_QUOTE || kindId === VNEXT_KIND_LIST || kindId === VNEXT_KIND_NOTICE || kindId === VNEXT_KIND_HEADING
-    )) {
+    if (sp > 0 && kindId < BUILTIN_KIND_COUNT && VNEXT_KIND_IS_BLOCK_DIAG_TARGET[kindId] === 1) {
       for (let s = sp - 1; s >= 0; s--) {
         const sk = stKindId[s]
-        if (sk === VNEXT_KIND_BOLD || sk === VNEXT_KIND_ITALIC || sk === VNEXT_KIND_UNDERLINE ||
-            sk === VNEXT_KIND_STRIKETHROUGH || sk === VNEXT_KIND_COLOR || sk === VNEXT_KIND_FONT_SIZE ||
-            sk === VNEXT_KIND_URL || sk === VNEXT_KIND_EMAIL) {
+        if (sk < BUILTIN_KIND_COUNT && VNEXT_KIND_IS_INLINE_DIAG_PARENT[sk] === 1) {
           selfExt |= VNEXT_EXT_HAS_DIAG_ATTR
           break
         }

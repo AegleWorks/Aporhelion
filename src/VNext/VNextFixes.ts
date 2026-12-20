@@ -84,10 +84,11 @@ function resolveAutomatic(p: VNextCodeFixProvider, d: VNextDiagnostic, rev: VNex
 }
 
 const FIX_INLINE_WRAPPERS = new Set([
-  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'url', 'email',
+  'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'url', 'email', 'spoiler',
 ])
 const FIX_OSU_BLOCKS = new Set([
   'box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading',
+  'center', 'left', 'right', 'code', 'imagemap', 'profile',
 ])
 const FIX_HEX6_RE = /^#([0-9a-f]{6})$/i
 
@@ -406,6 +407,101 @@ function builtInCodeFixProviders(): VNextCodeFixProvider[] {
       priority: 85,
       computeEdits(d, rev) {
         return liftOsuNestingAtDiagnostic(d, rev)
+      },
+    },
+    {
+      code: 'osu-uppercase-tag',
+      title: (d) => {
+        const data = d.data as { spelling?: string; replacement?: string } | undefined
+        return data?.spelling && data?.replacement
+          ? `Lowercase [${data.spelling}] to [${data.replacement}]`
+          : 'Lowercase BBCode tag for osu!'
+      },
+      kind: 'quickfix',
+      isAutomatic: true,
+      priority: 92,
+      fixAllGroup: 'osu-uppercase-tag',
+      fixAllTitle: 'Lowercase all uppercase BBCode tags',
+      computeEdits(d) {
+        const data = d.data as {
+          replacement?: string
+          openRange?: { start: number; end: number }
+          closeRange?: { start: number; end: number } | null
+        } | undefined
+        if (!data?.replacement || !data.openRange) return []
+        const edits: Utf16Edit[] = [
+          { start: data.openRange.start, end: data.openRange.end, insertedText: data.replacement },
+        ]
+        if (data.closeRange) {
+          edits.push({ start: data.closeRange.start, end: data.closeRange.end, insertedText: data.replacement })
+        }
+        return edits
+      },
+    },
+    {
+      code: 'osu-titled-spoilerbox',
+      title: 'Write it as [box=…]',
+      kind: 'quickfix',
+      isAutomatic: true,
+      priority: 88,
+      fixAllGroup: 'osu-titled-spoilerbox',
+      fixAllTitle: 'Convert all titled [spoilerbox=…] to [box=…]',
+      computeEdits(d) {
+        const data = d.data as {
+          open?: { start: number; end: number }
+          close?: { start: number; end: number }
+        } | undefined
+        if (!data?.open || !data?.close) return []
+        return [
+          { start: data.open.start, end: data.open.end, insertedText: '[box' },
+          { start: data.close.start, end: data.close.end, insertedText: '[/box]' },
+        ]
+      },
+    },
+    {
+      code: 'osu-nested-alignment',
+      title: 'Unwrap the inner alignment tag',
+      kind: 'quickfix',
+      isAutomatic: false,
+      priority: 82,
+      computeEdits(d) {
+        const data = d.data as {
+          openRange?: { start: number; end: number }
+          closeRange?: { start: number; end: number }
+        } | undefined
+        if (!data?.openRange || !data?.closeRange) return []
+        return [
+          { start: data.openRange.start, end: data.openRange.end, insertedText: '' },
+          { start: data.closeRange.start, end: data.closeRange.end, insertedText: '' },
+        ]
+      },
+    },
+    {
+      code: 'url-markdown-link',
+      title: 'Use the address the Markdown wrapped',
+      kind: 'quickfix',
+      isAutomatic: true,
+      priority: 94,
+      fixAllGroup: 'url-markdown-link',
+      fixAllTitle: 'Fix all Markdown links inside [url=…]',
+      computeEdits(d) {
+        const data = d.data as { range?: { start: number; end: number }; url?: string } | undefined
+        if (!data?.range || typeof data.url !== 'string') return []
+        return [{ start: data.range.start, end: data.range.end, insertedText: data.url }]
+      },
+    },
+    {
+      code: 'unicode-url',
+      title: 'Write the address in plain letters',
+      kind: 'quickfix',
+      isAutomatic: true,
+      priority: 94,
+      fixAllGroup: 'unicode-url',
+      fixAllTitle: 'Convert all styled Unicode URLs to plain ASCII',
+      computeEdits(d) {
+        const data = d.data as { edits?: { start: number; end: number; text: string }[] } | undefined
+        if (!Array.isArray(data?.edits)) return []
+        return data.edits.map((e) => ({ start: e.start, end: e.end, insertedText: e.text }))
       },
     },
     {
