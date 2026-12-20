@@ -875,10 +875,11 @@ export function renderVNextDocumentHtml(
     return html
   }
 
-  const renderEffect = (kind: string, attrRaw: string, innerText: string, occId: OccurrenceId): string => {
+  const renderEffect = (kind: string, attrRaw: string, innerText: string, occId: OccurrenceId, leafId?: OccurrenceId): string => {
     const params = parseEffectParams(attrRaw)
     const segments = evaluateEffect(innerText, kind as EffectKind, params)
     let html = `<span${inlineNodeAttr(occId)} class="bb-effect-${kind} bbcode-effect bbcode-effect--${kind}">`
+    if (leafId !== undefined) html += `<span class="bb-line" data-node-id="${leafId}" ${TEXT_LEAF_ATTR}="${leafId}">`
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]
       const escaped = escapeHtml(seg.text).replace(/\r\n|\r|\n/g, '<br>')
@@ -892,6 +893,7 @@ export function renderVNextDocumentHtml(
     if (innerText.endsWith('\n')) {
       html += '<span data-bb-tail="1">\u200B</span>'
     }
+    if (leafId !== undefined) html += '</span>'
     return html + '</span>'
   }
 
@@ -1456,7 +1458,12 @@ export function renderVNextDocumentHtml(
         // An outer effect still counts these characters, so its ramp carries on after them.
         if (activePaint) skipEffectPaint(activePaint, plain)
         if (!paint) {
-          out.push(renderEffect(k, attrRaw, inner, occId))
+          // The fast path paints the string directly without visiting its child.
+          // Retain that child's identity so Folio can select the painted text.
+          const leafId = folioMode && sz === 2 && kinds[chunk.kindId(slot + 1)] === 'text'
+            ? chunk.occurrenceId(slot + 1)
+            : undefined
+          out.push(renderEffect(k, attrRaw, inner, occId, leafId))
           return
         }
         const outerPaint = activePaint
