@@ -10,6 +10,8 @@
 import type { SourceSnapshot, Utf16Offset } from './contracts'
 import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk, type VNextSyntaxSnapshot } from './SyntaxSnapshot'
 import {
+  VNEXT_EXT_HAS_DEPRECATED,
+  VNEXT_EXT_HAS_DIAG_ATTR,
   VNEXT_EXT_HAS_EFFECT,
   VNEXT_EXT_HAS_IMAGEMAP,
   VNEXT_EXT_HAS_OSU_UNWRAP,
@@ -85,7 +87,9 @@ const OSU_REWRITE_EXT_MASK =
   VNEXT_EXT_HAS_OSU_UNWRAP |
   VNEXT_EXT_HAS_EFFECT |
   VNEXT_EXT_HAS_IMAGEMAP |
-  VNEXT_EXT_HAS_RICH_TITLE
+  VNEXT_EXT_HAS_RICH_TITLE |
+  VNEXT_EXT_HAS_DEPRECATED |
+  VNEXT_EXT_HAS_DIAG_ATTR
 
 const OSU_REWRITE_FLAG_MASK =
   VNEXT_FLAG_HAS_HEADING |
@@ -205,17 +209,93 @@ function alignPaintCursor(paint: PaintState, text: string): boolean {
   return false
 }
 
+/**
+ * Block containers in osu! that HTMLPurifier refuses to keep inside an inline
+ * `<span>` (`[color]`, `[size]`), wiping the outer span to empty before the block.
+ */
+const OSU_BLOCK_CONTAINERS: ReadonlySet<string> = new Set([
+  'center',
+  'left',
+  'right',
+  'notice',
+  'box',
+  'spoilerbox',
+  'quote',
+  'list',
+  'list_item',
+  'heading',
+  'code',
+  'imagemap',
+])
+
+const OSU_CANONICAL_TAG_RENAMES: Readonly<Record<string, string>> = {
+  center: 'centre',
+  colour: 'color',
+  strike: 's',
+}
+
+const OSU_KNOWN_LOWER_TAGS: ReadonlySet<string> = new Set([
+  'b', 'i', 'u', 's', 'color', 'size', 'c', 'code', 'spoiler',
+  'centre', 'left', 'right', 'url', 'email', 'profile', 'img', 'youtube',
+  'audio', 'imagemap', 'quote', 'notice', 'spoilerbox', 'box', 'list', 'heading',
+])
+
+/**
+ * Canonicalizes a known osu! opening/closing tag pair to lowercase and maps
+ * osu-unsupported aliases (`[center]` -> `[centre]`, `[colour]` -> `[color]`,
+ * `[strike]` -> `[s]`), preserving attribute values verbatim.
+ */
+function canonicalizeOsuOpenClose(openRaw: string, closeRaw: string): [string, string] {
+  let nextOpen = openRaw
+  let nextClose = closeRaw
+  if (openRaw.startsWith('[') && openRaw.endsWith(']')) {
+    const inner = openRaw.slice(1, -1)
+    const eq = inner.indexOf('=')
+    const rawName = eq >= 0 ? inner.slice(0, eq) : inner
+    const lower = rawName.toLowerCase()
+    const mapped = OSU_CANONICAL_TAG_RENAMES[lower] ?? lower
+    if (OSU_KNOWN_LOWER_TAGS.has(mapped) && mapped !== rawName) {
+      nextOpen = eq >= 0 ? `[${mapped}${inner.slice(eq)}]` : `[${mapped}]`
+    }
+  }
+  if (closeRaw.startsWith('[/') && closeRaw.endsWith(']')) {
+    const rawName = closeRaw.slice(2, -1)
+    const lower = rawName.toLowerCase()
+    const mapped = OSU_CANONICAL_TAG_RENAMES[lower] ?? lower
+    if (OSU_KNOWN_LOWER_TAGS.has(mapped) && mapped !== rawName) {
+      nextClose = `[/${mapped}]`
+    }
+  }
+  return [nextOpen, nextClose]
+}
+
 /** `text` in `color`, or as it is when no outer `[color]` is waiting to be applied. */
 function inColor(color: string | null, text: string): string {
   return color !== null && text.length > 0 ? `[color=${color}]${text}[/color]` : text
 }
 
+/** `text` in `size`, or as it is when no outer `[size]` is waiting to be applied. */
+function inSize(size: string | null, text: string): string {
+  return size !== null && text.length > 0 ? `[size=${size}]${text}[/size]` : text
+}
+
+/** Applies pending split `[color]` and `[size]` around a text run (outermost color, inner size). */
+function inPendingStyles(color: string | null, size: string | null, text: string): string {
+  if (text.length === 0) return ''
+  return inColor(color, inSize(size, text))
+}
+
 /**
- * `text` in the effect's runs. `outerColor` is a split `[color]` around the
- * effect (see `pendingColor`): runs the effect leaves uncoloured wear it.
+ * `text` in the effect's runs. `outerColor` / `outerSize` are split outer tags
+ * around the effect: runs the effect leaves unstyled inherit them.
  */
-function paintText(paint: PaintState, text: string, outerColor: string | null = null): string {
-  if (!alignPaintCursor(paint, text)) return inColor(outerColor, text)
+function paintText(
+  paint: PaintState,
+  text: string,
+  outerColor: string | null = null,
+  outerSize: string | null = null,
+): string {
+  if (!alignPaintCursor(paint, text)) return inPendingStyles(outerColor, outerSize, text)
   let out = ''
   let i = 0
   while (i < text.length) {
@@ -224,9 +304,9 @@ function paintText(paint: PaintState, text: string, outerColor: string | null = 
     let end = i + 1
     while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
     const run = text.slice(i, end)
-    if (segment.color !== undefined) out += `[color=${segment.color}]${run}[/color]`
+    if (segment.color !== undefined) out += inSize(outerSize, `[color=${segment.color}]${run}[/color]`)
     else if (segment.size !== undefined) out += inColor(outerColor, `[size=${segment.size}]${run}[/size]`)
-    else out += inColor(outerColor, run)
+    else out += inPendingStyles(outerColor, outerSize, run)
     i = end
   }
   paint.cursor += text.length
@@ -339,24 +419,44 @@ function extractItemPlainText(
   return out.join('')
 }
 
-/** Whether anything under `item` colours text itself: an effect or a [color]. */
-function itemColorizes(
+/** Whether anything under `item` forces an outer `[color]` to split: nested `[color]`, effect, or osu! block container. */
+function itemNeedsColorSplit(
   snapshot: VNextSyntaxSnapshot,
   item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
 ): boolean {
-  const colorizing = (kindId: number) => {
+  const splits = (kindId: number) => {
     const k = snapshot.kinds[kindId]
-    return k === 'color' || OSU_EFFECT_KINDS.has(k)
+    return k === 'color' || OSU_EFFECT_KINDS.has(k) || OSU_BLOCK_CONTAINERS.has(k)
   }
   if (item.kind === 'chunk') {
     for (let r = 0; r < item.rootCount; r++) {
       const root = item.rootSlot(r)
-      for (let idx = root; idx < root + item.subtreeSize(root); idx++) if (colorizing(item.kindId(idx))) return true
+      for (let idx = root; idx < root + item.subtreeSize(root); idx++) if (splits(item.kindId(idx))) return true
     }
     return false
   }
-  if (item.kind === 'container') return colorizing(item.kindId) || itemColorizes(snapshot, item.body)
-  return item.children.some((c) => itemColorizes(snapshot, c))
+  if (item.kind === 'container') return splits(item.kindId) || itemNeedsColorSplit(snapshot, item.body)
+  return item.children.some((c) => itemNeedsColorSplit(snapshot, c))
+}
+
+/** Whether anything under `item` forces an outer `[size]` to split: nested `[size]`, sizing effect, or osu! block container. */
+function itemNeedsSizeSplit(
+  snapshot: VNextSyntaxSnapshot,
+  item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch,
+): boolean {
+  const splits = (kindId: number) => {
+    const k = snapshot.kinds[kindId]
+    return k === 'font_size' || k === 'grow' || k === 'sinewave' || OSU_BLOCK_CONTAINERS.has(k)
+  }
+  if (item.kind === 'chunk') {
+    for (let r = 0; r < item.rootCount; r++) {
+      const root = item.rootSlot(r)
+      for (let idx = root; idx < root + item.subtreeSize(root); idx++) if (splits(item.kindId(idx))) return true
+    }
+    return false
+  }
+  if (item.kind === 'container') return splits(item.kindId) || itemNeedsSizeSplit(snapshot, item.body)
+  return item.children.some((c) => itemNeedsSizeSplit(snapshot, c))
 }
 
 function formatElementForTarget(
@@ -392,7 +492,12 @@ function formatElementForTarget(
     if (kind === 'imagemap' && inner !== '') {
       const head = inner.startsWith('\n') ? '' : '\n'
       const tail = inner.endsWith('\n') ? '' : '\n'
-      return `${resolvedOpen || '[imagemap]'}${head}${inner}${tail}${closeRaw || '[/imagemap]'}`
+      const [canonOpen, canonClose] = canonicalizeOsuOpenClose(resolvedOpen || '[imagemap]', closeRaw || '[/imagemap]')
+      return `${canonOpen}${head}${inner}${tail}${canonClose}`
+    }
+    if (resolvedOpen || closeRaw) {
+      const [canonOpen, canonClose] = canonicalizeOsuOpenClose(resolvedOpen, closeRaw)
+      return `${canonOpen}${inner}${canonClose}`
     }
   } else if (target === 'lyne') {
     if (kind === 'effect' || kind === 'anim' || kind === 'container') {
@@ -470,55 +575,148 @@ function serializeVNextSnapshotToBBCode(
   }
 
   /**
-   * A split `[color]`. osu! deletes the text of a [color] nested in another, so
-   * a [color] holding an effect or another [color] is not written as one tag
-   * around them: its colour waits here and goes on each run of text nothing
-   * nearer colours, which is also how the preview resolves it (nearest wins).
+   * Split `[color]` and `[size]` state for `target === 'osu'`.
+   * osu! deletes nested `[color]` text, leaks nested `[size]`, and HTMLPurifier
+   * wipes `<span style="color/font-size">` wrapped around block containers.
+   * When an outer `[color]` or `[size]` wraps any of those, we lift it here and
+   * re-apply it cleanly on each unstyled inline run.
    */
   let pendingColor: string | null = null
+  let pendingSize: string | null = null
+  let centerDepth = 0
+  let leftDepth = 0
+  let rightDepth = 0
 
-  /** Kinds whose content must stay verbatim: a split colour wraps them whole. */
+  /** Kinds whose content must stay verbatim: a split style wraps them whole (never inside). */
   const keepsContentVerbatim = (kind: string, attr: string, openRaw: string): boolean =>
     UNPAINTED_KINDS.has(kind) ||
     ((kind === 'url' || kind === 'profile') && extractRawAttr(attr || undefined, openRaw) === '')
 
-  const emitColorScoped = (
+  const emitStyleScoped = (
     kind: string,
     attr: string,
     openRaw: string,
-    colorizes: () => boolean,
+    needsColorSplit: () => boolean,
+    needsSizeSplit: () => boolean,
     emitBody: () => void,
     emitWrapped: () => void,
   ): void => {
-    const outer = pendingColor
-    if (target === 'osu' && kind === 'color' && colorizes()) {
+    // osu! BBCodeForDB::parseAlignment uses non-greedy regexes that break when
+    // [centre]/[left]/[right] is nested inside the same alignment tag, leaking
+    // the inner tag as literal text. Unwrap redundant nested same-alignment tags.
+    if (target === 'osu') {
+      if (kind === 'center') {
+        if (centerDepth > 0) {
+          emitBody()
+          return
+        }
+        centerDepth++
+        try {
+          emitWrapped()
+        } finally {
+          centerDepth--
+        }
+        return
+      }
+      if (kind === 'left') {
+        if (leftDepth > 0) {
+          emitBody()
+          return
+        }
+        leftDepth++
+        try {
+          emitWrapped()
+        } finally {
+          leftDepth--
+        }
+        return
+      }
+      if (kind === 'right') {
+        if (rightDepth > 0) {
+          emitBody()
+          return
+        }
+        rightDepth++
+        try {
+          emitWrapped()
+        } finally {
+          rightDepth--
+        }
+        return
+      }
+    }
+
+    const outerColor = pendingColor
+    const outerSize = pendingSize
+
+    if (target === 'osu' && kind === 'color' && needsColorSplit()) {
       const raw = extractRawAttr(attr || undefined, openRaw)
-      pendingColor = (tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw) || outer
+      pendingColor = (tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw) || outerColor
       try {
         emitBody()
       } finally {
-        pendingColor = outer
+        pendingColor = outerColor
       }
       return
     }
-    if (outer === null) {
+
+    if (target === 'osu' && kind === 'font_size' && needsSizeSplit()) {
+      const raw = extractRawAttr(attr || undefined, openRaw)
+      const val = tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw
+      pendingSize = val ? String(clampFontSizeValue(val, 'osu')) : outerSize
+      try {
+        emitBody()
+      } finally {
+        pendingSize = outerSize
+      }
+      return
+    }
+
+    if (outerColor === null && outerSize === null) {
       emitWrapped()
       return
     }
+
+    // Never wrap block containers or verbatim media in an outer inline span;
+    // block containers keep pending styles flowing into their inner text runs.
     const verbatim = keepsContentVerbatim(kind, attr, openRaw)
-    if (kind !== 'color' && !verbatim) {
+    if (kind === 'color') {
+      pendingColor = null
+      try {
+        emitWrapped()
+      } finally {
+        pendingColor = outerColor
+      }
+      return
+    }
+    if (kind === 'font_size') {
+      pendingSize = null
+      try {
+        emitWrapped()
+      } finally {
+        pendingSize = outerSize
+      }
+      return
+    }
+    if (!verbatim) {
       emitWrapped()
       return
     }
-    // A plain [color] sets its own colour; verbatim content takes the outer one whole.
+    // Verbatim inline content (`[url]https://...[/url]`, `[profile]user[/profile]`) takes pending styles whole;
+    // opaque media/code (`[img]`, `[imagemap]`, `[code]`) stay clean without empty wrapper spans.
+    const wrapVerbatim = !UNPAINTED_KINDS.has(kind)
     pendingColor = null
+    pendingSize = null
     const before = parts.length
     try {
       emitWrapped()
     } finally {
-      pendingColor = outer
+      pendingColor = outerColor
+      pendingSize = outerSize
     }
-    if (verbatim) parts.push(inColor(outer, parts.splice(before).join('')))
+    if (wrapVerbatim) {
+      parts.push(inPendingStyles(outerColor, outerSize, parts.splice(before).join('')))
+    }
   }
 
   const runUnpainted = (getPlainText: () => string, emitNode: () => void): void => {
@@ -561,7 +759,7 @@ function serializeVNextSnapshotToBBCode(
         if (syn !== undefined) {
           const text = tokenResolver && kind === 'text' ? expandTokenRefs(syn, tokenResolver) : syn
           parts.push(kind !== 'text' || text.length === 0 ? text
-            : activePaint !== null ? paintText(activePaint, text, pendingColor) : inColor(pendingColor, text))
+            : activePaint !== null ? paintText(activePaint, text, pendingColor, pendingSize) : inPendingStyles(pendingColor, pendingSize, text))
           return
         }
         const attr = cAttr?.get(slot) ?? ''
@@ -575,10 +773,10 @@ function serializeVNextSnapshotToBBCode(
         const raw = source.slice(s, s + w)
         const text = tokenResolver && kind === 'text' ? expandTokenRefs(raw, tokenResolver) : raw
         if (activePaint !== null && kind === 'text' && text.length > 0) {
-          parts.push(paintText(activePaint, text, pendingColor))
+          parts.push(paintText(activePaint, text, pendingColor, pendingSize))
           return
         }
-        parts.push(kind === 'text' ? inColor(pendingColor, text) : text)
+        parts.push(kind === 'text' ? inPendingStyles(pendingColor, pendingSize, text) : text)
         return
       }
       const l = cLead[slot]
@@ -615,13 +813,27 @@ function serializeVNextSnapshotToBBCode(
           : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
-      const emitNode = () => emitColorScoped(kind, attr, openRaw, () => {
-        for (let idx = slot + 1; idx < slot + sz; idx++) {
-          const k = kinds[cKinds[idx]]
-          if (k === 'color' || OSU_EFFECT_KINDS.has(k)) return true
-        }
-        return false
-      }, emitChildren, emitWrapped)
+      const emitNode = () => emitStyleScoped(
+        kind,
+        attr,
+        openRaw,
+        () => {
+          for (let idx = slot + 1; idx < slot + sz; idx++) {
+            const k = kinds[cKinds[idx]]
+            if (k === 'color' || OSU_EFFECT_KINDS.has(k) || OSU_BLOCK_CONTAINERS.has(k)) return true
+          }
+          return false
+        },
+        () => {
+          for (let idx = slot + 1; idx < slot + sz; idx++) {
+            const k = kinds[cKinds[idx]]
+            if (k === 'font_size' || k === 'grow' || k === 'sinewave' || OSU_BLOCK_CONTAINERS.has(k)) return true
+          }
+          return false
+        },
+        emitChildren,
+        emitWrapped,
+      )
 
       if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
         runUnpainted(() => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitNode)
@@ -663,7 +875,15 @@ function serializeVNextSnapshotToBBCode(
           : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
       }
 
-      const emitNode = () => emitColorScoped(kind, attr, openRaw, () => itemColorizes(snapshot, item.body), emitBody, emitWrapped)
+      const emitNode = () => emitStyleScoped(
+        kind,
+        attr,
+        openRaw,
+        () => itemNeedsColorSplit(snapshot, item.body),
+        () => itemNeedsSizeSplit(snapshot, item.body),
+        emitBody,
+        emitWrapped,
+      )
 
       if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
         runUnpainted(() => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitNode)

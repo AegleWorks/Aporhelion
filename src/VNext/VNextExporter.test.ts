@@ -61,4 +61,38 @@ describe('BBCode export from an edited source', () => {
     }
     expect((edited.source.reader as EditedText).isMaterialized).toBe(false)
   })
+
+  it('canonicalizes [center], [colour], [strike], uppercase tags, nested [size], and span-before-block on osu! export', () => {
+    const src = [
+      '[CENTER][B]Hello[/B] [COLOUR=#ff0000]Red[/COLOUR] [STRIKE]old[/STRIKE][/CENTER]',
+      '[size=150][centre]',
+      'top',
+      '[size=50]small[/size]',
+      'bottom',
+      '[/centre][/size]',
+      '[color=#6ee7c8][notice]inside notice[/notice][/color]',
+    ].join('\n')
+    const rev = createDocumentRevision(src)
+    const out = exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })
+
+    expect(out).toContain('[centre][b]Hello[/b] [color=#ff0000]Red[/color] [s]old[/s][/centre]')
+    expect(out).not.toMatch(/\[\/?center\]/i)
+    expect(out).not.toMatch(/\[\/?colour/i)
+    expect(out).not.toMatch(/\[\/?strike\]/i)
+    expect(out).not.toContain('[B]')
+    // [size=150] lifted inside [centre] and split around [size=50]
+    expect(out).not.toMatch(/\[size=\d+\]\[centre\]/)
+    expect(out).toContain('[size=150]top[/size]')
+    expect(out).toContain('[size=50]small[/size]')
+    expect(out).toContain('[size=150]bottom[/size]')
+    // [color] lifted inside [notice]
+    expect(out).toContain('[notice][color=#6ee7c8]inside notice[/color][/notice]')
+
+    // Redundant nested [centre] inside [centre] unwrapped so osu! never leaks [centre]
+    const nestedAlign = '[centre]outer [notice][centre]inner[/centre][/notice][/centre]'
+    const nestedRev = createDocumentRevision(nestedAlign)
+    expect(exportVNextBBCode(nestedRev.syntax, nestedRev.source, { target: 'osu' })).toBe(
+      '[centre]outer [notice]inner[/notice][/centre]',
+    )
+  })
 })
