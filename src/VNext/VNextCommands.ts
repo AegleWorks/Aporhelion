@@ -69,7 +69,7 @@ export interface VNextNodeView {
   children(): VNextNodeView[]
 }
 
-function makeChunkNodeView(
+export function makeChunkNodeView(
   snapshot: VNextSyntaxSnapshot,
   chunk: VNextSyntaxChunk,
   slot: number,
@@ -133,7 +133,7 @@ function collectBranchDirectChildren(
   }
 }
 
-function makeContainerNodeView(
+export function makeContainerNodeView(
   snapshot: VNextSyntaxSnapshot,
   container: VNextContainerNode,
   baseOff: Utf16Offset,

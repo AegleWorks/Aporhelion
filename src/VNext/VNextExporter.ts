@@ -26,6 +26,8 @@ import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment 
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { toTokenResolver, type TokenResolverFn, type TokenSource } from '../Tokens'
 import { VNextSourceSnapshot } from './SourceSnapshot'
+import { makeChunkNodeView, makeContainerNodeView } from './VNextCommands'
+import { compileVNextCompositionFromSource } from './VNextComposition'
 
 export interface VNextExportOptions {
   readonly target?: 'miliastry' | 'osu' | 'lyne'
@@ -794,6 +796,17 @@ function serializeVNextSnapshotToBBCode(
         }
       }
 
+      if (target === 'osu' && kind === 'composition') {
+        const nodeView = makeChunkNodeView(snapshot, chunk, slot, baseOff)
+        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver)
+        if (activePaint !== null) {
+          const skipped = extractSlotPlainText(snapshot, chunk, source, slot, baseOff)
+          if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length
+        }
+        parts.push(compiled.bbcode)
+        return
+      }
+
       if (target === 'osu' && OSU_EFFECT_KINDS.has(kind)) {
         const rawAttr0 = extractRawAttr(attr || undefined, openRaw)
         const rawAttr = tokenResolver ? expandTokenRefs(rawAttr0, tokenResolver) : rawAttr0
@@ -855,6 +868,17 @@ function serializeVNextSnapshotToBBCode(
       const e = baseOff + item.utf16Width
       const closeRaw = item.trailing > 0 ? source.slice(e - item.trailing, e) : ''
       const emitBody = () => visit(item.body, baseOff + item.leading)
+
+      if (target === 'osu' && kind === 'composition') {
+        const nodeView = makeContainerNodeView(snapshot, item, baseOff)
+        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver)
+        if (activePaint !== null) {
+          const skipped = extractItemPlainText(snapshot, item.body, source, baseOff + item.leading)
+          if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length
+        }
+        parts.push(compiled.bbcode)
+        return
+      }
 
       if (target === 'osu' && OSU_EFFECT_KINDS.has(kind)) {
         const rawAttr0 = extractRawAttr(attr || undefined, openRaw)

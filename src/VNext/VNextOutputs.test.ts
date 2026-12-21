@@ -259,4 +259,43 @@ describe('exportVNextBBCode → osu!', () => {
     const rev = makeRev(source, 'miliastry')
     expect(exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })).toBe(source)
   })
+
+  it('compiles [composition] blocks with calculated spacing on osu! export (chunk & container)', () => {
+    const small = `[composition]
+[pane]left col[/pane]
+[pane centre]mid col[/pane]
+[pane right]right col[/pane]
+[/composition]`
+    const smallRev = makeRev(small, 'miliastry')
+    const smallNode = getVNextRootView(smallRev.syntax).children().find((c) => c.kindName === 'composition')!
+    const smallOut = exportVNextBBCode(smallRev.syntax, smallRev.source, { target: 'osu' })
+    expect(smallOut).toBe(compileVNextCompositionText(smallRev, smallNode).bbcode)
+    expect(smallOut).toContain(' \u200B')
+    expect(smallOut).not.toMatch(/\[\/?(composition|pane)\b/)
+    expect(exportVNextBBCode(smallRev.syntax, smallRev.source, { target: 'miliastry' })).toBe(small)
+
+    // Large composition promoted to a VNextContainerNode
+    const large = '[composition width=720][pane=50%]' + '[b]large[/b] '.repeat(1200)
+      + '[/pane][pane=right]Right[/pane][/composition]'
+    const largeRev = makeRev(large, 'miliastry')
+    const largeNode = getVNextRootView(largeRev.syntax).children().find((c) => c.kindName === 'composition')!
+    expect(largeNode.isContainer).toBe(true)
+    const largeOut = exportVNextBBCode(largeRev.syntax, largeRev.source, { target: 'osu' })
+    expect(largeOut).toBe(compileVNextCompositionText(largeRev, largeNode).bbcode)
+    expect(largeOut).toContain(' \u200B')
+    expect(largeOut).not.toMatch(/\[\/?(composition|pane)\b/)
+  })
+
+  it('resolves tokens inside [composition] before measuring spacing on osu! export', () => {
+    const source = '[composition][pane][color=$accent]$user[/color][/pane][pane right]ok[/pane][/composition]'
+    const rev = makeRev(source, 'miliastry')
+    const out = exportVNextBBCode(rev.syntax, rev.source, {
+      target: 'osu',
+      tokens: { palette: { accent: '#ff66ab' }, variables: { user: 'Airi' } },
+    })
+    expect(out).toContain('[color=#ff66ab]Airi[/color]')
+    expect(out).toContain(' \u200B')
+    expect(out).not.toContain('$accent')
+    expect(out).not.toContain('$user')
+  })
 })

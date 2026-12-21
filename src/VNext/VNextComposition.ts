@@ -21,7 +21,8 @@ import {
   OSU_BASE_PX,
   spaceWidth,
 } from '../Composition/OsuTextMeasurer'
-import type { Utf16Edit, Utf16Span } from './contracts'
+import type { SourceSnapshot, Utf16Edit, Utf16Span } from './contracts'
+import type { TokenResolverFn } from '../Tokens'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceTagSpec } from './SyntaxCursor'
 import { getVNextRootView, type VNextNodeView } from './VNextCommands'
@@ -97,61 +98,88 @@ const INLINE_STYLE_KINDS = new Set([
 const TRANSPARENT_KINDS = new Set(['paragraph'])
 const BREAK_KINDS = new Set(['spacing', 'empty_line'])
 
+const TOKEN_REF_RE = /\$([\p{L}_][\p{L}\p{M}\p{N}_-]*)/gu
+
+function expandTokens(text: string, resolve?: TokenResolverFn): string {
+  if (!resolve || text.indexOf('$') === -1) return text
+  return text.replace(TOKEN_REF_RE, (match, name: string) => {
+    const resolved = resolve(name) ?? resolve(match)
+    return resolved !== undefined ? resolved : match
+  })
+}
+
 /**
  * Extracts raw tag spec text from an opening delimiter (`[composition width=300]`
  * -> `width=300`, `[pane=50% right]` -> `50% right`, `[pane centre]` -> `centre`).
  */
-function extractTagSpec(rev: VNextDocumentRevision, node: VNextNodeView): string | undefined {
-  return extractSourceTagSpec(rev.source, node.utf16Start, node.leading)
+function extractTagSpec(source: SourceSnapshot, node: VNextNodeView): string | undefined {
+  return extractSourceTagSpec(source, node.utf16Start, node.leading)
 }
 
-function extractAttrValue(rev: VNextDocumentRevision, node: VNextNodeView): string {
-  const raw = node.attrText(rev.source) ?? ''
-  return raw.replace(/^=/, '').trim().replace(/^['"]|['"]$/g, '')
+function extractAttrValue(
+  source: SourceSnapshot,
+  node: VNextNodeView,
+  tokenResolver?: TokenResolverFn,
+): string {
+  const raw = node.attrText(source) ?? ''
+  const cleaned = raw.replace(/^=/, '').trim().replace(/^['"]|['"]$/g, '')
+  return expandTokens(cleaned, tokenResolver)
 }
 
-function withNodeStyle(rev: VNextDocumentRevision, style: Style, node: VNextNodeView): Style {
+function withNodeStyle(
+  source: SourceSnapshot,
+  style: Style,
+  node: VNextNodeView,
+  tokenResolver?: TokenResolverFn,
+): Style {
   switch (node.kindName) {
     case 'bold': return { ...style, bold: true }
     case 'italic': return { ...style, italic: true }
     case 'underline': return { ...style, underline: true }
     case 'strikethrough': return { ...style, strike: true }
-    case 'color': return { ...style, color: extractAttrValue(rev, node) || null }
+    case 'color': return { ...style, color: extractAttrValue(source, node, tokenResolver) || null }
     case 'font_size': {
-      const n = Number.parseInt(extractAttrValue(rev, node), 10)
+      const n = Number.parseInt(extractAttrValue(source, node, tokenResolver), 10)
       if (!Number.isFinite(n)) return style
       const size = Math.max(30, Math.min(200, n))
       return { ...style, size, px: (style.px * size) / 100 }
     }
-    case 'url': return { ...style, href: extractAttrValue(rev, node) || null }
-    case 'profile': return { ...style, profile: extractAttrValue(rev, node) || '' }
+    case 'url': return { ...style, href: extractAttrValue(source, node, tokenResolver) || null }
+    case 'profile': return { ...style, profile: extractAttrValue(source, node, tokenResolver) || '' }
     default: return style
   }
 }
 
-function plainTextOf(rev: VNextDocumentRevision, node: VNextNodeView): string {
-  if (node.kindName === 'text') return rev.source.slice(node.utf16Start, node.utf16End)
+function plainTextOf(
+  source: SourceSnapshot,
+  node: VNextNodeView,
+  tokenResolver?: TokenResolverFn,
+): string {
+  if (node.kindName === 'text') {
+    return expandTokens(source.slice(node.utf16Start, node.utf16End), tokenResolver)
+  }
   if (BREAK_KINDS.has(node.kindName)) return ' '
-  return node.children().map((c) => plainTextOf(rev, c)).join('')
+  return node.children().map((c) => plainTextOf(source, c, tokenResolver)).join('')
 }
 
 function paragraphsOf(
-  rev: VNextDocumentRevision,
+  source: SourceSnapshot,
   nodes: readonly VNextNodeView[],
   issues: VNextCompositionIssue[],
+  tokenResolver?: TokenResolverFn,
 ): Piece[][] {
   const paragraphs: Piece[][] = [[]]
   const walkList = (list: readonly VNextNodeView[], style: Style): void => {
     for (const child of list) {
       if (child.kindName === 'text') {
         paragraphs[paragraphs.length - 1].push({
-          text: rev.source.slice(child.utf16Start, child.utf16End),
+          text: expandTokens(source.slice(child.utf16Start, child.utf16End), tokenResolver),
           style,
         })
       } else if (BREAK_KINDS.has(child.kindName)) {
         paragraphs.push([])
       } else if (INLINE_STYLE_KINDS.has(child.kindName)) {
-        walkList(child.children(), withNodeStyle(rev, style, child))
+        walkList(child.children(), withNodeStyle(source, style, child, tokenResolver))
       } else if (TRANSPARENT_KINDS.has(child.kindName)) {
         walkList(child.children(), style)
       } else {
@@ -160,7 +188,7 @@ function paragraphsOf(
           range: { start: child.utf16Start, end: child.utf16End },
           detail: child.kindName,
         })
-        const text = plainTextOf(rev, child)
+        const text = plainTextOf(source, child, tokenResolver)
         if (text) paragraphs[paragraphs.length - 1].push({ text, style })
       }
     }
@@ -309,13 +337,14 @@ function xFor(align: PaneAlign, x: number, width: number, lineWidth: number): nu
   return x
 }
 
-/** Compiles one `[composition]` `VNextNodeView` directly into padded osu! BBCode. */
-export function compileVNextCompositionText(
-  rev: VNextDocumentRevision,
+/** Compiles one `[composition]` `VNextNodeView` directly from a `SourceSnapshot` into padded osu! BBCode. */
+export function compileVNextCompositionFromSource(
+  source: SourceSnapshot,
   node: VNextNodeView,
+  tokenResolver?: TokenResolverFn,
 ): VNextTextCompilation {
   const issues: VNextCompositionIssue[] = []
-  const spec = parseCompositionSpec(extractTagSpec(rev, node))
+  const spec = parseCompositionSpec(extractTagSpec(source, node))
   const allKids = node.children()
 
   const paneNodes: VNextNodeView[] = []
@@ -330,7 +359,7 @@ export function compileVNextCompositionText(
   const loose = paneNodes.length > 0 ? stray : []
 
   for (const child of loose) {
-    if (!BREAK_KINDS.has(child.kindName) && plainTextOf(rev, child).trim() !== '') {
+    if (!BREAK_KINDS.has(child.kindName) && plainTextOf(source, child, tokenResolver).trim() !== '') {
       issues.push({
         code: 'stray-content',
         range: { start: child.utf16Start, end: child.utf16End },
@@ -345,7 +374,7 @@ export function compileVNextCompositionText(
 
   const paneSpecs =
     paneNodes.length > 0
-      ? paneNodes.map((p) => parsePaneSpec(extractTagSpec(rev, p)))
+      ? paneNodes.map((p) => parsePaneSpec(extractTagSpec(source, p)))
       : [parsePaneSpec(undefined)]
   const paneRanges: Utf16Span[] =
     paneNodes.length > 0
@@ -355,7 +384,7 @@ export function compileVNextCompositionText(
   const slots = placePanes(spec, paneSpecs)
   const unmeasured = new Set<string>()
   const columns = bodies.map((body, i) =>
-    wrapParagraphs(paragraphsOf(rev, body, issues), slots[i].width, unmeasured),
+    wrapParagraphs(paragraphsOf(source, body, issues, tokenResolver), slots[i].width, unmeasured),
   )
   const step = spaceWidth()
 
@@ -385,7 +414,7 @@ export function compileVNextCompositionText(
     lines.push(out)
   }
 
-  const tail = paragraphsOf(rev, loose, issues).filter((para) =>
+  const tail = paragraphsOf(source, loose, issues, tokenResolver).filter((para) =>
     para.some((piece) => piece.text.trim() !== ''),
   )
   for (const line of tail.length > 0 ? wrapParagraphs(tail, spec.width, unmeasured) : []) {
@@ -403,6 +432,15 @@ export function compileVNextCompositionText(
   return { bbcode: lines.join('\n'), issues }
 }
 
+/** Compiles one `[composition]` `VNextNodeView` directly into padded osu! BBCode. */
+export function compileVNextCompositionText(
+  rev: VNextDocumentRevision,
+  node: VNextNodeView,
+  tokenResolver?: TokenResolverFn,
+): VNextTextCompilation {
+  return compileVNextCompositionFromSource(rev.source, node, tokenResolver)
+}
+
 /**
  * Builds an atomic `VNextEditPlan` compiling every non-SVG `[composition]` block
  * in `rev` into plain osu! BBCode.
@@ -416,7 +454,7 @@ export function compileVNextCompositionsPlan(rev: VNextDocumentRevision): {
 
   const walk = (node: VNextNodeView): void => {
     if (node.kindName === 'composition') {
-      const spec = parseCompositionSpec(extractTagSpec(rev, node))
+      const spec = parseCompositionSpec(extractTagSpec(rev.source, node))
       if (spec.mode !== 'svg') {
         const compiled = compileVNextCompositionText(rev, node)
         allIssues.push(...compiled.issues)
