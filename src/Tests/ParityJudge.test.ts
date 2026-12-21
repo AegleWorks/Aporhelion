@@ -7,8 +7,10 @@ import {
 } from './support/parityJudge'
 import { exportMiliastryToOsu, renderVNextOsuHtml, visibleLines, vNextOsuRevision } from './support/visibleLines'
 import { diffLayoutTelemetry, diffRawRgbaBuffers, type PageLayoutTelemetry } from './support/visualMetrics'
+import { minimizeBBCode, tokenizeBBCodeForMinimize } from './support/ddmin'
 import { domPointOfSourceOffsetVNext, sourceOffsetOfDomPointVNext } from '../VNext/VNextCanvasPositions'
 import { renderVNextDocumentHtml } from '../VNext/VNextRenderer'
+import { VNextSyntaxBackend } from '../VNext/VNextSyntaxBackend'
 
 describe('vNext ParityJudge — closes every former blind spot', () => {
   it('catches missing or changed <img> src as a media divergence', () => {
@@ -224,5 +226,51 @@ describe('vNext ParityJudge — closes every former blind spot', () => {
     expect(html).toContain('<ul class="bbcode__list-title"><li>')
     expect(html).toContain('preamble')
     expect(html).toContain('<li>item')
+  })
+
+  it('minimizes large failing BBCode documents to a 1-minimal repro via 3-stage ddmin', async () => {
+    const tokens = tokenizeBBCodeForMinimize('[b]hi[/b]\n[size=150]x[/size]')
+    expect(tokens).toEqual(['[b]', 'hi', '[/b]', '\n', '[size=150]', 'x', '[/size]'])
+
+    const filler = Array.from({ length: 40 }, (_, i) => `[b]unrelated line ${i}[/b] with extra prose`).join('\n')
+    const failingDoc = `${filler}\n[color=#ff0000]prefix [size=150][centre]boom[/centre][/size] suffix[/color]\n${filler}`
+
+    const res = await minimizeBBCode(
+      failingDoc,
+      (candidate) => /\[size=150\].*\[centre\].*\[\/centre\].*\[\/size\]/s.test(candidate),
+    )
+
+    expect(res.minimized).toBe('[size=150][centre][/centre][/size]')
+    expect(res.minimizedLength).toBeLessThan(40)
+    expect(res.evaluations).toBeLessThanOrEqual(400)
+  })
+
+  it('re-pairs a demoted osu! single-line [url] when a mid-line newline is deleted incrementally', () => {
+    const src = '[centre]\n\n[url=https://osu.ppy.sh/users/2]peppy[/url] | [url=https://osu.ppy.sh/users/3]bancho[/url]\n[/centre]'
+    const cfg = { dialect: 'osu' as const, pairing: 'osu' as const, strictMode: false, tagRegistryVersion: 1 }
+    const be = VNextSyntaxBackend.open(src, cfg)
+    try {
+      const mid = src.indexOf('peppy') + 2
+      be.renderHtml({ theme: 'osu', folioMode: false })
+      be.applyEdits([{ start: mid, end: mid, insertedText: 'XYZ' }])
+      be.renderHtml({ theme: 'osu', folioMode: false })
+      be.applyEdits([{ start: mid + 3, end: mid + 3, insertedText: '\n' }])
+      be.renderHtml({ theme: 'osu', folioMode: false })
+      be.applyEdits([{ start: mid, end: mid, insertedText: '[b]' }, { start: mid + 3, end: mid + 3, insertedText: '[/b]' }])
+      be.renderHtml({ theme: 'osu', folioMode: false })
+      be.applyEdits([{ start: mid, end: mid + 11, insertedText: '' }])
+
+      const curSrc = be.store.current.source.slice(0, be.store.current.source.utf16Length)
+      const incHtml = be.renderHtml({ theme: 'osu', folioMode: false })
+      const fresh = VNextSyntaxBackend.open(curSrc, cfg)
+      try {
+        expect(incHtml).toBe(fresh.renderHtml({ theme: 'osu', folioMode: false }))
+        expect(incHtml).toContain('<a href="https://osu.ppy.sh/users/2"')
+      } finally {
+        fresh.dispose()
+      }
+    } finally {
+      be.dispose()
+    }
   })
 })

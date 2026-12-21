@@ -2237,6 +2237,15 @@ function scanIsolatedEdit(
   let verifyNoDemotedOsu = false
   if (osuMode) {
     if (!boundaryIsolated) return null
+    // Deleting or shifting a line break mid-line in osu! mode can re-pair a
+    // previously demoted single-line tag ([url], [img], [heading], [c], etc.)
+    // whose opener sits earlier on the same line and closer sits later on the
+    // merged line. Escalate to the enclosing container / full line instead.
+    const prevMidLine = !atStart && prevChar !== 10 && prevChar !== 13
+    const nextMidLine = !atEnd && nextChar !== 10 && nextChar !== 13
+    if ((prevMidLine || nextMidLine) && (before.includes('\n') || before.includes('\r'))) {
+      return null
+    }
     const hasNonLocal = OSU_NONLOCAL_TAG_RE.test(before) || OSU_NONLOCAL_TAG_RE.test(after)
     if (hasNonLocal && !hasIdenticalOsuGlobalSkeleton(oldTokens, tokens)) {
       if (!osuRev || osuSliceStart === undefined) return null

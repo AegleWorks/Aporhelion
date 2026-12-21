@@ -103,6 +103,15 @@
   border-radius: 10000px;
   background-color: var(--osu-accent);
 }
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) blockquote h4 {
+  font-size: inherit;
+  font-weight: 700;
+  color: var(--osu-text);
+  margin: 0 0 10px 0;
+}
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) blockquote blockquote h4 {
+  color: inherit;
+}
 /* Anidadas: osu las encoge y les quita la barra; desde la quinta, también el
  * sangrado. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) blockquote blockquote { font-size: 0.9em; }
@@ -115,7 +124,7 @@
 
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) pre {
   padding: 10px;
-  margin-bottom: 10px;
+  margin: 0 0 10px 0;
   background: var(--osu-code-bg);
   border: 1px solid var(--osu-code-border);
   border-radius: 8px;
@@ -236,6 +245,10 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) ol.unordered {
   list-style: disc var(--bb-list-position, outside);
 }
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode__list-title {
+  list-style: none;
+  margin: 0;
+}
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) li {
   margin: 0;
   line-height: 1.5;
@@ -260,6 +273,12 @@
   display: inline-block;
   max-width: 100%;
   border-radius: 8px;
+}
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-audio-player {
+  display: inline-block;
+  width: 300px;
+  max-width: 100%;
+  vertical-align: middle;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) audio {
   /* inline-block: el preflight de Tailwind fuerza `audio{display:block}`
@@ -475,9 +494,18 @@
   padding: 1px 4px;
 }
 
-/* `[heading]` no es blanco en osu, es `l1`. */
+/* `[heading]` no es blanco en osu, es `l1`, y mide 1.5em con line-height 1.1. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] h2 {
   color: var(--osu-l1);
+  font-size: 1.5em;
+  line-height: 1.1;
+}
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ul,
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol {
+  margin: 0 0 10px 0;
+}
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] .bbcode__list-title {
+  margin: 0;
 }
 
 /* osu no le da color al marcador de lista: hereda el del texto. El rosa es

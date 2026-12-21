@@ -40,6 +40,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { compileOsuWebCss } from './compileOsuCss.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const QUASAR_ROOT = resolve(HERE, '../..')
@@ -107,9 +108,10 @@ function registerImageDimensionHints(html, dimMap) {
   }
 }
 
-function buildHtmlDocument(innerHtml, cssText, extraCss = '') {
+function buildHtmlDocument(innerHtml, cssText, rootClass = 'bbcode-preview', extraCss = '') {
   // Strip `loading="lazy"` so images inside tall documents or expanded spoilerboxes always load immediately.
   const eagerHtml = innerHtml.replace(/\sloading=["']lazy["']/gi, '')
+  const dialectAttr = rootClass === 'bbcode-preview' ? ' data-dialect="osu"' : ''
   return `<!doctype html>
 <html>
 <head>
@@ -135,20 +137,20 @@ function buildHtmlDocument(innerHtml, cssText, extraCss = '') {
   }
   ${cssText}
   /* Visual-harness determinizers: expand spoilerboxes up front & highlight imagemap links */
-  .bbcode-preview .bbcode-spoilerbox__body {
+  .${rootClass} .bbcode-spoilerbox__body {
     display: block !important;
   }
-  .bbcode-preview .imagemap__link {
+  .${rootClass} .imagemap__link {
     background: rgba(255, 102, 170, 0.16) !important;
     box-shadow: inset 0 0 0 1px rgba(255, 102, 170, 0.85) !important;
   }
-  .bbcode-preview iframe {
+  .${rootClass} iframe {
     width: 480px;
     height: 270px;
     border: 1px solid #665566;
     background: #141012;
   }
-  .bbcode-preview audio {
+  .${rootClass} audio {
     width: 300px;
     height: 36px;
   }
@@ -157,7 +159,7 @@ function buildHtmlDocument(innerHtml, cssText, extraCss = '') {
 </head>
 <body>
   <div id="stage">
-    <div id="root" class="bbcode-preview" data-dialect="osu">${eagerHtml}</div>
+    <div id="root" class="${rootClass}"${dialectAttr}>${eagerHtml}</div>
   </div>
 </body>
 </html>`
@@ -252,6 +254,7 @@ const ARTIFACTS_DIR = flag('artifacts') && resolve(flag('artifacts'))
 const MAX_ARTIFACTS_RAW = Number(flag('max-artifacts', 50))
 const MAX_ARTIFACTS = MAX_ARTIFACTS_RAW === 0 ? Infinity : Math.max(1, MAX_ARTIFACTS_RAW)
 const OUT = flag('out') && resolve(flag('out'))
+const REAL_OSU_CSS = has('real-osu-css')
 const OSU_CSS_OVERRIDE = flag('osu-css') && resolve(flag('osu-css'))
 const ONLY_DOM_MATCHES = flag('only-dom-matches')
 const FILTER = flag('filter')
@@ -289,7 +292,13 @@ await esbuild.build({
 
 const { renderForVisualHarness, diffRawRgbaBuffers, diffLayoutTelemetry } = createRequire(import.meta.url)(bundle)
 const osuCss = readFileSync(join(QUASAR_ROOT, 'src', 'Visuals', 'osu.css'), 'utf8')
-const oracleCss = OSU_CSS_OVERRIDE ? readFileSync(OSU_CSS_OVERRIDE, 'utf8') : osuCss
+let oracleCssPath = OSU_CSS_OVERRIDE
+if (!oracleCssPath && REAL_OSU_CSS) {
+  oracleCssPath = compileOsuWebCss({ harnessDir: flag('osu-harness') })
+  console.error(`[visual-diff] compiled real osu-web oracle CSS -> ${oracleCssPath}`)
+}
+const oracleCss = oracleCssPath ? readFileSync(oracleCssPath, 'utf8') : osuCss
+const oracleRootClass = oracleCssPath ? 'bbcode' : 'bbcode-preview'
 
 // In --roundtrip mode, batch-generate osu-web HTML for the pending queue first.
 let roundtripGoldenDir = null
@@ -480,8 +489,8 @@ if (todoPages.length > 0) {
             const osuHtml = goldenPath && existsSync(goldenPath) ? unwrapOsuHtml(readFileSync(goldenPath, 'utf8')) : ''
             registerImageDimensionHints(osuHtml, imageDimHints)
 
-            const pv = await captureFrame(page, buildHtmlDocument(previewHtml, osuCss))
-            const os = await captureFrame(page, buildHtmlDocument(osuHtml, oracleCss))
+            const pv = await captureFrame(page, buildHtmlDocument(previewHtml, osuCss, 'bbcode-preview'))
+            const os = await captureFrame(page, buildHtmlDocument(osuHtml, oracleCss, oracleRootClass))
             handledInTab++
 
             const layoutIssues = diffLayoutTelemetry(pv.telemetry, os.telemetry)
