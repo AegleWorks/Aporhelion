@@ -16,6 +16,8 @@ import {
   compileVNextCompositionText,
 } from './VNextComposition'
 import { exportVNextBBCode } from './VNextExporter'
+import { VNextDiagnosticsOverlay } from './VNextDiagnostics'
+import { createDefaultVNextCodeFixRegistry } from './VNextFixes'
 import { getVNextRootView } from './VNextCommands'
 import { renderVNextDocumentHtml, renderVNextSourceHtml } from './VNextRenderer'
 import { spaceWidth } from '../Composition/OsuTextMeasurer'
@@ -321,5 +323,32 @@ describe('exportVNextBBCode → osu!', () => {
     const boxNode = noticeNode.children().find((c) => c.kindName === 'box')!
     const compNode = boxNode.children().find((c) => c.kindName === 'composition')!
     expect(compileVNextCompositionText(tooWideRev, compNode).issues.map((i) => i.code)).toContain('wider-than-osu')
+
+    // Diagnostics overlay flags osu-composition-overflow with exact px and offers a quick fix to 838px
+    const overlay = new VNextDiagnosticsOverlay()
+    const diags = overlay.analyze(tooWideRev).diagnostics
+    const overflow = diags.find((d) => d.code === 'osu-composition-overflow')
+    expect(overflow).toBeDefined()
+    expect(overflow!.message).toContain('880px')
+    expect(overflow!.message).toContain('838px')
+    const fixProvider = createDefaultVNextCodeFixRegistry().get('osu-composition-overflow')!
+    const edits = fixProvider.computeEdits(overflow!, tooWideRev)
+    expect(edits).toHaveLength(1)
+    expect(edits[0].insertedText).toBe('[composition width=838]')
+  })
+
+  it('composes nested [size] percentages on osu! export and reports effective osu! size in diagnostics', () => {
+    const source = '[size=150][centre]—\n[size=50]Discord[/size]\n—[/centre][/size]'
+    const rev = makeRev(source, 'miliastry')
+    const exported = exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })
+    expect(exported).toContain('[size=75]Discord[/size]')
+    expect(exported).not.toContain('[size=50]')
+
+    const overlay = new VNextDiagnosticsOverlay()
+    const diags = overlay.analyze(rev).diagnostics
+    const nestedSize = diags.find((d) => d.code === 'osu-unsupported-nesting' && d.nodeKind === 'font_size')
+    expect(nestedSize).toBeDefined()
+    expect(nestedSize!.message).toContain('[size=75]')
+    expect(nestedSize!.message).toContain('10.5px')
   })
 })

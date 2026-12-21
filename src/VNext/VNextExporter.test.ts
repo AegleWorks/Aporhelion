@@ -83,7 +83,7 @@ describe('BBCode export from an edited source', () => {
     // [size=150] lifted inside [centre] and split around [size=50]
     expect(out).not.toMatch(/\[size=\d+\]\[centre\]/)
     expect(out).toContain('[size=150]top[/size]')
-    expect(out).toContain('[size=50]small[/size]')
+    expect(out).toContain('[size=75]small[/size]')
     expect(out).toContain('[size=150]bottom[/size]')
     // [color] lifted inside [notice]
     expect(out).toContain('[notice][color=#6ee7c8]inside notice[/color][/notice]')

@@ -289,6 +289,20 @@ function inPendingStyles(color: string | null, size: string | null, text: string
 }
 
 /**
+ * Composes an inner `[size=Y]` inside a split outer `[size=X]` the way CSS
+ * multiplies nested percentage font-sizes (`150% × 50% = 75%`), clamped to osu!.
+ */
+function composeOsuSize(outerSize: string | null, rawInner: string): string {
+  const innerNum = Number.parseFloat(rawInner)
+  if (!Number.isFinite(innerNum)) {
+    return outerSize ?? String(clampFontSizeValue(rawInner, 'osu'))
+  }
+  const outerNum = outerSize !== null ? Number.parseFloat(outerSize) : 100
+  const combined = Number.isFinite(outerNum) ? Math.round((outerNum * innerNum) / 100) : innerNum
+  return String(clampFontSizeValue(String(combined), 'osu'))
+}
+
+/**
  * `text` in the effect's runs. `outerColor` / `outerSize` are split outer tags
  * around the effect: runs the effect leaves unstyled inherit them.
  */
@@ -668,7 +682,7 @@ function serializeVNextSnapshotToBBCode(
     if (target === 'osu' && kind === 'font_size' && needsSizeSplit()) {
       const raw = extractRawAttr(attr || undefined, openRaw)
       const val = tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw
-      pendingSize = val ? String(clampFontSizeValue(val, 'osu')) : outerSize
+      pendingSize = val ? composeOsuSize(outerSize, val) : outerSize
       try {
         emitBody()
       } finally {
@@ -695,12 +709,18 @@ function serializeVNextSnapshotToBBCode(
       return
     }
     if (kind === 'font_size') {
+      const raw = extractRawAttr(attr || undefined, openRaw)
+      const val = tokenResolver ? expandTokenRefs(raw, tokenResolver) : raw
+      const composed = val ? composeOsuSize(outerSize, val) : outerSize
       pendingSize = null
+      const before = parts.length
       try {
-        emitWrapped()
+        emitBody()
       } finally {
         pendingSize = outerSize
       }
+      const inner = parts.splice(before).join('')
+      parts.push(composed ? `[size=${composed}]${inner}[/size]` : inner)
       return
     }
     if (!verbatim) {

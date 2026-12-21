@@ -11,18 +11,20 @@
  */
 
 import { osuCssColor, sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
+import { OSU_USERPAGE_WIDTH, parseCompositionSpec } from '../Composition/compositionSpec'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
-import { maxFontSizeFor } from '../Utils/FontSizeLimits'
+import { clampFontSizeValue, maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { isVNextCollapsibleColorSequence } from './VNextGradientDetect'
 import type { ChunkId, OccurrenceId, Utf16Offset, Utf16Span } from './contracts'
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
-import { extractSourceAttrText, visitAncestorsAtOffset } from './SyntaxCursor'
+import { extractSourceAttrText, extractSourceTagSpec, visitAncestorsAtOffset } from './SyntaxCursor'
 import { readChunkColumnsInternal, type VNextChildBranch, type VNextContainerNode, type VNextSyntaxChunk } from './SyntaxSnapshot'
 import type { VNextPluginRegistry } from './VNextPlugins'
 import { CLOSING_NAME_RE, TagBalanceIndex, type TagBalanceShift } from './TagBalanceDiagnostics'
 import {
   VNEXT_BUILTIN_KIND_NAMES,
   VNEXT_EXT_HAS_BOX_MISSING_EQ,
+  VNEXT_EXT_HAS_COMPOSITION,
   VNEXT_EXT_HAS_CUSTOM,
   VNEXT_EXT_HAS_DEEP_NEST,
   VNEXT_EXT_HAS_DEPRECATED,
@@ -61,6 +63,7 @@ const DIAG_DIRTY_EXT =
   VNEXT_EXT_HAS_FONT |
   VNEXT_EXT_HAS_CUSTOM |
   VNEXT_EXT_HAS_BOX_MISSING_EQ |
+  VNEXT_EXT_HAS_COMPOSITION |
   VNEXT_EXT_HAS_EMAIL |
   VNEXT_EXT_HAS_QUOTE |
   VNEXT_EXT_HAS_DEEP_NEST |
@@ -122,6 +125,8 @@ interface AncestorContext {
   readonly activeFormattingMask: number
   readonly activeStructureMask: number
   readonly inlineMask: number
+  readonly osuWidth: number
+  readonly outerSizePct: number
 }
 
 const FMT_BIT: Readonly<Record<string, number>> = {
@@ -378,16 +383,37 @@ function suggestKnownTag(tag: string): string | undefined {
 }
 
 function ancestorContextKey(ctx: AncestorContext): string {
-  return `${ctx.depth}:${ctx.quoteDepth}:${ctx.activeFormattingMask}:${ctx.activeStructureMask}:${ctx.inlineMask}`
+  return `${ctx.depth}:${ctx.quoteDepth}:${ctx.activeFormattingMask}:${ctx.activeStructureMask}:${ctx.inlineMask}:${ctx.osuWidth}:${ctx.outerSizePct}`
 }
 
-function pushAncestor(ctx: AncestorContext, kind: string): AncestorContext {
+function nextOsuWidth(osuWidth: number, quoteDepth: number, kind: string): number {
+  let w = osuWidth
+  if (kind === 'notice') w -= 42
+  else if (kind === 'box' || kind === 'spoilerbox' || kind === 'list') w -= 20
+  else if (kind === 'quote' && quoteDepth < 4) w -= 20
+  return w < 120 ? 120 : w
+}
+
+function parseFontSizePct(rawAttr: string | undefined): number | null {
+  if (!rawAttr) return null
+  const cleaned = rawAttr.startsWith('=') ? rawAttr.slice(1).trim().replace(/^['"]|['"]$/g, '') : rawAttr.trim()
+  const n = Number.parseFloat(cleaned)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+function pushAncestor(ctx: AncestorContext, kind: string, sizePct?: number | null): AncestorContext {
+  let outerSizePct = ctx.outerSizePct
+  if (kind === 'font_size' && sizePct && Number.isFinite(sizePct)) {
+    outerSizePct = Math.max(10, Math.min(1000, Math.round((ctx.outerSizePct * sizePct) / 100)))
+  }
   return {
     depth: ctx.depth + 1,
     quoteDepth: ctx.quoteDepth + (kind === 'quote' ? 1 : 0),
     activeFormattingMask: ctx.activeFormattingMask | (FMT_BIT[kind] ?? 0),
     activeStructureMask: ctx.activeStructureMask | (STRUCT_BIT[kind] ?? 0),
     inlineMask: ctx.inlineMask | (INLINE_BIT_FOR_KIND[kind] ?? 0),
+    osuWidth: nextOsuWidth(ctx.osuWidth, ctx.quoteDepth, kind),
+    outerSizePct,
   }
 }
 
@@ -429,6 +455,8 @@ function materializeDiagData(raw: unknown, offset: Utf16Offset): unknown {
     if (obj.spelling !== undefined) out.spelling = obj.spelling
     if (obj.replacement !== undefined) out.replacement = obj.replacement
     if (obj.name !== undefined) out.name = obj.name
+    if (obj.width !== undefined) out.width = obj.width
+    if (obj.availableWidth !== undefined) out.availableWidth = obj.availableWidth
     return out
   }
   if (obj.__relSpoilerOpen && typeof obj.__relSpoilerOpen === 'object') {
@@ -641,7 +669,15 @@ export class VNextDiagnosticsOverlay {
     // Slots are overwritten before a child can read them. Reuse work arrays
     // across sequential chunks, not across documents, callbacks or analyses.
     let inCodeWork = new Uint8Array(0)
-    let contextWork: { depth: Uint16Array; quote: Uint16Array; fmt: Uint8Array; struct: Uint16Array; inline: Uint8Array } | undefined
+    let contextWork: {
+      depth: Uint16Array
+      quote: Uint16Array
+      fmt: Uint8Array
+      struct: Uint16Array
+      inline: Uint8Array
+      osuWidth: Uint16Array
+      sizePct: Uint16Array
+    } | undefined
 
     const runLocalNode = (
       kind: string,
@@ -1132,6 +1168,8 @@ export class VNextDiagnosticsOverlay {
       width: number,
       leading: number,
       trailing: number,
+      baseOff: Utf16Offset,
+      attrText: string | undefined,
       ctx: AncestorContext,
       target: RelativeDiagnostic[],
     ) => {
@@ -1199,11 +1237,21 @@ export class VNextDiagnosticsOverlay {
         } else if ((sBit & OSU_NON_NESTING_STRUCT_MASK) !== 0) {
           if (isOsuTarget) {
             const tagLabel = displayTagForKind(kind)
+            let message = `[${tagLabel}] inside another [${tagLabel}] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag`
+            if (kind === 'font_size' && dialect === 'miliastry') {
+              const rawAttr = attrText ?? (leading > 0 ? extractSourceAttrText(source, baseOff + relStart, leading) : undefined)
+              const innerPct = parseFontSizePct(rawAttr)
+              if (innerPct !== null) {
+                const composed = Number(clampFontSizeValue(String(Math.round((ctx.outerSizePct * innerPct) / 100)), 'osu'))
+                const px = ((14 * composed) / 100).toFixed(1).replace(/\.0$/, '')
+                message = `Nested [size=${innerPct}] inside [size=${ctx.outerSizePct}] breaks in raw osu! — Miliastry exports it flattened as [size=${composed}] (${px}px)`
+              }
+            }
             target.push({
               code: 'osu-unsupported-nesting',
               tier: 'contextual',
               severity: 'warning',
-              message: `[${tagLabel}] inside another [${tagLabel}] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag`,
+              message,
               occurrenceId: occId,
               relStart,
               relEnd: relStart + width,
@@ -1245,6 +1293,28 @@ export class VNextDiagnosticsOverlay {
       // 15. max-quote-depth
       if (kind === 'quote' && ctx.quoteDepth >= 3) {
         target.push({ code: 'max-quote-depth', tier: 'contextual', severity: 'warning', message: `Quote nesting depth ${ctx.quoteDepth + 1} exceeds osu! limit (3)`, occurrenceId: occId, relStart, relEnd: relStart + width })
+      }
+      // 16. osu-composition-overflow — explicit [composition width=N] wider than its enclosing osu! container
+      if (isOsuTarget && kind === 'composition' && leading > 0) {
+        const rawSpec = extractSourceTagSpec(source, baseOff + relStart, leading)
+        const spec = parseCompositionSpec(rawSpec, ctx.osuWidth)
+        if (spec.width > ctx.osuWidth) {
+          target.push({
+            code: 'osu-composition-overflow',
+            tier: 'contextual',
+            severity: 'warning',
+            message: `In osu!, this [composition] (${spec.width}px) is wider than its container (${ctx.osuWidth}px) — columns will wrap onto new lines`,
+            occurrenceId: occId,
+            relStart,
+            relEnd: relStart + leading,
+            nodeKind: 'composition',
+            data: {
+              width: spec.width,
+              availableWidth: ctx.osuWidth,
+              __relOpenRange: { start: relStart, end: relStart + leading },
+            },
+          })
+        }
       }
     }
 
@@ -1482,15 +1552,32 @@ export class VNextDiagnosticsOverlay {
         contextualChunksAnalyzed++
         const list: RelativeDiagnostic[] = []
         if (!contextWork || contextWork.depth.length < n) {
-          contextWork = { depth: new Uint16Array(n), quote: new Uint16Array(n), fmt: new Uint8Array(n),
-            struct: new Uint16Array(n), inline: new Uint8Array(n) }
+          contextWork = {
+            depth: new Uint16Array(n),
+            quote: new Uint16Array(n),
+            fmt: new Uint8Array(n),
+            struct: new Uint16Array(n),
+            inline: new Uint8Array(n),
+            osuWidth: new Uint16Array(n),
+            sizePct: new Uint16Array(n),
+          }
         }
-        const { depth: sDepth, quote: sQuote, fmt: sFmt, struct: sStruct, inline: sInline } = contextWork
+        const {
+          depth: sDepth,
+          quote: sQuote,
+          fmt: sFmt,
+          struct: sStruct,
+          inline: sInline,
+          osuWidth: sOsuWidth,
+          sizePct: sSizePct,
+        } = contextWork
         const incDepth = incomingCtx.depth
         const incQuote = incomingCtx.quoteDepth
         const incFmt = incomingCtx.activeFormattingMask
         const incStruct = incomingCtx.activeStructureMask
         const incInline = incomingCtx.inlineMask
+        const incOsuWidth = incomingCtx.osuWidth
+        const incSizePct = incomingCtx.outerSizePct
         for (let slot = 0; slot < n; slot++) {
           const pd = cParentDelta[slot]
           const pSlot = pd === 0 ? -1 : slot - pd
@@ -1499,9 +1586,12 @@ export class VNextDiagnosticsOverlay {
           const fmtMask = pSlot < 0 ? incFmt : sFmt[pSlot]
           const structMask = pSlot < 0 ? incStruct : sStruct[pSlot]
           const inInline = pSlot < 0 ? incInline : sInline[pSlot]
+          const osuWidth = pSlot < 0 ? incOsuWidth : sOsuWidth[pSlot]
+          const outerSizePct = pSlot < 0 ? incSizePct : sSizePct[pSlot]
           const kid = cKindIds[slot]
-          const fBit = kid < BUILTIN_KIND_COUNT ? FMT_BIT_BY_KIND[kid] : (FMT_BIT[kinds[kid]] ?? 0)
-          const sBit = kid < BUILTIN_KIND_COUNT ? STRUCT_BIT_BY_KIND[kid] : (STRUCT_BIT[kinds[kid]] ?? 0)
+          const kName = kinds[kid]
+          const fBit = kid < BUILTIN_KIND_COUNT ? FMT_BIT_BY_KIND[kid] : (FMT_BIT[kName] ?? 0)
+          const sBit = kid < BUILTIN_KIND_COUNT ? STRUCT_BIT_BY_KIND[kid] : (STRUCT_BIT[kName] ?? 0)
           const blockTargetMask = kid < BUILTIN_KIND_COUNT ? BLOCK_TARGET_MASK_BY_KIND[kid] : 0
           const isBlockInInline = isOsuTarget && (inInline & blockTargetMask) !== 0
           if (
@@ -1509,21 +1599,31 @@ export class VNextDiagnosticsOverlay {
             (sBit !== 0 && (structMask & sBit) !== 0) ||
             isBlockInInline ||
             depth > 16 ||
-            (qDepth >= 3 && kinds[kid] === 'quote')
+            (qDepth >= 3 && kName === 'quote') ||
+            (isOsuTarget && kName === 'composition')
           ) {
             const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
             runContextualNode(
-              kinds[kid], occId, cStartDelta[slot], cWidth[slot], cLeading[slot], cTrailing[slot],
-              { depth, quoteDepth: qDepth, activeFormattingMask: fmtMask, activeStructureMask: structMask, inlineMask: inInline },
+              kName, occId, cStartDelta[slot], cWidth[slot], cLeading[slot], cTrailing[slot],
+              baseOff, cAttrTexts?.get(slot),
+              { depth, quoteDepth: qDepth, activeFormattingMask: fmtMask, activeStructureMask: structMask, inlineMask: inInline, osuWidth, outerSizePct },
               list,
             )
           }
           if (cSubtreeSize[slot] > 1) {
             sDepth[slot] = depth + 1
-            sQuote[slot] = qDepth + (kinds[kid] === 'quote' ? 1 : 0)
+            sQuote[slot] = qDepth + (kName === 'quote' ? 1 : 0)
             sFmt[slot] = fmtMask | fBit
             sStruct[slot] = structMask | sBit
-            sInline[slot] = inInline | (kid < BUILTIN_KIND_COUNT ? INLINE_BIT_BY_KIND[kid] : (INLINE_BIT_FOR_KIND[kinds[kid]] ?? 0))
+            sInline[slot] = inInline | (kid < BUILTIN_KIND_COUNT ? INLINE_BIT_BY_KIND[kid] : (INLINE_BIT_FOR_KIND[kName] ?? 0))
+            sOsuWidth[slot] = nextOsuWidth(osuWidth, qDepth, kName)
+            let nextSize = outerSizePct
+            if (kName === 'font_size') {
+              const rawAttr = cAttrTexts?.get(slot) ?? (cLeading[slot] > 0 ? extractSourceAttrText(source, baseOff + cStartDelta[slot], cLeading[slot]) : undefined)
+              const pct = parseFontSizePct(rawAttr)
+              if (pct !== null) nextSize = Math.max(10, Math.min(1000, Math.round((outerSizePct * pct) / 100)))
+            }
+            sSizePct[slot] = nextSize
           }
         }
         ctxList = list
@@ -1588,7 +1688,7 @@ export class VNextDiagnosticsOverlay {
         const ctxTmp: RelativeDiagnostic[] = []
         newTagBalance?.record(rev.source, kind, item.occurrenceId, baseOff, item.utf16Width, item.leading, item.trailing)
         runLocalNode(kind, item.kindId, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, baseOff, item.attrText, localTmp)
-        if (kind !== 'document') runContextualNode(kind, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, ctx, ctxTmp)
+        if (kind !== 'document') runContextualNode(kind, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, baseOff, item.attrText, ctx, ctxTmp)
         for (const d of localTmp) {
           localCount++
           out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
@@ -1597,7 +1697,10 @@ export class VNextDiagnosticsOverlay {
           contextualCount++
           out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
         }
-        const childCtx = kind === 'document' ? ctx : pushAncestor(ctx, kind)
+        const sizePct = kind === 'font_size'
+          ? parseFontSizePct(item.attrText ?? (item.leading > 0 ? extractSourceAttrText(source, baseOff, item.leading) : undefined))
+          : null
+        const childCtx = kind === 'document' ? ctx : pushAncestor(ctx, kind, sizePct)
         const ownColorRun: { current: ActiveColorRun | null } = { current: null }
         visit(item.body, baseOff + item.leading, childCtx, ownColorRun)
         ownColorRun.current = flushAbsColorRun(ownColorRun.current)
@@ -1610,7 +1713,15 @@ export class VNextDiagnosticsOverlay {
       }
     }
 
-    const rootCtx: AncestorContext = { depth: 0, quoteDepth: 0, activeFormattingMask: 0, activeStructureMask: 0, inlineMask: 0 }
+    const rootCtx: AncestorContext = {
+      depth: 0,
+      quoteDepth: 0,
+      activeFormattingMask: 0,
+      activeStructureMask: 0,
+      inlineMask: 0,
+      osuWidth: OSU_USERPAGE_WIDTH,
+      outerSizePct: 100,
+    }
     const rootColorRun: { current: ActiveColorRun | null } = { current: null }
     visit(rev.syntax.root, 0, rootCtx, rootColorRun)
     rootColorRun.current = flushAbsColorRun(rootColorRun.current)

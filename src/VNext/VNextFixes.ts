@@ -400,6 +400,35 @@ function builtInCodeFixProviders(): VNextCodeFixProvider[] {
       },
     },
     {
+      code: 'osu-composition-overflow',
+      title: (d) => {
+        const data = d.data as { availableWidth?: number } | undefined
+        return data?.availableWidth
+          ? `Fit [composition] to ${data.availableWidth}px for osu!`
+          : 'Fit [composition] width to osu! container'
+      },
+      kind: 'quickfix',
+      isAutomatic: true,
+      priority: 86,
+      fixAllGroup: 'osu-composition-overflow',
+      fixAllTitle: 'Fit all overflowing [composition] widths to osu!',
+      computeEdits(d, rev) {
+        const data = d.data as { availableWidth?: number; openRange?: { start: number; end: number } } | undefined
+        const targetWidth = data?.availableWidth
+        if (!targetWidth || !Number.isFinite(targetWidth)) return []
+        const start = data?.openRange?.start ?? d.start
+        const end = data?.openRange?.end ?? d.end
+        if (end <= start) return []
+        const openTag = rev.source.slice(start, end)
+        const widthRe = /\bwidth\s*=\s*\d+(?:\.\d+)?(?:px)?/i
+        const replaced = widthRe.test(openTag)
+          ? openTag.replace(widthRe, `width=${targetWidth}`)
+          : openTag.replace(/\]$/, ` width=${targetWidth}]`)
+        if (replaced === openTag) return []
+        return [{ start, end, insertedText: replaced }]
+      },
+    },
+    {
       code: 'osu-unsupported-nesting',
       title: 'Lift block out of inline wrapper (osu! compatible)',
       kind: 'quickfix',
