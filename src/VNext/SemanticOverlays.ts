@@ -30,7 +30,7 @@ export interface SemanticReadTelemetry {
 
 const BARE_URL_RE = /^(?:https?:\/\/|www\.)[^\s<>"'\[\]]+$/i
 const BARE_EMAIL_RE = /^[^\s@<>"'\[\]]+@[^\s@<>"'\[\]]+\.[^\s@<>"'\[\]]+$/
-const TITLE_CLAIM_BLOCK_TAGS = new Set(['box', 'boxw', 'spoilerbox', 'notice', 'centre', 'center', 'left', 'right', 'quote', 'list'])
+const OSU_TITLE_CLAIM_INLINE_TAGS = new Set(['b', 'i', 'u', 's', 'strike', 'del', 'color', 'size', 'spoiler', 'c'])
 const LIST_CARRIER_KINDS = new Set(['box', 'spoilerbox', 'list'])
 const TITLE_CLOSER_PROBES = 8
 const CLOSING_TEXT = /^\[\/([a-z0-9_-]+)\]$/i
@@ -137,7 +137,7 @@ export class VNextDedicatedQueries implements DedicatedSemanticQueries {
       const k = buf.kinds[i]
       if (k === VNEXT_TOK_OPEN) {
         const tag = buf.tagNameOf(buf.tagIds[i])
-        if (!TITLE_CLAIM_BLOCK_TAGS.has(tag) && /^[a-z0-9_-]+$/i.test(tag)) remaining.push(tag)
+        if (OSU_TITLE_CLAIM_INLINE_TAGS.has(tag)) remaining.push(tag)
       } else if (k === VNEXT_TOK_CLOSE) {
         const tag = buf.tagNameOf(buf.tagIds[i])
         const idx = remaining.lastIndexOf(tag)

@@ -31,7 +31,7 @@ import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML 
 import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
-import type { VNextDedicatedQueries } from './SemanticOverlays'
+import { VNextDedicatedQueries } from './SemanticOverlays'
 import { extractSourceAttrText, extractSourceTagSpec, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
 import {
   readChunkColumnsInternal,
@@ -705,7 +705,14 @@ export function renderVNextSourceHtml(
     theme = dialect,
   } = options
   const revision = createDocumentRevision(source, { dialect, pairing, strictMode, tagRegistryVersion })
-  return renderVNextDocumentHtml(revision.syntax, revision.source, { ...options, theme })
+  const dedicatedQueries =
+    options.dedicatedQueries ?? (pairing === 'osu' ? new VNextDedicatedQueries() : undefined)
+  return renderVNextDocumentHtml(revision.syntax, revision.source, {
+    ...options,
+    theme,
+    revision: options.revision ?? revision,
+    dedicatedQueries,
+  })
 }
 
 export function renderVNextDocumentHtml(
@@ -1174,9 +1181,16 @@ export function renderVNextDocumentHtml(
       case 'boxw':
       case 'spoilerbox': {
         // Populate OsuSemanticOverlay title claims purely on entry to this box
+        let claimedTitleClosers: string[] | null = null
         if (options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu') {
           const claims = options.dedicatedQueries.computeBoxTitleClaims(options.revision, occId)
-          for (const [claimedOcc, tagSpelling] of claims) activeClaimedTags.set(claimedOcc, tagSpelling)
+          if (claims.size > 0) {
+            claimedTitleClosers = []
+            for (const [claimedOcc, tagSpelling] of claims) {
+              activeClaimedTags.set(claimedOcc, tagSpelling)
+              claimedTitleClosers.push(tagSpelling)
+            }
+          }
         }
         const rawAttr = readAttrValue(source, start, leading, storedAttr)
         const hasExplicitEq = storedAttr !== undefined
@@ -1213,18 +1227,25 @@ export function renderVNextDocumentHtml(
           }
           return escapeHtml(text)
         }
-        const effectiveTitleSubtree = titleSubtree && titleAttrForSubtree === rawAttr
-          ? titleSubtree
-          : titleSubtree && titleAttrForSubtree.length > 0
-            ? createDocumentRevision(titleAttrForSubtree, options.revision?.dialectConfig).syntax
-            : undefined
+        const synthesizedTitleAttr =
+          isOsu && claimedTitleClosers && claimedTitleClosers.length > 0
+            ? titleAttrForSubtree + claimedTitleClosers.map((t) => `[/${t}]`).join('')
+            : titleAttrForSubtree
+        const effectiveTitleSubtree =
+          synthesizedTitleAttr !== titleAttrForSubtree
+            ? createDocumentRevision(synthesizedTitleAttr, options.revision?.dialectConfig).syntax
+            : titleSubtree && titleAttrForSubtree === rawAttr
+              ? titleSubtree
+              : titleSubtree && titleAttrForSubtree.length > 0
+                ? createDocumentRevision(titleAttrForSubtree, options.revision?.dialectConfig).syntax
+                : undefined
         const rawTitleHtml = effectiveTitleSubtree
           ? renderVNextDocumentHtml(effectiveTitleSubtree, {
-              utf16Length: titleAttrForSubtree.length,
-              reader: titleAttrForSubtree,
-              slice: (s, e) => titleAttrForSubtree.slice(s, e),
+              utf16Length: synthesizedTitleAttr.length,
+              reader: synthesizedTitleAttr,
+              slice: (s, e) => synthesizedTitleAttr.slice(s, e),
               checksumUtf16: () => 0,
-            }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined, windowRange: undefined, onlyOccurrenceId: undefined })
+            }, { ...options, emitOccurrenceIds: false, emitNodeIds: false, revision: undefined, dedicatedQueries: undefined, windowRange: undefined, onlyOccurrenceId: undefined })
           : folioMode
             ? `<span ${TEXT_LEAF_ATTR}="${TITLE_LEAF_PREFIX}${occId}">${paintPlainTitle(displayTitle)}</span>`
             : paintPlainTitle(displayTitle)
@@ -1719,10 +1740,11 @@ export function renderVNextDocumentHtml(
           eatNewlinesRemaining = 0
           eatFromGhost = false
           ghostSwallowedRun = false
-          // OsuTitleClaims overlay: claimed closer emits its exact original tag spelling (no BUG 5!)
+          // OsuTitleClaims overlay: in real osu! (BBCodeForDB -> BBCodeFromDB -> HTMLPurifier),
+          // inline formatting tags opened in `[box=...]` and closed in the box body are closed
+          // inside the title span and the stray closer in the body is consumed cleanly.
           const claimedSpelling = activeClaimedTags.get(occId)
           if (claimedSpelling !== undefined) {
-            out.push(`[/${escapeHtml(claimedSpelling)}]`)
             return
           }
           const raw = chunk.syntheticText(slot) ?? source.slice(s, s + w)

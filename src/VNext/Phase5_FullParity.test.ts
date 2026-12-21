@@ -62,10 +62,14 @@ describe('Phase 5 — Full Parity Overlays, Importers, Plugins & Tier-2 Equivale
     expect(html).toContain('class="bbcode-mention"')
     expect(html).toContain('class="bbcode-timestamp"')
 
-    // Verify OsuSemanticOverlay renders claimed closer with original tag spelling `[/size]` (ZERO BUG 5!)
+    // Verify OsuSemanticOverlay matches real osu! PHP + HTMLPurifier parity:
+    // `[box=[size=85]Title]body[/size][/box]` closes the inline tag inside the title span
+    // and consumes the stray `[/size]` closer in the body without leaking raw BBCode.
     const osuStore = VNextDocumentStore.open('[box=[size=85]Title]body[/size][/box]', OSU_CONFIG)
     const osuHtml = osuStore.renderHtml()
-    expect(osuHtml).toContain('[/size]')
+    expect(osuHtml).toContain('<span style="font-size:85%;">Title</span>')
+    expect(osuHtml).not.toContain('[size=85]')
+    expect(osuHtml).not.toContain('[/size]')
     expect(osuHtml).not.toContain('[/font_size]')
   })
 
