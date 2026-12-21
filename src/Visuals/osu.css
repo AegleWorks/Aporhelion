@@ -494,18 +494,22 @@
   padding: 1px 4px;
 }
 
-/* `[heading]` no es blanco en osu, es `l1`, y mide 1.5em con line-height 1.1. */
+/* `[heading]` no es blanco en osu, es `l1`, y mide 1.5em con line-height 1.1
+ * (sin el `letter-spacing: -0.02em` del look de Miliastry). */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] h2 {
   color: var(--osu-l1);
   font-size: 1.5em;
   line-height: 1.1;
+  letter-spacing: normal;
 }
+/* In real osu-web CSS, `.bbcode ul, .bbcode ol { margin-bottom: 10px }` (0,1,1)
+ * beats `.bbcode__list-title { margin: 0 }` (0,1,0), so titled lists keep the
+ * 10px bottom margin. Keep the same specificity outcome under `[data-dialect="osu"]`. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ul,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol,
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ul.bbcode__list-title,
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol.bbcode__list-title {
   margin: 0 0 10px 0;
-}
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] .bbcode__list-title {
-  margin: 0;
 }
 
 /* osu no le da color al marcador de lista: hereda el del texto. El rosa es

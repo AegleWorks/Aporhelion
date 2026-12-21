@@ -90,20 +90,41 @@ function deterministicSvgForUrl(url, width = 320, height = 140) {
   </svg>`
 }
 
-/** Extract explicit `width`/`height` hints from golden `<img>` tags so synthetic SVGs match real image intrinsic sizes. */
+/** Extract explicit `width`/`height` or inline `style="width: ...px; aspect-ratio: ..."` hints from golden `<img>` tags so synthetic SVGs match real image intrinsic sizes. */
 function registerImageDimensionHints(html, dimMap) {
   const IMG_TAG_RE = /<img\b[^>]*>/gi
   let m
   while ((m = IMG_TAG_RE.exec(html)) !== null) {
     const tag = m[0]
     const srcM = /\bsrc=["']([^"']+)["']/i.exec(tag)
+    if (!srcM) continue
+    const src = srcM[1].replace(/&amp;/g, '&').trim()
     const wM = /\bwidth=["']?(\d+)["']?/i.exec(tag)
     const hM = /\bheight=["']?(\d+)["']?/i.exec(tag)
-    if (srcM && wM && hM) {
-      const src = srcM[1].replace(/&amp;/g, '&').trim()
+    if (wM && hM) {
       const w = Number(wM[1])
       const h = Number(hM[1])
-      if (w > 0 && h > 0) dimMap.set(src, { w, h })
+      if (w > 0 && h > 0) {
+        dimMap.set(src, { w, h })
+        continue
+      }
+    }
+    const styleM = /\bstyle=["']([^"']+)["']/i.exec(tag)
+    if (styleM) {
+      const style = styleM[1]
+      const swM = /\bwidth\s*:\s*(\d+(?:\.\d+)?)px/i.exec(style)
+      const shM = /\bheight\s*:\s*(\d+(?:\.\d+)?)px/i.exec(style)
+      const arM = /\baspect-ratio\s*:\s*(\d+(?:\.\d+)?)(?:\s*\/\s*(\d+(?:\.\d+)?))?/i.exec(style)
+      if (swM && shM) {
+        const w = Math.round(Number(swM[1]))
+        const h = Math.round(Number(shM[1]))
+        if (w > 0 && h > 0) dimMap.set(src, { w, h })
+      } else if (swM && arM) {
+        const w = Math.round(Number(swM[1]))
+        const ratio = arM[2] ? Number(arM[1]) / Number(arM[2]) : Number(arM[1])
+        const h = ratio > 0 ? Math.round(w / ratio) : 0
+        if (w > 0 && h > 0) dimMap.set(src, { w, h })
+      }
     }
   }
 }

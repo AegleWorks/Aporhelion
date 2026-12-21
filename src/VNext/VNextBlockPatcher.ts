@@ -25,6 +25,7 @@ import {
   type VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
 import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { evaluateEffect, parseEffectParams, type EffectKind, type EffectParams } from '../Utils/EffectMath'
 
 export interface VNextPatchStats {
   readonly mode: 'full' | 'delta-blocks'
@@ -326,8 +327,25 @@ export function patchVNextBlocksInto(
         hits.length === 1
       ) {
         const edit = delta.utf16Edits[0]
-        const leaf = textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
         const existing = prevState.blocks[hits[0].index]
+        const effect = findOutermostEffectAt(rev.syntax, rev.source, edit.start)
+        if (effect && patchSimpleEffectInPlace(existing.element, rev, effect, options?.renderOptions ?? {})) {
+          existing.html = ''
+          const renderMs = performance.now() - tRender0
+          prevState.revisionId = rev.id as number
+          container.scrollTop = savedScrollTop
+          return {
+            mode: 'delta-blocks',
+            totalBlocks: totalTopBlocks,
+            patchedBlocks: 1,
+            reusedDomNodes: totalTopBlocks - 1,
+            movedDomNodes: 0,
+            domMutations: 1,
+            renderMs: Number(renderMs.toFixed(3)),
+            patchMs: Number((performance.now() - t0).toFixed(3)),
+          }
+        }
+        const leaf = effect ? null : textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
         if (leaf && patchTextLeaf(existing.element, rev, leaf, options?.renderOptions ?? {})) {
           existing.html = ''
           const renderMs = performance.now() - tRender0
@@ -550,6 +568,8 @@ export function patchVNextBlocksInto(
 export function clearVNextPatchState(container: HTMLElement): void {
   containerStates.delete(container)
   lastProseTarget.delete(container)
+  lastLeafTarget.delete(container)
+  lastEffectTarget.delete(container)
   topLevelElementCache.delete(container)
 }
 
@@ -829,7 +849,12 @@ function findSingleEnclosingPatchedTarget(
   const prevLen = prevRev.source.utf16Length
   const nextLen = nextRev.source.utf16Length
   const dirtyStart = prefix
-  let candidate: OccurrenceId | null = findEnclosingRenderedOccurrenceId(nextRev.syntax, dirtyStart)
+  // If the edit lives inside an effect (`[gradient]`, `[rainbow]`, `[grow]`, …),
+  // start from the outermost enclosing effect so the entire ramp is re-evaluated.
+  const enclosingEffect = findOutermostEffectAt(nextRev.syntax, nextRev.source, dirtyStart)
+  let candidate: OccurrenceId | null = enclosingEffect
+    ? enclosingEffect.occId
+    : findEnclosingRenderedOccurrenceId(nextRev.syntax, dirtyStart)
   while (candidate !== null) {
     const nextCursor = findByOccurrenceId(nextRev.syntax, candidate).cursor
     if (!nextCursor) return null
@@ -839,9 +864,39 @@ function findSingleEnclosingPatchedTarget(
       let prevCursor = findByOccurrenceId(prevRev.syntax, candidate).cursor
       // Structural local-chunk repairs can allocate a fresh OccurrenceId for the
       // rebuilt enclosing element while leaving its outer boundaries identical.
+      // When an effect's chunk was rebuilt, lift to its rebuilt parent in O(1)
+      // so parent `data-node-id`s (e.g. `bb-paragraph`) stay in sync.
       if (!prevCursor) {
+        if (enclosingEffect && nextCursor.target.kind === 'chunk') {
+          const pd = nextCursor.target.parentDelta(nextCursor.slot)
+          if (pd > 0) {
+            const parentSlot = nextCursor.slot - pd
+            const parentKind = nextRev.syntax.kinds[nextCursor.target.kindId(parentSlot)]
+            if (parentKind !== 'document' && parentKind !== 'root') {
+              const parentOcc = nextCursor.target.occurrenceId(parentSlot)
+              if (parentOcc !== candidate && !findByOccurrenceId(prevRev.syntax, parentOcc).cursor) {
+                candidate = parentOcc
+                continue
+              }
+            }
+          }
+        }
         prevOccId = findEnclosingRenderedOccurrenceId(prevRev.syntax, nextCursor.utf16Start)
         prevCursor = prevOccId !== null ? findByOccurrenceId(prevRev.syntax, prevOccId).cursor : null
+        if (enclosingEffect && prevCursor && prevCursor.kindName !== nextCursor.kindName && prevCursor.target.kind === 'chunk') {
+          let pSlot = prevCursor.slot
+          while (prevCursor.target.parentDelta(pSlot) > 0) {
+            pSlot -= prevCursor.target.parentDelta(pSlot)
+            if (prevRev.syntax.kinds[prevCursor.target.kindId(pSlot)] === nextCursor.kindName) {
+              prevOccId = prevCursor.target.occurrenceId(pSlot)
+              prevCursor = findByOccurrenceId(prevRev.syntax, prevOccId).cursor
+              break
+            }
+          }
+        }
+        if (enclosingEffect && prevCursor && prevCursor.kindName !== nextCursor.kindName) {
+          prevCursor = null
+        }
       }
       if (
         prevOccId !== null &&
@@ -903,6 +958,254 @@ function textLeafCovering(snapshot: VNextSyntaxSnapshot, from: number, to: numbe
   return null
 }
 
+/** Effect tags whose painted output depends on their full descendant prose. */
+const EFFECT_ANCESTOR_KINDS: ReadonlySet<string> = new Set([
+  'gradient', 'grow', 'sinewave', 'rainbow', 'paint',
+])
+
+interface EffectAncestorHit {
+  readonly occId: OccurrenceId
+  readonly kind: EffectKind
+  readonly start: number
+  readonly end: number
+  /** Present only for a flat single-leaf effect eligible for zero-parse in-place DOM patching. */
+  readonly simple?: {
+    readonly attrRaw: string
+    readonly innerStart: number
+    readonly innerEnd: number
+    readonly leafOccId: OccurrenceId
+  }
+}
+
+interface CachedEffectTarget {
+  occId: OccurrenceId
+  leafOccId: OccurrenceId
+  targetEl: Element
+  hostEl: Element
+  attrRaw: string
+  params: EffectParams
+}
+
+const lastEffectTarget = new WeakMap<HTMLElement, CachedEffectTarget>()
+
+/**
+ * @internal Hit counter & switch for the zero-parse in-place effect patcher.
+ */
+export const vnextEffectPatch = { enabled: true, hits: 0 }
+
+function extractOpenAttrRaw(source: VNextDocumentRevision['source'], start: number, leading: number, attrText: string | undefined): string {
+  if (attrText !== undefined) {
+    return attrText.startsWith('=') ? attrText.slice(1) : attrText
+  }
+  if (leading <= 2) return ''
+  const open = source.slice(start, start + leading)
+  const eq = open.indexOf('=')
+  return eq >= 0 && open.endsWith(']') ? open.slice(eq + 1, -1) : ''
+}
+
+/**
+ * O(log N) lookup of the outermost enclosing effect (`gradient`, `rainbow`,
+ * `grow`, `sinewave`, `paint`) covering `probe`, or `null` if none.
+ */
+function findOutermostEffectAt(
+  snapshot: VNextSyntaxSnapshot,
+  source: VNextDocumentRevision['source'],
+  probe: number,
+): EffectAncestorHit | null {
+  const kinds = snapshot.kinds
+  type Item = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
+  let item = snapshot.root as Item
+  let base = 0
+  for (;;) {
+    if (item.kind === 'container') {
+      const k = kinds[item.kindId]
+      if (EFFECT_ANCESTOR_KINDS.has(k)) {
+        return {
+          occId: item.occurrenceId,
+          kind: k as EffectKind,
+          start: base,
+          end: base + item.utf16Width,
+        }
+      }
+      const bodyStart: number = base + item.leading
+      if (probe < bodyStart || probe >= bodyStart + item.body.utf16Width) return null
+      item = item.body
+      base = bodyStart
+      continue
+    }
+    if (item.kind === 'branch') {
+      let off = base
+      let next: Item | null = null
+      for (const child of item.children) {
+        const end = off + child.utf16Width
+        if (probe < end) { next = child; break }
+        off = end
+      }
+      if (!next) return null
+      item = next
+      base = off
+      continue
+    }
+    const chunk: VNextSyntaxChunk = item
+    const slot = chunk.findSlotAtLocalOffset(probe - base)
+    if (slot < 0) return null
+    let outermost = -1
+    for (let cur = slot; ;) {
+      if (EFFECT_ANCESTOR_KINDS.has(kinds[chunk.kindId(cur)])) outermost = cur
+      const pd = chunk.parentDelta(cur)
+      if (pd === 0) break
+      cur -= pd
+    }
+    if (outermost < 0) return null
+    const k = kinds[chunk.kindId(outermost)] as EffectKind
+    const start = base + chunk.startDelta(outermost)
+    const width = chunk.width(outermost)
+    const occId = chunk.occurrenceId(outermost)
+    if (
+      chunk.subtreeSize(outermost) === 2 &&
+      kinds[chunk.kindId(outermost + 1)] === 'text' &&
+      chunk.syntheticText(outermost + 1) === undefined
+    ) {
+      const leading = chunk.leading(outermost)
+      const trailing = chunk.trailing(outermost)
+      const attrRaw = extractOpenAttrRaw(source, start, leading, chunk.attrText(outermost))
+      return {
+        occId,
+        kind: k,
+        start,
+        end: start + width,
+        simple: {
+          attrRaw,
+          innerStart: start + leading,
+          innerEnd: start + width - trailing,
+          leafOccId: chunk.occurrenceId(outermost + 1),
+        },
+      }
+    }
+    return { occId, kind: k, start, end: start + width }
+  }
+}
+
+/**
+ * Zero-parse, zero-`<template>` in-place DOM patcher for flat single-leaf
+ * effects (`[gradient]`, `[rainbow]`, `[grow]`, `[sinewave]`, `[paint]`).
+ *
+ * Re-evaluates `EffectMath.evaluateEffect` directly on the live source slice
+ * (caching parsed `EffectParams` per effect) and reuses existing `<span>` and
+ * `Text` nodes in place without invoking the browser's HTML parser.
+ */
+function patchSimpleEffectInPlace(
+  container: HTMLElement,
+  rev: VNextDocumentRevision,
+  hit: EffectAncestorHit,
+  renderOptions: VNextRenderOptions,
+): boolean {
+  if (!vnextEffectPatch.enabled || !hit.simple) return false
+  const { attrRaw, innerStart, innerEnd, leafOccId } = hit.simple
+  const innerText = rev.source.slice(innerStart, innerEnd)
+  // Multi-line effects emit `<br>` and trailing ZWSP tails — let the surgical
+  // subtree morph handle those cleanly.
+  if (innerText.includes('\n') || innerText.includes('\r')) return false
+
+  let cached = lastEffectTarget.get(container)
+  let targetEl: Element | null = null
+  let hostEl: Element | null = null
+  let params: EffectParams
+
+  if (
+    cached &&
+    cached.occId === hit.occId &&
+    cached.leafOccId === leafOccId &&
+    container.contains(cached.hostEl)
+  ) {
+    targetEl = cached.targetEl
+    hostEl = cached.hostEl
+    params = cached.attrRaw === attrRaw ? cached.params : parseEffectParams(attrRaw)
+  } else {
+    targetEl = findElementByAttrAtOffset(container, rev.syntax, 'data-node-id', String(hit.occId), hit.start)
+    if (!targetEl || !targetEl.classList.contains('bbcode-effect')) return false
+    if (renderOptions.folioMode) {
+      const first = targetEl.firstElementChild
+      if (!first || first.getAttribute('data-bb-leaf') !== String(leafOccId)) return false
+      hostEl = first
+    } else {
+      hostEl = targetEl
+    }
+    params = parseEffectParams(attrRaw)
+  }
+
+  const segments = evaluateEffect(innerText, hit.kind, params)
+  const doc = container.ownerDocument
+  let cursor: ChildNode | null = hostEl.firstChild
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]
+    const nextColor = seg.color ?? ''
+    const nextSize = seg.size ? `${seg.size}%` : ''
+    if (nextColor || nextSize) {
+      let span: HTMLSpanElement & { __vnextColor?: string; __vnextSize?: string }
+      if (cursor && cursor.nodeType === 1 && (cursor as Element).tagName === 'SPAN') {
+        span = cursor as HTMLSpanElement & { __vnextColor?: string; __vnextSize?: string }
+        cursor = cursor.nextSibling
+      } else {
+        span = doc.createElement('span') as HTMLSpanElement & { __vnextColor?: string; __vnextSize?: string }
+        if (cursor) {
+          const next = cursor.nextSibling
+          hostEl.replaceChild(span, cursor)
+          cursor = next
+        } else {
+          hostEl.appendChild(span)
+        }
+      }
+      if (span.__vnextColor !== nextColor) {
+        span.style.color = nextColor
+        span.__vnextColor = nextColor
+      }
+      if (span.__vnextSize !== nextSize) {
+        span.style.fontSize = nextSize
+        span.__vnextSize = nextSize
+      }
+      const only = span.firstChild
+      if (only && only === span.lastChild && only.nodeType === 3) {
+        if ((only as Text).data !== seg.text) (only as Text).data = seg.text
+      } else {
+        span.textContent = seg.text
+      }
+    } else {
+      if (cursor && cursor.nodeType === 3) {
+        if ((cursor as Text).data !== seg.text) (cursor as Text).data = seg.text
+        cursor = cursor.nextSibling
+      } else {
+        const textNode = doc.createTextNode(seg.text)
+        if (cursor) {
+          const next = cursor.nextSibling
+          hostEl.replaceChild(textNode, cursor)
+          cursor = next
+        } else {
+          hostEl.appendChild(textNode)
+        }
+      }
+    }
+  }
+
+  while (cursor) {
+    const next = cursor.nextSibling
+    hostEl.removeChild(cursor)
+    cursor = next
+  }
+
+  lastEffectTarget.set(container, {
+    occId: hit.occId,
+    leafOccId,
+    targetEl,
+    hostEl,
+    attrRaw,
+    params,
+  })
+  vnextEffectPatch.hits++
+  return true
+}
+
 function textLeafAt(snapshot: VNextSyntaxSnapshot, probe: number): TextLeafHit | null {
   const kinds = snapshot.kinds
   type Item = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
@@ -910,7 +1213,8 @@ function textLeafAt(snapshot: VNextSyntaxSnapshot, probe: number): TextLeafHit |
   let base = 0
   for (;;) {
     if (item.kind === 'container') {
-      if (UNSAFE_PROSE_ANCESTORS.has(kinds[item.kindId])) return null
+      const k = kinds[item.kindId]
+      if (UNSAFE_PROSE_ANCESTORS.has(k) || EFFECT_ANCESTOR_KINDS.has(k)) return null
       const bodyStart: number = base + item.leading
       if (probe < bodyStart || probe >= bodyStart + item.body.utf16Width) return null
       item = item.body
@@ -936,7 +1240,8 @@ function textLeafAt(snapshot: VNextSyntaxSnapshot, probe: number): TextLeafHit |
     if (kinds[chunk.kindId(slot)] !== 'text' || chunk.syntheticText(slot) !== undefined) return null
     for (let cur = slot; chunk.parentDelta(cur) > 0;) {
       cur -= chunk.parentDelta(cur)
-      if (UNSAFE_PROSE_ANCESTORS.has(kinds[chunk.kindId(cur)])) return null
+      const k = kinds[chunk.kindId(cur)]
+      if (UNSAFE_PROSE_ANCESTORS.has(k) || EFFECT_ANCESTOR_KINDS.has(k)) return null
     }
     const start = base + chunk.startDelta(slot)
     return { occId: chunk.occurrenceId(slot), start, end: start + chunk.width(slot) }
@@ -1063,19 +1368,35 @@ export function tryPatchVNextFastProse(
   let renderOccId: OccurrenceId | null = null
   if (delta?.repairScope === 'fast-prose' && delta.utf16Edits.length === 1) {
     const edit = delta.utf16Edits[0]
-    // The repair already proved the edit stays inside one prose leaf.
-    const leaf = textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
-    if (leaf && patchTextLeaf(container, rev, leaf, renderOptions)) return true
-    const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
-    if (occId === null) return false
-    const cached = lastProseTarget.get(container)
-    targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
-      ? cached
-      : findElementByAttrAtOffset(container, rev.syntax, 'data-node-id', String(occId), edit.start)
-    if (!targetEl) {
-      return !!win && edit.start >= win.end && win.start === 0
+    // Check if the edit lives inside an effect (`[gradient]`, `[rainbow]`, …):
+    // flat effects patch in-place with zero HTML parsing; nested/multi-line
+    // effects re-render ONLY the outermost enclosing effect subtree.
+    const effect = findOutermostEffectAt(rev.syntax, rev.source, edit.start)
+    if (effect) {
+      if (patchSimpleEffectInPlace(container, rev, effect, renderOptions)) return true
+      const cached = lastProseTarget.get(container)
+      targetEl = cached?.getAttribute('data-node-id') === String(effect.occId) && container.contains(cached)
+        ? cached
+        : findElementByAttrAtOffset(container, rev.syntax, 'data-node-id', String(effect.occId), effect.start)
+      if (!targetEl) {
+        return !!win && edit.start >= win.end && win.start === 0
+      }
+      renderOccId = effect.occId
+    } else {
+      // The repair already proved the edit stays inside one plain prose leaf.
+      const leaf = textLeafCovering(rev.syntax, edit.start, edit.start + edit.insertedText.length)
+      if (leaf && patchTextLeaf(container, rev, leaf, renderOptions)) return true
+      const occId = findEnclosingRenderedOccurrenceId(rev.syntax, edit.start)
+      if (occId === null) return false
+      const cached = lastProseTarget.get(container)
+      targetEl = cached?.getAttribute('data-node-id') === String(occId) && container.contains(cached)
+        ? cached
+        : findElementByAttrAtOffset(container, rev.syntax, 'data-node-id', String(occId), edit.start)
+      if (!targetEl) {
+        return !!win && edit.start >= win.end && win.start === 0
+      }
+      renderOccId = occId
     }
-    renderOccId = occId
   } else if (prevRev) {
     const prevLen = prevRev.source.utf16Length
     const nextLen = rev.source.utf16Length
@@ -1085,7 +1406,16 @@ export function tryPatchVNextFastProse(
     const maxCommon = Math.min(prevLen, nextLen)
     if (prefix + suffix > maxCommon) suffix = maxCommon - prefix
     if (prefix === prevLen && prefix === nextLen) return true
-    const leaf = leafAcrossRevisions(prevRev, rev, prefix, suffix)
+    const effect = findOutermostEffectAt(rev.syntax, rev.source, prefix)
+    if (
+      effect?.simple &&
+      effect.start <= prefix &&
+      nextLen - effect.end <= suffix &&
+      patchSimpleEffectInPlace(container, rev, effect, renderOptions)
+    ) {
+      return true
+    }
+    const leaf = effect ? null : leafAcrossRevisions(prevRev, rev, prefix, suffix)
     if (leaf && patchTextLeaf(container, rev, leaf, renderOptions)) return true
     const matched = findSingleEnclosingPatchedTarget(prevRev, rev, prefix, suffix, container)
     if (matched === null) {

@@ -164,6 +164,9 @@ const INLINE_BIT_FOR_KIND: Readonly<Record<string, number>> = {
   spoiler: INLINE_BIT_SPAN,
   url: INLINE_BIT_LINK,
   email: INLINE_BIT_LINK,
+  // osu-web renders [box=...] titles inside `<a class="bbcode-spoilerbox__link"><span class="bbcode-spoilerbox__link-text">`.
+  // Any block tag or link inside a box title causes HTMLPurifier to split the <a>/<span> wrapper.
+  box_title: INLINE_BIT_SPAN | INLINE_BIT_LINK,
   bold: INLINE_BIT_FMT,
   italic: INLINE_BIT_FMT,
   underline: INLINE_BIT_FMT,

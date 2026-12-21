@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { applyEditToRevision, createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import { renderVNextDocumentHtml } from './VNextRenderer'
-import { tryPatchVNextFastProse, vnextLeafPatch } from './VNextBlockPatcher'
+import { tryPatchVNextFastProse, vnextEffectPatch, vnextLeafPatch } from './VNextBlockPatcher'
 import type { Utf16Edit } from './contracts'
 import type { BackendRevisionDelta } from './backendContract'
 
@@ -153,6 +153,99 @@ describe('text-leaf patch: parity with a full render', () => {
     expect(target.firstChild).toBe(textNode)
     expect(textNode!.textContent).toBe('Hellox ')
     for (const [el, child] of others) expect((el as Element).firstChild).toBe(child)
+    expect(container.innerHTML).toBe(fullHtml(rev1, flavor))
+  })
+})
+
+function extractPaintedRuns(el: Element): Array<{ text: string; color: string; fontSize: string }> {
+  const leaf = el.querySelector('[data-bb-leaf]') ?? el.querySelector('.bbcode-effect')
+  if (!leaf) return []
+  return Array.from(leaf.childNodes).map((node) => {
+    if (node.nodeType === 1) {
+      const span = node as HTMLElement
+      return { text: span.textContent ?? '', color: span.style.color, fontSize: span.style.fontSize }
+    }
+    return { text: node.nodeValue ?? '', color: '', fontSize: '' }
+  })
+}
+
+describe('effect tag patch: typing inside [gradient]/[rainbow]/[grow] preserves and updates the effect', () => {
+  const flavor: Flavor = 'miliastry'
+
+  it('re-evaluates [gradient] in place on consecutive keystrokes, bursts, and backspace without destroying the effect', () => {
+    const source = '[gradient=#ff0000,#0000ff]Hola[/gradient]'
+    let rev = createDocumentRevision(source, OPTS[flavor].revision)
+    const container = mount(rev, flavor)
+
+    const effectSpan = container.querySelector('.bbcode-effect')!
+    const leafSpan = container.querySelector('[data-bb-leaf]')!
+    const firstCharSpan = leafSpan.firstChild!
+
+    const hitsBefore = vnextEffectPatch.hits
+
+    // Type " Mundo" one character at a time inside [gradient]...[/gradient]
+    const insertAt = source.indexOf('[/gradient]')
+    for (let i = 0; i < ' Mundo'.length; i++) {
+      const next = applyEditToRevision(rev, { start: insertAt + i, end: insertAt + i, insertedText: ' Mundo'[i] })
+      const ok = tryPatchVNextFastProse(container, next, backendDelta(next), { ...RENDER, ...OPTS[flavor].render }, rev)
+      expect(ok).toBe(true)
+      rev = next
+    }
+
+    expect(vnextEffectPatch.hits - hitsBefore).toBe(' Mundo'.length)
+    // Exact DOM identity preserved: zero innerHTML / template re-parse!
+    expect(container.querySelector('.bbcode-effect')).toBe(effectSpan)
+    expect(container.querySelector('[data-bb-leaf]')).toBe(leafSpan)
+    expect(leafSpan.firstChild).toBe(firstCharSpan)
+
+    const expectedEl = mount(rev, flavor)
+    expect(extractPaintedRuns(container)).toEqual(extractPaintedRuns(expectedEl))
+    expect(extractPaintedRuns(container).every((r) => r.text.trim() === '' || r.color !== '')).toBe(true)
+
+    // Backspace 3 characters in a coalesced burst (no direct delta)
+    const delStart = rev.source.slice(0, rev.source.utf16Length).indexOf('[/gradient]') - 3
+    const afterDel = applyAll(rev, [{ start: delStart, end: delStart + 3, insertedText: '' }])
+    const delHitsBefore = vnextEffectPatch.hits
+    expect(tryPatchVNextFastProse(container, afterDel, null, { ...RENDER, ...OPTS[flavor].render }, rev)).toBe(true)
+    expect(vnextEffectPatch.hits).toBe(delHitsBefore + 1)
+    expect(extractPaintedRuns(container)).toEqual(extractPaintedRuns(mount(afterDel, flavor)))
+  })
+
+  it('preserves and updates [rainbow] and [grow] in place', () => {
+    for (const source of [
+      '[rainbow]Hello[/rainbow]',
+      '[grow=min=80;max=160]Hello[/grow]',
+    ]) {
+      const rev0 = createDocumentRevision(source, OPTS[flavor].revision)
+      const container = mount(rev0, flavor)
+      const at = source.indexOf('Hello') + 5
+      const rev1 = applyEditToRevision(rev0, { start: at, end: at, insertedText: 'x' })
+      const hitsBefore = vnextEffectPatch.hits
+      expect(tryPatchVNextFastProse(container, rev1, backendDelta(rev1), { ...RENDER, ...OPTS[flavor].render }, rev0)).toBe(true)
+      expect(vnextEffectPatch.hits).toBe(hitsBefore + 1)
+      expect(extractPaintedRuns(container)).toEqual(extractPaintedRuns(mount(rev1, flavor)))
+    }
+  })
+
+  it('re-paints the full enclosing [gradient] when typing inside nested tags like [b]', () => {
+    const source = '[gradient=#ff0000,#0000ff]ab[b]cd[/b]ef[/gradient]'
+    const rev0 = createDocumentRevision(source, OPTS[flavor].revision)
+    const container = mount(rev0, flavor)
+    const at = source.indexOf('cd') + 2
+    const rev1 = applyEditToRevision(rev0, { start: at, end: at, insertedText: 'XX' })
+
+    expect(tryPatchVNextFastProse(container, rev1, backendDelta(rev1), { ...RENDER, ...OPTS[flavor].render }, rev0)).toBe(true)
+    expect(container.innerHTML).toBe(fullHtml(rev1, flavor))
+  })
+
+  it('preserves multi-line [gradient] with <br> when typing inside it', () => {
+    const source = '[gradient=#ff0000,#0000ff]line1\nline2[/gradient]'
+    const rev0 = createDocumentRevision(source, OPTS[flavor].revision)
+    const container = mount(rev0, flavor)
+    const at = source.indexOf('line2') + 5
+    const rev1 = applyEditToRevision(rev0, { start: at, end: at, insertedText: '!' })
+
+    expect(tryPatchVNextFastProse(container, rev1, backendDelta(rev1), { ...RENDER, ...OPTS[flavor].render }, rev0)).toBe(true)
     expect(container.innerHTML).toBe(fullHtml(rev1, flavor))
   })
 })

@@ -13,6 +13,7 @@
  */
 
 import { parseImgAttr, sanitizeColor, sanitizeFontSize, sanitizeFontFamily } from '../Syntax/nodeAttr'
+import { clampFontSizeForRender } from '../Utils/FontSizeLimits'
 import { osuPurifiedHref } from '../Osu/osuUrl'
 import { OSU_LINK_RE, mayLinkifyOsuText } from '../Visitors/OsuLinkProjection'
 import { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from '../Semantic/osu/newlineRules'
@@ -1134,8 +1135,9 @@ export function renderVNextDocumentHtml(
       case 'font_size': {
         const raw = unquoteAttribute(readAttrValue(source, start, leading, storedAttr))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
-        const safe = sanitizeFontSize(resolved)
-        return safe ? [`<span${inlineIdAttr} style="font-size:${isLyne ? safe : Math.min(200, Number(safe))}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
+        const clamped = isLyne ? resolved : clampFontSizeForRender(resolved, isOsu ? 'osu' : 'miliastry')
+        const safe = sanitizeFontSize(clamped)
+        return safe ? [`<span${inlineIdAttr} style="font-size:${safe}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
       case 'url': {
         const raw = readAttrValue(source, start, leading, storedAttr)
