@@ -273,4 +273,29 @@ describe('vNext ParityJudge — closes every former blind spot', () => {
       be.dispose()
     }
   })
+
+  it('escalates cleanly when deleting a balanced [b]...[/b] inside an enclosing osu! [b] container', () => {
+    const src = '[b][centre]Peak : 100\n[box=Specs]Case : Black\n[/b][/box][/centre]'
+    const cfg = { dialect: 'osu' as const, pairing: 'osu' as const, strictMode: false, tagRegistryVersion: 1 }
+    const be = VNextSyntaxBackend.open(src, cfg)
+    try {
+      const mid = src.indexOf('Peak') + 2
+      be.renderHtml({ theme: 'osu', folioMode: false })
+      be.applyEdits([{ start: mid, end: mid, insertedText: 'XYZ' }])
+      be.applyEdits([{ start: mid + 3, end: mid + 3, insertedText: '\n' }])
+      be.applyEdits([{ start: mid, end: mid, insertedText: '[b]' }, { start: mid + 3, end: mid + 3, insertedText: '[/b]' }])
+      be.applyEdits([{ start: mid, end: mid + 11, insertedText: '' }])
+
+      const curSrc = be.store.current.source.slice(0, be.store.current.source.utf16Length)
+      const incHtml = be.renderHtml({ theme: 'osu', folioMode: false })
+      const fresh = VNextSyntaxBackend.open(curSrc, cfg)
+      try {
+        expect(incHtml).toBe(fresh.renderHtml({ theme: 'osu', folioMode: false }))
+      } finally {
+        fresh.dispose()
+      }
+    } finally {
+      be.dispose()
+    }
+  })
 })

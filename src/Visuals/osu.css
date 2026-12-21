@@ -647,6 +647,7 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .imagemap {
   display: inline-block;
   position: relative;
+  overflow: hidden;
   max-width: max-content;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .imagemap__image {

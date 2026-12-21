@@ -2246,6 +2246,28 @@ function scanIsolatedEdit(
     if ((prevMidLine || nextMidLine) && (before.includes('\n') || before.includes('\r'))) {
       return null
     }
+    // In osu! pairing, even balanced inline tags like [b]...[/b] are non-nesting
+    // and steal an enclosing/preceding open tag's closer. Escalate whenever a
+    // tag token is added/removed inside a container or after an unbalanced prefix.
+    if (before.includes('[') || after.includes('[')) {
+      const hasTagToken = (buf: VNextTokenBuffer): boolean => {
+        for (let i = 0; i < buf.count; i++) {
+          const k = buf.kinds[i]
+          if (k === VNEXT_TOK_OPEN || k === VNEXT_TOK_CLOSE) return true
+        }
+        return false
+      }
+      if (hasTagToken(oldTokens) || hasTagToken(tokens)) {
+        if (!inDocument) return null
+        if (
+          osuRev &&
+          osuSliceStart !== undefined &&
+          hasFlagBeforeOffset(osuRev.syntax.root, osuSliceStart, 0, VNEXT_EXT_HAS_LITERAL_BRACKET | VNEXT_EXT_HAS_UNBALANCED)
+        ) {
+          return null
+        }
+      }
+    }
     const hasNonLocal = OSU_NONLOCAL_TAG_RE.test(before) || OSU_NONLOCAL_TAG_RE.test(after)
     if (hasNonLocal && !hasIdenticalOsuGlobalSkeleton(oldTokens, tokens)) {
       if (!osuRev || osuSliceStart === undefined) return null
