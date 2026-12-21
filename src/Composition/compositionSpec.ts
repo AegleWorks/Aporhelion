@@ -37,6 +37,39 @@ export const DEFAULT_COMPOSITION: CompositionSpec = { mode: 'text', width: OSU_U
 const MIN_WIDTH = 120
 const MAX_WIDTH = 2000
 
+/**
+ * Horizontal room (CSS px) available to a `[composition]` inside a stack of
+ * enclosing osu! BBCode containers, using osu-web's real CSS insets:
+ *   - `[notice]` (`.well`): padding 19px * 2 + border 2px * 2 = 42px
+ *   - `[box]` / `[spoilerbox]` (`.bbcode-spoilerbox__body`): padding-left 20px
+ *   - `[quote]` (`blockquote`): padding-left 20px for the first 4 nested levels
+ *   - `[list]` (`ul` / `ol`): `--list-padding-left` 20px
+ */
+export function availableOsuCompositionWidth(
+  ancestorKinds: readonly string[],
+  baseWidth = OSU_USERPAGE_WIDTH,
+): number {
+  let width = baseWidth
+  let quoteDepth = 0
+  for (const kind of ancestorKinds) {
+    switch (kind) {
+      case 'notice':
+        width -= 42
+        break
+      case 'box':
+      case 'spoilerbox':
+      case 'list':
+        width -= 20
+        break
+      case 'quote':
+        quoteDepth++
+        if (quoteDepth <= 4) width -= 20
+        break
+    }
+  }
+  return Math.max(MIN_WIDTH, width)
+}
+
 function tokens(spec: string | undefined): string[] {
   return (spec ?? '').trim().split(/\s+/).filter(Boolean)
 }
@@ -46,8 +79,14 @@ function px(value: string, fallback: number, min: number, max: number): number {
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback
 }
 
-export function parseCompositionSpec(spec: string | undefined): CompositionSpec {
-  const out = { ...DEFAULT_COMPOSITION }
+export function parseCompositionSpec(
+  spec: string | undefined,
+  defaultWidth = OSU_USERPAGE_WIDTH,
+): CompositionSpec {
+  const out: CompositionSpec = {
+    ...DEFAULT_COMPOSITION,
+    width: Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, defaultWidth)),
+  }
   for (const token of tokens(spec)) {
     const [key, raw] = token.includes('=') ? token.split('=', 2) : [null, token]
     const k = key === null ? null : key.toLowerCase()

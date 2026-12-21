@@ -91,6 +91,7 @@ ${rawFuncs}
 .fas() { font-style: normal; font-weight: 700; }
 
 :root, .bbcode {
+  --font-content: "Inter", sans-serif;
   --base-hue: 338;
   --hsl-h1: var(--base-hue), 100%, 70%;
   --hsl-h2: var(--base-hue), 50%, 45%;

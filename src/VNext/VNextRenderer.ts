@@ -27,7 +27,7 @@ import { toTokenResolver, resolveTokenValue } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
 import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
-import { parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
+import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import type { VNextDedicatedQueries } from './SemanticOverlays'
@@ -769,6 +769,8 @@ export function renderVNextDocumentHtml(
   let activePaint: EffectPaint | null = null
   /** `[color]` tags open inside {@link activePaint}: the nearest colour wins, so they mute it. */
   let paintMuteDepth = 0
+  const compositionAncestors: string[] = []
+  const COMPOSITION_INSET_KINDS = new Set(['notice', 'box', 'spoilerbox', 'quote', 'list'])
   let youtubeEmbeds = 0
   let minMutatedOutIdx = Infinity
   let imBlockCutCount = 0
@@ -1052,7 +1054,10 @@ export function renderVNextDocumentHtml(
       out.push(loose.join(''))
       return
     }
-    const spec = parseCompositionSpec(extractSourceTagSpec(source, start, leading))
+    const spec = parseCompositionSpec(
+      extractSourceTagSpec(source, start, leading),
+      availableOsuCompositionWidth(compositionAncestors),
+    )
     const slots = placePanes(spec, panes.map((pane) => pane.spec))
     const tracks = slots.map(({ width }) => `minmax(0,${Math.min(100, (width / spec.width) * 100).toFixed(6)}%)`).join(' ')
     const gap = `${((spec.gap / spec.width) * 100).toFixed(6)}%`
@@ -1249,7 +1254,10 @@ export function renderVNextDocumentHtml(
         ]
       }
       case 'composition': {
-        const spec = parseCompositionSpec(extractSourceTagSpec(source, start, leading))
+        const spec = parseCompositionSpec(
+          extractSourceTagSpec(source, start, leading),
+          availableOsuCompositionWidth(compositionAncestors),
+        )
         return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%"${idAttr}>`, '</div>']
       }
       case 'pane': {
@@ -1831,6 +1839,8 @@ export function renderVNextDocumentHtml(
       if (suppressesAutolink) suppressAutolinkDepth++
       const mutesPaint = activePaint !== null && k === 'color'
       if (mutesPaint) paintMuteDepth++
+      const tracksInset = COMPOSITION_INSET_KINDS.has(k)
+      if (tracksInset) compositionAncestors.push(k)
       let child = slot + 1
       const end = slot + sz
       if (k === 'composition') {
@@ -1845,6 +1855,7 @@ export function renderVNextDocumentHtml(
           child += cSub[child]
         }
       }
+      if (tracksInset) compositionAncestors.pop()
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
@@ -2054,6 +2065,8 @@ export function renderVNextDocumentHtml(
       if (suppressesAutolink) suppressAutolinkDepth++
       const mutesPaint = activePaint !== null && k === 'color'
       if (mutesPaint) paintMuteDepth++
+      const tracksInset = COMPOSITION_INSET_KINDS.has(k)
+      if (tracksInset) compositionAncestors.push(k)
       if (k === 'composition') {
         renderCompositionBody(baseOff, item.leading, (renderChild) => {
           const visitChildren = (tree: ChunkHtmlTree, at: Utf16Offset): void => {
@@ -2077,6 +2090,7 @@ export function renderVNextDocumentHtml(
       } else {
         visit(item.body, baseOff + item.leading)
       }
+      if (tracksInset) compositionAncestors.pop()
       if (mutesPaint) paintMuteDepth--
       if (suppressesAutolink) suppressAutolinkDepth--
       if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {

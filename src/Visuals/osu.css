@@ -17,7 +17,7 @@
 /* ─── Base ───────────────────────────────────────────── */
 
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) {
-  font-family: "Inter", "Segoe UI", Tahoma, Geneva, Verdana, "Cambria Math", "STIX Two Math", sans-serif;
+  font-family: "Inter", sans-serif;
   font-size: 14px;
   line-height: 1.5;
   color: #ffffff;

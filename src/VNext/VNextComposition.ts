@@ -9,6 +9,7 @@
  */
 
 import {
+  availableOsuCompositionWidth,
   OSU_USERPAGE_WIDTH,
   parseCompositionSpec,
   parsePaneSpec,
@@ -25,7 +26,7 @@ import type { SourceSnapshot, Utf16Edit, Utf16Span } from './contracts'
 import type { TokenResolverFn } from '../Tokens'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { extractSourceTagSpec } from './SyntaxCursor'
-import { getVNextRootView, type VNextNodeView } from './VNextCommands'
+import { findVNextAncestorChain, getVNextRootView, type VNextNodeView } from './VNextCommands'
 import {
   applyEditPlanToRevision,
   createEditPlan,
@@ -342,9 +343,10 @@ export function compileVNextCompositionFromSource(
   source: SourceSnapshot,
   node: VNextNodeView,
   tokenResolver?: TokenResolverFn,
+  maxWidth = OSU_USERPAGE_WIDTH,
 ): VNextTextCompilation {
   const issues: VNextCompositionIssue[] = []
-  const spec = parseCompositionSpec(extractTagSpec(source, node))
+  const spec = parseCompositionSpec(extractTagSpec(source, node), maxWidth)
   const allKids = node.children()
 
   const paneNodes: VNextNodeView[] = []
@@ -368,7 +370,7 @@ export function compileVNextCompositionFromSource(
   }
 
   const nodeRange: Utf16Span = { start: node.utf16Start, end: node.utf16End }
-  if (spec.width > OSU_USERPAGE_WIDTH) {
+  if (spec.width > maxWidth) {
     issues.push({ code: 'wider-than-osu', range: nodeRange, detail: String(spec.width) })
   }
 
@@ -438,7 +440,15 @@ export function compileVNextCompositionText(
   node: VNextNodeView,
   tokenResolver?: TokenResolverFn,
 ): VNextTextCompilation {
-  return compileVNextCompositionFromSource(rev.source, node, tokenResolver)
+  const ancestors = findVNextAncestorChain(rev.syntax, node.utf16Start)
+  const enclosingKinds: string[] = []
+  for (const a of ancestors) {
+    if (a.utf16Start < node.utf16Start && a.utf16End >= node.utf16End) {
+      enclosingKinds.push(a.kindName)
+    }
+  }
+  const maxWidth = availableOsuCompositionWidth(enclosingKinds)
+  return compileVNextCompositionFromSource(rev.source, node, tokenResolver, maxWidth)
 }
 
 /**
@@ -451,12 +461,14 @@ export function compileVNextCompositionsPlan(rev: VNextDocumentRevision): {
 } {
   const edits: Utf16Edit[] = []
   const allIssues: VNextCompositionIssue[] = []
+  const ancestorKinds: string[] = []
 
   const walk = (node: VNextNodeView): void => {
     if (node.kindName === 'composition') {
-      const spec = parseCompositionSpec(extractTagSpec(rev.source, node))
+      const maxWidth = availableOsuCompositionWidth(ancestorKinds)
+      const spec = parseCompositionSpec(extractTagSpec(rev.source, node), maxWidth)
       if (spec.mode !== 'svg') {
-        const compiled = compileVNextCompositionText(rev, node)
+        const compiled = compileVNextCompositionFromSource(rev.source, node, undefined, maxWidth)
         allIssues.push(...compiled.issues)
         edits.push({
           start: node.utf16Start,
@@ -466,7 +478,9 @@ export function compileVNextCompositionsPlan(rev: VNextDocumentRevision): {
       }
       return
     }
+    ancestorKinds.push(node.kindName)
     for (const child of node.children()) walk(child)
+    ancestorKinds.pop()
   }
 
   walk(getVNextRootView(rev.syntax))

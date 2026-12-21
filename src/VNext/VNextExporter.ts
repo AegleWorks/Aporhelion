@@ -25,6 +25,7 @@ import {
 import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { toTokenResolver, type TokenResolverFn, type TokenSource } from '../Tokens'
+import { availableOsuCompositionWidth } from '../Composition/compositionSpec'
 import { VNextSourceSnapshot } from './SourceSnapshot'
 import { makeChunkNodeView, makeContainerNodeView } from './VNextCommands'
 import { compileVNextCompositionFromSource } from './VNextComposition'
@@ -536,6 +537,8 @@ function serializeVNextSnapshotToBBCode(
   const source = sourceForExport(sourceSnapshot)
   const parts: string[] = []
   let activePaint: PaintState | null = null
+  const compositionAncestors: string[] = []
+  const COMPOSITION_INSET_KINDS = new Set(['notice', 'box', 'spoilerbox', 'quote', 'list'])
 
   const runEffectPaint = (
     kind: string,
@@ -788,17 +791,24 @@ function serializeVNextSnapshotToBBCode(
       const openRaw = l > 0 ? source.slice(s, s + l) : ''
       const closeRaw = t > 0 ? source.slice(s + w - t, s + w) : ''
       const emitChildren = () => {
-        let child = slot + 1
-        const end = slot + sz
-        while (child < end) {
-          emitSlot(child)
-          child += cSub[child]
+        const trackInset = COMPOSITION_INSET_KINDS.has(kind)
+        if (trackInset) compositionAncestors.push(kind)
+        try {
+          let child = slot + 1
+          const end = slot + sz
+          while (child < end) {
+            emitSlot(child)
+            child += cSub[child]
+          }
+        } finally {
+          if (trackInset) compositionAncestors.pop()
         }
       }
 
       if (target === 'osu' && kind === 'composition') {
         const nodeView = makeChunkNodeView(snapshot, chunk, slot, baseOff)
-        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver)
+        const maxWidth = availableOsuCompositionWidth(compositionAncestors)
+        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver, maxWidth)
         if (activePaint !== null) {
           const skipped = extractSlotPlainText(snapshot, chunk, source, slot, baseOff)
           if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length
@@ -867,11 +877,20 @@ function serializeVNextSnapshotToBBCode(
       const openRaw = item.leading > 0 ? source.slice(baseOff, baseOff + item.leading) : ''
       const e = baseOff + item.utf16Width
       const closeRaw = item.trailing > 0 ? source.slice(e - item.trailing, e) : ''
-      const emitBody = () => visit(item.body, baseOff + item.leading)
+      const emitBody = () => {
+        const trackInset = COMPOSITION_INSET_KINDS.has(kind)
+        if (trackInset) compositionAncestors.push(kind)
+        try {
+          visit(item.body, baseOff + item.leading)
+        } finally {
+          if (trackInset) compositionAncestors.pop()
+        }
+      }
 
       if (target === 'osu' && kind === 'composition') {
         const nodeView = makeContainerNodeView(snapshot, item, baseOff)
-        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver)
+        const maxWidth = availableOsuCompositionWidth(compositionAncestors)
+        const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver, maxWidth)
         if (activePaint !== null) {
           const skipped = extractItemPlainText(snapshot, item.body, source, baseOff + item.leading)
           if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length

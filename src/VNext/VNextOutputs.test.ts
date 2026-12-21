@@ -298,4 +298,28 @@ describe('exportVNextBBCode → osu!', () => {
     expect(out).not.toContain('$accent')
     expect(out).not.toContain('$user')
   })
+
+  it('deducts enclosing [notice]/[box] insets from default [composition] width in render and osu! export', () => {
+    const body = '[pane=centre]Setup[/pane][pane=centre]Peripherals[/pane][pane=centre]Gameplay[/pane]'
+    const nested = `[notice][box=PC][composition gap=0]${body}[/composition][/box][/notice]`
+    const explicit = `[notice][box=PC][composition width=838 gap=0]${body}[/composition][/box][/notice]`
+    const nestedRev = makeRev(nested, 'miliastry')
+    const explicitRev = makeRev(explicit, 'miliastry')
+
+    // Preview reflects the exact 900 - 42 (notice) - 20 (box) = 838px room
+    const html = renderVNextDocumentHtml(nestedRev.syntax, nestedRev.source)
+    expect(html).toContain('data-width="838"')
+
+    // Exported spacing matches explicit width=838 (never overflows to 900px)
+    const nestedOut = exportVNextBBCode(nestedRev.syntax, nestedRev.source, { target: 'osu' })
+    const explicitOut = exportVNextBBCode(explicitRev.syntax, explicitRev.source, { target: 'osu' })
+    expect(nestedOut).toBe(explicitOut)
+
+    // Explicit width exceeding the enclosing container room reports wider-than-osu
+    const tooWideRev = makeRev(`[notice][box=PC][composition width=880]${body}[/composition][/box][/notice]`, 'miliastry')
+    const noticeNode = getVNextRootView(tooWideRev.syntax).children().find((c) => c.kindName === 'notice')!
+    const boxNode = noticeNode.children().find((c) => c.kindName === 'box')!
+    const compNode = boxNode.children().find((c) => c.kindName === 'composition')!
+    expect(compileVNextCompositionText(tooWideRev, compNode).issues.map((i) => i.code)).toContain('wider-than-osu')
+  })
 })
