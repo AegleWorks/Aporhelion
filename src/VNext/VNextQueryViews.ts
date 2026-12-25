@@ -415,66 +415,6 @@ export function extractGradientTagsView(rev: VNextDocumentRevision): readonly Gr
   return out
 }
 
-/** 12. O(1)/Prefix-bounded Document Name suggestion (never walks past first landmark or 2KB!). */
-export function suggestDocumentNameVNext(rev: VNextDocumentRevision, fallback = 'Untitled'): string {
-  const cleanTitle = (raw: string): string =>
-    raw.replace(/\[\/?[a-z][a-z0-9_-]*(?:=[^\]]*)?\]/gi, '').replace(/\s+/g, ' ').trim().slice(0, 64)
-
-  // 1) If any landmark exists, grab the VERY FIRST heading/box/spoilerbox/composition and STOP immediately!
-  if (rev.syntax.root.landmarkCount > 0) {
-    let found = ''
-    const kinds = rev.syntax.kinds
-    const findFirstLandmark = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset): boolean => {
-      if (item.landmarkCount === 0) return false
-      if (item.kind === 'chunk') {
-        const cols = readChunkColumnsInternal(item)
-        const cKinds = cols.kindIds
-        const cStart = cols.startDelta
-        const cWidth = cols.width
-        const cLead = cols.leading
-        const cTrail = cols.trailing
-        const cAttr = cols.attrTexts
-        for (let s = 0; s < item.rowCount; s++) {
-          const k = kinds[cKinds[s]]
-          if (k === 'heading' || k === 'box' || k === 'boxw' || k === 'spoilerbox' || k === 'composition') {
-            const st = baseOff + cStart[s]
-            const rawAttr = cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, cLead[s])
-            const candidate = rawAttr
-              ? cleanTitle(rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr)
-              : cleanTitle(rev.source.slice(st + cLead[s], Math.min(st + cWidth[s] - cTrail[s], st + cLead[s] + 128)))
-            if (candidate) { found = candidate; return true }
-          }
-        }
-        return false
-      }
-      if (item.kind === 'container') {
-        const k = kinds[item.kindId]
-        if (k === 'heading' || k === 'box' || k === 'boxw' || k === 'spoilerbox' || k === 'composition') {
-          const rawAttr = item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading)
-          const candidate = rawAttr
-            ? cleanTitle(rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr)
-            : cleanTitle(rev.source.slice(baseOff + item.leading, Math.min(baseOff + item.utf16Width - item.trailing, baseOff + item.leading + 128)))
-          if (candidate) { found = candidate; return true }
-        }
-        return findFirstLandmark(item.body, baseOff + item.leading)
-      }
-      let off = baseOff
-      for (let i = 0; i < item.children.length; i++) {
-        if (findFirstLandmark(item.children[i], off)) return true
-        off += item.children[i].utf16Width
-      }
-      return false
-    }
-    if (findFirstLandmark(rev.syntax.root, 0) && found) return found
-  }
-
-  // 2) Otherwise inspect at most the first 512 chars of source text!
-  const head = rev.source.slice(0, Math.min(512, rev.source.utf16Length))
-  const nl = head.indexOf('\n')
-  const firstLine = cleanTitle(nl >= 0 ? head.slice(0, nl) : head)
-  return firstLine || fallback
-}
-
 // ─── Phase 7A + vNext-Native: Monoidal Pruning + Chunk & Snapshot Memoization ──
 
 export interface FusedQueryViewsResult {

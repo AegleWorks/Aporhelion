@@ -30,6 +30,17 @@ export {
   type SourceLine,
   type FormatDiagnosticOptions,
 } from './Source/SourceText'
+export {
+  composeDividerBody,
+  graphemes as dividerGraphemes,
+  isDividerText,
+  MAX_DIVIDER_BODY,
+  mirrorText as mirrorDividerText,
+  parseDividerBody,
+  textWithoutDividers,
+  type Divider,
+  type DividerGap,
+} from './Semantic/dividers'
 export { lineOf, linesOf, resolveLineId, isLineId, hasLines, bearsLines, breaksLine, LINE_ID_PREFIX, type TextLine } from './Semantic/lines'
 export type { Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticFix, FixOperation, CodeActionKind } from './Types/diagnostics'
 
@@ -320,7 +331,6 @@ export {
   extractTokenCensusView,
   planRenameTokenView,
   extractGradientTagsView,
-  suggestDocumentNameVNext,
   type OutlineEntry,
   type DetectedSection,
   type ColorSpan,
