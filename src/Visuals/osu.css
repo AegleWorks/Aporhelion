@@ -33,6 +33,25 @@
   color: #94C8EA;
   border-bottom: 1px solid rgba(126,184,224,0.7);
 }
+/*
+ * A blank line is as tall as a line of the block that holds it, whatever [size]
+ * wraps it: osu! writes a `<br>`, whose line keeps the block's own height. Ours
+ * is a block (the caret and the highlight need its box), so it would only take
+ * the height of the small text. Each block publishes its line height, which is
+ * registered as a length so inline tags inherit the pixels, not the `1lh`.
+ */
+@property --bb-block-line {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+.bbcode-preview,
+.bbcode-preview :where(div, li, blockquote, h1, h2, h3, h4, h5, h6, pre, details, summary, td, th, a.bbcode-spoilerbox__link):not(.bb-empty-line) {
+  --bb-block-line: 1lh;
+}
+.bbcode-preview .bb-empty-line {
+  min-height: var(--bb-block-line);
+}
 /* Alineación de las imágenes.
  *
  * osu! no distingue entre una imagen suelta y una imagen dentro de `[url]`:
