@@ -17,6 +17,9 @@ import { clampFontSizeForRender } from '../Utils/FontSizeLimits'
 import { osuPurifiedHref } from '../Osu/osuUrl'
 import { OSU_LINK_RE, mayLinkifyOsuText } from '../Visitors/OsuLinkProjection'
 import { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from '../Semantic/osu/newlineRules'
+import { isBlockKind } from '../Syntax/blockKinds'
+import type { NodeKind } from '../Types/core'
+import { VNextNewlineCarry } from './VNextNewlineCarry'
 import {
   CODE_LEAF_PREFIX,
   SWALLOWED_NEWLINE_ATTR,
@@ -59,8 +62,8 @@ interface ChunkHtmlCacheEntry {
   readonly trailingBreak: string
   readonly pureInline: boolean
   readonly eatOut: number
-  readonly eatFromGhostOut: boolean
-  readonly ghostSwallowedOut: boolean
+  readonly crossedOut: boolean
+  readonly lineOpenOut: boolean
   readonly chars: number
 }
 
@@ -307,6 +310,55 @@ function paintEffectHtml(paint: EffectPaint, text: string): string | null {
 
 const ENTITY_KINDS: ReadonlySet<string> = new Set(['profile', 'guild', 'map'])
 
+const EMPTY_LINE_OPEN = '<div class="bb-empty-line"'
+const EMPTY_LINE_END = '><br></div>'
+const SWALLOWED_OPEN = `<span ${SWALLOWED_NEWLINE_ATTR} hidden`
+const SWALLOWED_END = '></span>'
+
+const enum BreakTag { None, Drawn, Swallowed }
+
+/** The line break whose tag ends at `end`, or `None`. Two characters rule out most pieces. */
+function breakTagEndingAt(html: string, end: number): BreakTag {
+  if (html.charCodeAt(end - 1) !== 62 /* > */) return BreakTag.None
+  switch (html.charCodeAt(end - 2)) {
+    case 118 /* </div> */:
+      return html.charCodeAt(end - 7) === 62 && html.endsWith(EMPTY_LINE_END, end) &&
+        html.startsWith(EMPTY_LINE_OPEN, html.lastIndexOf('<', end - EMPTY_LINE_END.length))
+        ? BreakTag.Drawn : BreakTag.None
+    case 110 /* </span> */:
+      return html.charCodeAt(end - 8) === 62 && html.endsWith(SWALLOWED_END, end) &&
+        html.startsWith(SWALLOWED_OPEN, html.lastIndexOf('<', end - SWALLOWED_END.length))
+        ? BreakTag.Swallowed : BreakTag.None
+    case 114 /* <br> */:
+      return html.startsWith('<br>', end - 4) ? BreakTag.Drawn : BreakTag.None
+    case 34 /* <br …"> */:
+      return html.startsWith('<br ', html.lastIndexOf('<', end - 1)) ? BreakTag.Drawn : BreakTag.None
+    default:
+      return BreakTag.None
+  }
+}
+
+/** What a node leaves of the line it was drawn on: its content decides, or it is always open or ended. */
+const LINE_FROM_CONTENT = 0
+const LINE_OPEN = 1
+const LINE_ENDED = 2
+
+const lineAfterKind = (kind: string): number => {
+  if (DRAWN_ON_THE_LINE.has(kind)) return LINE_OPEN
+  return isBlockKind(kind as NodeKind) && !WIDTHLESS_OPEN.has(kind) ? LINE_ENDED : LINE_FROM_CONTENT
+}
+
+/** Inline kinds drawn whole: whatever follows them shares their line. */
+const DRAWN_ON_THE_LINE: ReadonlySet<string> = new Set([
+  ...EFFECT_KINDS, 'image', 'video', 'audio', 'beatmap', 'progress', 'score',
+])
+
+/** Kinds that draw something, and so end a run of newlines, even with nothing inside. */
+const DRAWN_WHEN_CHILDLESS: ReadonlySet<string> = new Set([
+  ...EFFECT_KINDS, 'divider', 'profilecard', 'beatmap', 'progress', 'score', 'video', 'audio', 'code', 'imagemap', 'image',
+  'box', 'boxw', 'spoilerbox', 'pane', 'composition',
+])
+
 // Precomputed O(1) integer kindId bitmask tables (eliminates ~8 Set.has(k) + NEWLINE_RULES[k] per node)
 const KF_WIDTHLESS_OPEN = 1 << 0
 const KF_WIDTHLESS_CLOSE = 1 << 1
@@ -321,8 +373,10 @@ const BUILTIN_KIND_COUNT = VNEXT_BUILTIN_KIND_NAMES.length
 const BUILTIN_KIND_FLAGS = new Uint8Array(BUILTIN_KIND_COUNT)
 const BUILTIN_AFTER_OPEN = new Uint8Array(BUILTIN_KIND_COUNT) // 255 = Infinity
 const BUILTIN_AFTER_CLOSE = new Uint8Array(BUILTIN_KIND_COUNT)
+const BUILTIN_LINE_AFTER = new Uint8Array(BUILTIN_KIND_COUNT)
 for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   const k = VNEXT_BUILTIN_KIND_NAMES[i]
+  BUILTIN_LINE_AFTER[i] = lineAfterKind(k)
   let f = 0
   if (WIDTHLESS_OPEN.has(k)) f |= KF_WIDTHLESS_OPEN
   if (WIDTHLESS_CLOSE.has(k)) f |= KF_WIDTHLESS_CLOSE
@@ -769,9 +823,7 @@ export function renderVNextDocumentHtml(
     (options.allowBlobImages === true ? 1024 : 0) |
     (options.boxTitleLineBreaks === false ? 2048 : 0)
   const activeClaimedTags = new Map<OccurrenceId, string>()
-  let eatNewlinesRemaining = 0
-  let eatFromGhost = false
-  let ghostSwallowedRun = false
+  const carry = new VNextNewlineCarry()
   let suppressAutolinkDepth = 0
   /** The nested effect painting the text leaves now, if any. */
   let activePaint: EffectPaint | null = null
@@ -835,6 +887,204 @@ export function renderVNextDocumentHtml(
     const r = NEWLINE_RULES[kind]
     if (r) return r.afterClose
     return BLOCK_NEWLINE_EATER_KINDS.has(kind) ? 1 : 0
+  }
+
+  const isWidthlessOpen = (kid: number, kind: string): boolean =>
+    kid < BUILTIN_KIND_COUNT ? (BUILTIN_KIND_FLAGS[kid] & KF_WIDTHLESS_OPEN) !== 0 : WIDTHLESS_OPEN.has(kind)
+
+  const isWidthlessClose = (kid: number, kind: string): boolean =>
+    kid < BUILTIN_KIND_COUNT ? (BUILTIN_KIND_FLAGS[kid] & KF_WIDTHLESS_CLOSE) !== 0 : WIDTHLESS_CLOSE.has(kind)
+
+  const lineAfter = (kid: number, kind: string): number =>
+    kid < BUILTIN_KIND_COUNT ? BUILTIN_LINE_AFTER[kid] : lineAfterKind(kind)
+
+  // ── Newline carry: every change a node makes to it goes through these, drawn or skipped ──
+
+  /** The carry at a node's opening side. */
+  const enterNode = (kid: number, kind: string): void => {
+    if (isWidthlessOpen(kid, kind)) return
+    carry.clear()
+    if (lineAfter(kid, kind) === LINE_ENDED) carry.lineOpen = false
+  }
+
+  /** The carry after a node's closing side. False when that side has no source text. */
+  const leaveNode = (kid: number, kind: string): boolean => {
+    if (plugins?.getByKind(kind)) {
+      carry.release()
+      return true
+    }
+    if (isWidthlessClose(kid, kind)) return false
+    carry.leave(kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kind))
+    const line = lineAfter(kid, kind)
+    // osu! draws an image map on the line, so what follows it shares that line.
+    if (kind === 'imagemap') carry.lineOpen = isOsu && !folioMode
+    else if (line !== LINE_FROM_CONTENT) carry.lineOpen = line === LINE_OPEN
+    return true
+  }
+
+  const isBlankText = (start: Utf16Offset, width: Utf16Length): boolean => {
+    for (let at = start; at < start + width; at++) {
+      const code = source.reader.charCodeAt(at)
+      if (code !== 32 && (code < 9 || code > 13)) return false
+    }
+    return true
+  }
+
+  /** The block a discarded closer names: `[/centre]` → `center`. */
+  const discardedKind = (start: Utf16Offset, width: Utf16Length): string => {
+    const tag = /^\[\/([a-z0-9_-]+)\]$/i.exec(source.slice(start, start + width))?.[1].toLowerCase() ?? ''
+    return tag === 'centre' ? 'center' : tag
+  }
+
+  /** Whether this leaf swallows the newlines before it: `[*]`, or a discarded `[/box]`. */
+  const swallowsBefore = (kind: string, start: Utf16Offset, width: Utf16Length): boolean => {
+    if (isLyne) return false
+    if (kind === 'list_item') return true
+    if (kind !== 'discarded_tag' && kind !== 'discarded_box_close') return false
+    const edge = NEWLINE_RULES[discardedKind(start, width)]?.beforeClose
+    return edge === 'all' || edge === 'whitespace'
+  }
+
+  /** The carry after a childless leaf. False when what came before still matters. */
+  const leaveLeaf = (kind: string, start: Utf16Offset, width: Utf16Length): boolean => {
+    if (kind === 'text') {
+      carry.clear()
+      if (isBlankText(start, width)) return false
+      carry.lineOpen = true
+      return true
+    }
+    if (kind === 'list_item' || kind === 'separator' || kind === 'hr') {
+      carry.release()
+      return true
+    }
+    // Every theme: a closer that draws nothing still swallows its newlines,
+    // exactly like the closer of a block that was drawn (see `leaveNode`).
+    if (kind === 'discarded_tag' || kind === 'discarded_box_close') {
+      const budget = afterCloseBudget(discardedKind(start, width))
+      if (budget > 0) carry.leaveDiscarded(budget, kind === 'discarded_tag')
+    }
+    return false
+  }
+
+  /** One newline leaf goes by. True when a tag swallowed it. */
+  const passNewline = (kind: string, width: Utf16Length): boolean => {
+    if (kind === 'spacing' && width !== 1) {
+      carry.release()
+      return false
+    }
+    if (!carry.take()) return false
+    if (kind === 'empty_line' && isLyne && !folioMode) {
+      carry.release()
+      return false
+    }
+    return true
+  }
+
+  type SyntaxItem = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
+  /** A change to the carry that depends on what came before it. */
+  type CarryStep = () => void
+
+  const slotChildren = (chunk: VNextSyntaxChunk, slot: number): number[] => {
+    const children: number[] = []
+    const end = slot + chunk.subtreeSize(slot)
+    for (let child = slot + 1; child < end; child += chunk.subtreeSize(child)) children.push(child)
+    return children
+  }
+
+  /**
+   * Reads a skipped node from its end, back to the point that decides the carry
+   * on its own. The changes passed on the way are kept in `steps`, last first,
+   * because what they do depends on what came before them.
+   */
+  const settleNode = (kid: number, kind: string, steps: CarryStep[], settleBody: () => boolean): boolean => {
+    const passesThrough = isWidthlessClose(kid, kind)
+    const line = lineAfter(kid, kind)
+    if (!passesThrough && (line !== LINE_FROM_CONTENT || plugins?.getByKind(kind))) return leaveNode(kid, kind)
+    if (!passesThrough) steps.push(() => leaveNode(kid, kind))
+    if (settleBody()) return true
+    if (isWidthlessOpen(kid, kind)) return false
+    if (line === LINE_ENDED) {
+      enterNode(kid, kind)
+      return true
+    }
+    steps.push(() => enterNode(kid, kind))
+    return false
+  }
+
+  const settleSlot = (chunk: VNextSyntaxChunk, slot: number, base: Utf16Offset, steps: CarryStep[]): boolean => {
+    const kid = chunk.kindId(slot)
+    const kind = kinds[kid]
+    if (kind === 'spacing' || kind === 'empty_line') {
+      const width = chunk.width(slot)
+      steps.push(() => passNewline(kind, width))
+      return false
+    }
+    if (chunk.subtreeSize(slot) === 1 && !DRAWN_WHEN_CHILDLESS.has(kind) && !plugins?.getByKind(kind)) {
+      const start = base + chunk.startDelta(slot)
+      const width = chunk.width(slot)
+      if (leaveLeaf(kind, start, width)) return true
+      steps.push(() => leaveLeaf(kind, start, width))
+      return false
+    }
+    return settleNode(kid, kind, steps, () => {
+      const children = slotChildren(chunk, slot)
+      for (let i = children.length - 1; i >= 0; i--) if (settleSlot(chunk, children[i], base, steps)) return true
+      return false
+    })
+  }
+
+  const settleItem = (item: SyntaxItem, base: Utf16Offset, steps: CarryStep[]): boolean => {
+    if (item.kind === 'chunk') {
+      for (let r = item.rootCount - 1; r >= 0; r--) {
+        if (settleSlot(item, item.rootSlot(r), base, steps)) return true
+      }
+      return false
+    }
+    if (item.kind === 'container') {
+      return settleNode(item.kindId, kinds[item.kindId], steps, () => settleItem(item.body, base + item.leading, steps))
+    }
+    let end = base + item.utf16Width
+    for (let i = item.children.length - 1; i >= 0; i--) {
+      end -= item.children[i].utf16Width
+      if (settleItem(item.children[i], end, steps)) return true
+    }
+    return false
+  }
+
+  /**
+   * Leaves the carry as drawing the skipped siblings would have. `settle`
+   * reads the `index`-th one; it stops at the nearest that decides, so the
+   * cost is the run of blank lines before the window, not the page.
+   */
+  const settleSkipped = (count: number, settle: (index: number, steps: CarryStep[]) => boolean): void => {
+    const steps: CarryStep[] = []
+    for (let i = count - 1; i >= 0; i--) if (settle(i, steps)) break
+    for (let i = steps.length - 1; i >= 0; i--) steps[i]()
+  }
+
+  /**
+   * A tag can swallow the newlines before it, so the breaks that end a window
+   * depend on the first node after it that is not a newline.
+   */
+  let readsAhead = options.windowRange !== undefined && !isLyne
+  const readAhead = (kind: string, start: Utf16Offset, width: Utf16Length): void => {
+    if (kind === 'spacing' || kind === 'empty_line') return
+    readsAhead = false
+    if (swallowsBefore(kind, start, width)) convertTrailingBreaksToSwallowed(0, false)
+  }
+  const readItemAhead = (item: SyntaxItem, start: Utf16Offset): void => {
+    if (item.kind === 'container') readAhead(kinds[item.kindId], start, item.utf16Width)
+    else if (item.kind === 'chunk') {
+      for (let r = 0; readsAhead && r < item.rootCount; r++) {
+        const slot = item.rootSlot(r)
+        readAhead(kinds[item.kindId(slot)], start + item.startDelta(slot), item.width(slot))
+      }
+    } else {
+      for (let i = 0; readsAhead && i < item.children.length; i++) {
+        readItemAhead(item.children[i], start)
+        start += item.children[i].utf16Width
+      }
+    }
   }
 
   const LEADING_SWALLOWED_RE = /^<span data-bb-nl hidden[^>]*><\/span>/
@@ -905,27 +1155,51 @@ export function renderVNextDocumentHtml(
   }
 
   const convertTrailingBreaksToSwallowed = (startIdx: number, trimOneOsuEdge: boolean): void => {
-    // Convert all trailing `<br>` / `<div class="bb-empty-line"><br></div>` before a block closer
-    // into swallowed newline markers (`<span data-bb-nl hidden></span>`).
-    let idx = out.length - 1
-    while (idx >= startIdx) {
+    // Turns the `<br>` and blank lines right before a tag into swallowed-newline
+    // markers. A piece can be a whole cached chunk, so it is read from its end:
+    // what it begins with says nothing about how it ends.
+    //
+    // A drawn break right before a swallowed one ends the run: only a closer that
+    // draws nothing can stand between them, and osu! trims just what follows it.
+    let beforeSwallowed = false
+    for (let idx = out.length - 1; idx >= startIdx; idx--) {
       const piece = out[idx]
-      if (piece === '<br>' || (piece.startsWith('<br ') && piece.endsWith('>')) || piece.startsWith('<div class="bb-empty-line"')) {
-        const id = piece.match(/ data-(?:node|occ)-id="\d+"/g)?.join('') ?? ''
-        out[idx] = `<span ${SWALLOWED_NEWLINE_ATTR} hidden${id}></span>`
-        if (idx < minMutatedOutIdx) minMutatedOutIdx = idx
-        idx--
-      } else if (piece.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-        idx--
-      } else {
-        break
+      let end = piece.length
+      let tail = ''
+      let changed = false
+      while (end > 0) {
+        const tag = breakTagEndingAt(piece, end)
+        if (tag === BreakTag.None || (tag === BreakTag.Drawn && beforeSwallowed)) break
+        if (tag === BreakTag.Swallowed) {
+          const start = piece.lastIndexOf('<', end - SWALLOWED_END.length)
+          tail = piece.slice(start, end) + tail
+          beforeSwallowed = true
+          end = start
+          continue
+        }
+        const isLine = piece.charCodeAt(end - 2) === 118
+        const start = piece.lastIndexOf('<', isLine ? end - EMPTY_LINE_END.length : end - 1)
+        const ids = isLine
+          ? piece.slice(start + EMPTY_LINE_OPEN.length, end - EMPTY_LINE_END.length)
+          : piece.slice(start + 3, end - 1)
+        tail = SWALLOWED_OPEN + ids + SWALLOWED_END + tail
+        changed = true
+        end = start
       }
+      if (changed) {
+        out[idx] = end > 0 ? piece.slice(0, end) + tail : tail
+        if (idx < minMutatedOutIdx) minMutatedOutIdx = idx
+      }
+      if (end > 0) break
     }
     if (trimOneOsuEdge && out.length > startIdx) {
-      const last = out[out.length - 1]
-      if (last.startsWith(`<span ${SWALLOWED_NEWLINE_ATTR} hidden`)) {
-        if (out.length - 1 < minMutatedOutIdx) minMutatedOutIdx = out.length - 1
-        out.pop()
+      const at = out.length - 1
+      const last = out[at]
+      if (breakTagEndingAt(last, last.length) === BreakTag.Swallowed) {
+        const open = last.lastIndexOf('<', last.length - SWALLOWED_END.length)
+        if (at < minMutatedOutIdx) minMutatedOutIdx = at
+        if (open === 0) out.pop()
+        else out[at] = last.slice(0, open)
       }
     }
   }
@@ -1464,15 +1738,15 @@ export function renderVNextDocumentHtml(
     const imClosedBefore = imClosed
     const imCutBefore = imBlockCutCount
     if (cacheEligible) {
-      const eatIn = eatNewlinesRemaining === Infinity ? 3 : (eatNewlinesRemaining > 2 ? 2 : eatNewlinesRemaining)
-      stateKey = baseRenderKey | (eatIn << 6) | (eatFromGhost ? 256 : 0) | (ghostSwallowedRun ? 512 : 0)
+      const eatIn = carry.budget === Infinity ? 3 : (carry.budget > 2 ? 2 : carry.budget)
+      stateKey = baseRenderKey | (eatIn << 6) | (carry.crossed ? 256 : 0) | (carry.lineOpen ? 512 : 0)
       const hit = getCachedChunkHtml(chunk)
       if (hit !== undefined && hit.key === stateKey && (hit.pureInline || imDepthBefore === 0)) {
         if (hit.html) out.push(hit.html)
         if (hit.trailingBreak) out.push(hit.trailingBreak)
-        eatNewlinesRemaining = hit.eatOut
-        eatFromGhost = hit.eatFromGhostOut
-        ghostSwallowedRun = hit.ghostSwallowedOut
+        carry.budget = hit.eatOut
+        carry.crossed = hit.crossedOut
+        carry.lineOpen = hit.lineOpenOut
         return
       }
       chunkStartIdx = out.length
@@ -1539,6 +1813,7 @@ export function renderVNextDocumentHtml(
           innerText: source.slice(s + l, s + w - t),
           childrenHtml: childParts.join(''),
         }))
+        leaveNode(kid, k)
         return
       }
 
@@ -1562,6 +1837,7 @@ export function renderVNextDocumentHtml(
             ? chunk.occurrenceId(slot + 1)
             : undefined
           out.push(renderEffect(k, attrRaw, inner, occId, leafId))
+          leaveNode(kid, k)
           return
         }
         const outerPaint = activePaint
@@ -1573,12 +1849,14 @@ export function renderVNextDocumentHtml(
         out.push('</span>')
         activePaint = outerPaint
         paintMuteDepth = outerMute
+        leaveNode(kid, k)
         return
       }
 
       if (k === 'divider') {
         const label = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l || w))
         out.push(dividerHTML(nodeAndOccAttr(occId), label, escapeHtml))
+        leaveNode(kid, k)
         return
       }
 
@@ -1591,6 +1869,7 @@ export function renderVNextDocumentHtml(
         const attrRaw = k === 'progress' && /^\[progress=/i.test(openDelim) ? attr : openKv || attr
         const inner = source.slice(s + l, s + w - t)
         out.push(renderCard(k, attrRaw, inner, nodeAndOccAttr(occId)))
+        leaveNode(kid, k)
         return
       }
 
@@ -1600,13 +1879,14 @@ export function renderVNextDocumentHtml(
         const resolved = options.entityLinkResolver(k, rawVal)
         if (resolved) {
           out.push(`<a${inlineNodeAttr(occId)} class="bbcode-entity bbcode-entity--${k}" href="${escapeHtml(resolved.href)}">${escapeHtml(source.slice(s + l, s + w - t) || rawVal)}</a>`)
+          leaveNode(kid, k)
           return
         }
       }
 
       // Video / YouTube embed tag
       if (k === 'video') {
-        eatNewlinesRemaining = 0
+        leaveNode(kid, k)
         const idPart = nodeAndOccAttr(occId)
         const rawAttr = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
         let id = rawAttr || source.slice(s + l, s + w - t).trim()
@@ -1632,7 +1912,7 @@ export function renderVNextDocumentHtml(
 
       // Audio player widget (global 20% default volume + Lyne theme support)
       if (k === 'audio') {
-        eatNewlinesRemaining = 0
+        leaveNode(kid, k)
         const inner = source.slice(s + l, s + w - t).trim()
         const proxied = options.mediaProxy ? options.mediaProxy(inner) : inner
         const href = isOsu ? (() => { const p = osuPurifiedHref(proxied); return p ? escapeHtml(p) : null })() : safeHref(proxied)
@@ -1649,7 +1929,6 @@ export function renderVNextDocumentHtml(
 
       // Code block in Folio editable mode (or empty [code][/code]): single editable leaf with trimmed edges
       if (k === 'code' && (folioMode || sz === 1)) {
-        eatNewlinesRemaining = 0
         const idPart = nodeAndOccAttr(occId)
         const cls = isLyne ? 'lyne-code' : 'bbcode-code'
         if (folioMode && sz === 2 && kinds[chunk.kindId(slot + 1)] === 'text') {
@@ -1670,15 +1949,12 @@ export function renderVNextDocumentHtml(
           const html = escapeHtml(body).replace(/\r\n|\r|\n/g, '<br>') + held
           out.push(`<pre class="${cls}"${idPart}><code><span ${TEXT_LEAF_ATTR}="${CODE_LEAF_PREFIX}${occId}">${html}</span></code></pre>`)
         }
-        eatNewlinesRemaining = afterCloseBudget('code')
+        leaveNode(kid, k)
         return
       }
 
       // Imagemap tag (raw coordinate lines, handle before generic child loop!)
       if (k === 'imagemap') {
-        eatNewlinesRemaining = 0
-        eatFromGhost = false
-        ghostSwallowedRun = false
         const html = renderMap(s + l, s + w - t, occId)
         if (isOsu && imOpenings.length > 0) {
           const tail = imEnterBlock()
@@ -1687,14 +1963,13 @@ export function renderVNextDocumentHtml(
         } else {
           out.push(html)
         }
-        eatNewlinesRemaining = afterCloseBudget('imagemap')
-        eatFromGhost = isOsu && !folioMode
+        leaveNode(kid, k)
         return
       }
 
       // Image tag (may have 1 text child, so handle before sz === 1!)
       if (k === 'image') {
-        eatNewlinesRemaining = 0
+        leaveNode(kid, k)
         const idPart = inlineNodeAttr(occId)
         const rawAttr = stripAttrEq(chunk.attrText(slot) ?? extractSourceAttrText(source, s, l))
         const inner = source.slice(s + l, s + w - t).trim()
@@ -1737,9 +2012,7 @@ export function renderVNextDocumentHtml(
       // A childless box still has a title and needs the normal block wrapper.
       if (sz === 1 && k !== 'box' && k !== 'boxw' && k !== 'spoilerbox' && k !== 'pane' && k !== 'composition') {
         if (k === 'text') {
-          eatNewlinesRemaining = 0
-          eatFromGhost = false
-          ghostSwallowedRun = false
+          leaveLeaf(k, s, w)
           // OsuTitleClaims overlay: in real osu! (BBCodeForDB -> BBCodeFromDB -> HTMLPurifier),
           // inline formatting tags opened in `[box=...]` and closed in the box body are closed
           // inside the title span and the stray closer in the body is consumed cleanly.
@@ -1761,58 +2034,34 @@ export function renderVNextDocumentHtml(
           }
         } else if (k === 'spacing') {
           const idPart = nodeAndOccAttr(occId)
-          if (eatNewlinesRemaining > 0 && w === 1) {
-            eatNewlinesRemaining--
-            if (eatFromGhost) ghostSwallowedRun = true
-            if (eatNewlinesRemaining === 0) eatFromGhost = false
-            if (!isLyne || folioMode) {
-              out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
-            }
+          if (passNewline(k, w)) {
+            if (!isLyne || folioMode) out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
             return
           }
-          eatNewlinesRemaining = 0
-          eatFromGhost = false
           out.push(`<br${idPart}>`)
         } else if (k === 'empty_line') {
           const idPart = nodeAndOccAttr(occId)
-          if (eatNewlinesRemaining > 0) {
-            eatNewlinesRemaining--
-            if (eatFromGhost) ghostSwallowedRun = true
-            if (eatNewlinesRemaining === 0) eatFromGhost = false
-            if (!isLyne || folioMode) {
-              out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
-              return
-            }
+          const endsLine = carry.lineOpen
+          if (passNewline(k, w)) {
+            out.push(`<span ${SWALLOWED_NEWLINE_ATTR} hidden${idPart}></span>`)
+            return
           }
-          eatNewlinesRemaining = 0
-          eatFromGhost = false
-          if (isOsu && ghostSwallowedRun) {
+          // The newline before it was swallowed by a closer that drew nothing,
+          // so this one ends the line instead of adding a blank one.
+          if (endsLine) {
             out.push(`<br${idPart}>`)
             return
           }
           out.push(`<div class="bb-empty-line"${idPart}><br></div>`)
         } else if (k === 'discarded_tag' || k === 'discarded_box_close') {
-          if (isOsu) {
-            const rawTag = source.slice(s, s + w)
-            const m = /^\[\/([a-z0-9_-]+)\]$/i.exec(rawTag)
-            const tagName = m ? m[1].toLowerCase() : ''
-            const norm = tagName === 'centre' ? 'center' : tagName
-            const budget = afterCloseBudget(norm)
-            if (budget > 0) {
-              eatNewlinesRemaining = budget
-              eatFromGhost = true
-            }
-          }
+          if (swallowsBefore(k, s, w)) convertTrailingBreaksToSwallowed(0, false)
+          leaveLeaf(k, s, w)
         } else if (k === 'list_item') {
           if (!isLyne) convertTrailingBreaksToSwallowed(0, false)
-          eatNewlinesRemaining = 0
-          eatFromGhost = false
-          ghostSwallowedRun = false
+          leaveLeaf(k, s, w)
           out.push(emitNodeIds ? `<li data-node-id="${occId}"></li>` : '<li></li>')
         } else if (k === 'separator' || k === 'hr') {
-          eatNewlinesRemaining = 0
-          eatFromGhost = false
-          ghostSwallowedRun = false
+          leaveLeaf(k, s, w)
           const [o] = openAndClose(k, occId, s, l || w, chunk.attrText(slot), undefined)
           if (o) out.push(o)
         }
@@ -1823,11 +2072,7 @@ export function renderVNextDocumentHtml(
       if (k === 'list_item' && !isLyne) {
         convertTrailingBreaksToSwallowed(0, false)
       }
-      if ((kf & KF_WIDTHLESS_OPEN) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_OPEN.has(k))) {
-        eatNewlinesRemaining = 0
-        eatFromGhost = false
-        ghostSwallowedRun = false
-      }
+      enterNode(kid, k)
       const hasMedia = k === 'url' ? chunkSubtreeHasMedia(chunk, slot, sz, kinds) : false
       const storedAttr = cAttr?.get(slot)
       const innerFallback = (k === 'url' || k === 'profile') &&
@@ -1854,10 +2099,9 @@ export function renderVNextDocumentHtml(
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
       const bodyStartIdx = out.length
       if (!isLyne || k === 'pane') {
-        const openBudget = kid < BUILTIN_KIND_COUNT
+        carry.open(kid < BUILTIN_KIND_COUNT
           ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
-          : afterOpenBudget(k)
-        if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+          : afterOpenBudget(k))
       }
       const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
       if (suppressesAutolink) suppressAutolinkDepth++
@@ -1897,11 +2141,7 @@ export function renderVNextDocumentHtml(
         out.push(cl)
       }
       if (blockTail) out.push(blockTail)
-      if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(k))) {
-        eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(k)
-        eatFromGhost = false
-        ghostSwallowedRun = false
-      }
+      leaveNode(kid, k)
     }
     if (singleSlot !== undefined) {
       emit(singleSlot)
@@ -1912,7 +2152,15 @@ export function renderVNextDocumentHtml(
       if (win && !chunkInsideWindow) {
         const rs = baseOff + cStart[slot]
         const re = rs + cWidth[slot]
-        if (re <= win.start || rs >= win.end) continue
+        if (rs >= win.end) {
+          if (!readsAhead) break
+          readAhead(kinds[cKinds[slot]], rs, cWidth[slot])
+          continue
+        }
+        if (re <= win.start) continue
+        if (r > 0 && rs <= win.start) {
+          settleSkipped(r, (i, steps) => settleSlot(chunk, cRoots[i], baseOff, steps))
+        }
       }
       emit(slot)
     }
@@ -1946,9 +2194,9 @@ export function renderVNextDocumentHtml(
           html,
           trailingBreak,
           pureInline,
-          eatOut: eatNewlinesRemaining,
-          eatFromGhostOut: eatFromGhost,
-          ghostSwallowedOut: ghostSwallowedRun,
+          eatOut: carry.budget,
+          crossedOut: carry.crossed,
+          lineOpenOut: carry.lineOpen,
         })
       }
     }
@@ -2011,6 +2259,7 @@ export function renderVNextDocumentHtml(
           innerText: source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing),
           childrenHtml,
         }))
+        leaveNode(item.kindId, k)
         return
       }
       if (EFFECT_KINDS.has(k)) {
@@ -2027,12 +2276,10 @@ export function renderVNextDocumentHtml(
         out.push('</span>')
         activePaint = outerPaint
         paintMuteDepth = outerMute
+        leaveNode(item.kindId, k)
         return
       }
       if (k === 'imagemap') {
-        eatNewlinesRemaining = 0
-        eatFromGhost = false
-        ghostSwallowedRun = false
         const html = renderMap(baseOff + item.leading, baseOff + item.utf16Width - item.trailing, item.occurrenceId)
         if (isOsu && imOpenings.length > 0) {
           const tail = imEnterBlock()
@@ -2041,8 +2288,7 @@ export function renderVNextDocumentHtml(
         } else {
           out.push(html)
         }
-        eatNewlinesRemaining = afterCloseBudget('imagemap')
-        eatFromGhost = isOsu && !folioMode
+        leaveNode(item.kindId, k)
         return
       }
       const kid = item.kindId
@@ -2050,11 +2296,7 @@ export function renderVNextDocumentHtml(
       if (k === 'list_item' && !isLyne) {
         convertTrailingBreaksToSwallowed(0, false)
       }
-      if ((kf & KF_WIDTHLESS_OPEN) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_OPEN.has(k))) {
-        eatNewlinesRemaining = 0
-        eatFromGhost = false
-        ghostSwallowedRun = false
-      }
+      enterNode(kid, k)
       const hasMedia = k === 'url' ? branchHasMedia(item.body, kinds) : false
       const innerFallback = (k === 'url' || k === 'profile') &&
         !(item.attrText && item.attrText.length > 1) &&
@@ -2080,10 +2322,9 @@ export function renderVNextDocumentHtml(
       const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
       const bodyStartIdx = out.length
       if (!isLyne || k === 'pane') {
-        const openBudget = kid < BUILTIN_KIND_COUNT
+        carry.open(kid < BUILTIN_KIND_COUNT
           ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
-          : afterOpenBudget(k)
-        if (openBudget > 0) { eatNewlinesRemaining = openBudget; eatFromGhost = false }
+          : afterOpenBudget(k))
       }
       const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
       if (suppressesAutolink) suppressAutolinkDepth++
@@ -2132,38 +2373,25 @@ export function renderVNextDocumentHtml(
         out.push(cl)
       }
       if (blockTail) out.push(blockTail)
-      if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(k))) {
-        eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(k)
-        eatFromGhost = false
-        ghostSwallowedRun = false
-      }
+      leaveNode(kid, k)
     } else {
       const win = options.windowRange
       let off = baseOff
       for (let i = 0; i < item.children.length; i++) {
         const c = item.children[i]
         const cEnd = off + c.utf16Width
-        if (!win || (cEnd > win.start && off < win.end)) {
-          visit(c, off)
-        } else if (cEnd === win.start) {
-          if (c.kind === 'container') {
-            const kid = c.kindId
-            const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
-            if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(kinds[kid]))) {
-              eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
-              eatFromGhost = false
-              ghostSwallowedRun = false
-            }
-          } else if (c.kind === 'chunk' && c.rootCount > 0) {
-            const lastSlot = c.rootSlot(c.rootCount - 1)
-            const kid = c.kindId(lastSlot)
-            const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
-            if ((kf & KF_WIDTHLESS_CLOSE) === 0 && (kid < BUILTIN_KIND_COUNT || !WIDTHLESS_CLOSE.has(kinds[kid]))) {
-              eatNewlinesRemaining = kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kinds[kid])
-              eatFromGhost = false
-              ghostSwallowedRun = false
-            }
+        if (win && off >= win.end) {
+          if (!readsAhead) break
+          readItemAhead(c, off)
+        } else if (!win || cEnd > win.start) {
+          if (win && i > 0 && off <= win.start) {
+            let end = off
+            settleSkipped(i, (at, steps) => {
+              end -= item.children[at].utf16Width
+              return settleItem(item.children[at], end, steps)
+            })
           }
+          visit(c, off)
         }
         off = cEnd
       }
