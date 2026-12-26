@@ -197,7 +197,7 @@ export function checkUtf16CoordinatesAndMonoids(rev: DocumentRevision): Invarian
       verifyItem(item.body, absBase + item.leading)
       return
     }
-    // ChildBranch monoid conservation
+    // ChildBranch monoid conservation & uniform B-Tree height invariant
     let width = 0
     let nodes = 0
     let blocks = 0
@@ -207,6 +207,19 @@ export function checkUtf16CoordinatesAndMonoids(rev: DocumentRevision): Invarian
     let off = absBase
     for (let i = 0; i < item.children.length; i++) {
       const c = item.children[i]
+      if (item.height === 0) {
+        if (c.kind === 'branch') {
+          violations.push({
+            code: 'BRANCH_HEIGHT_MISMATCH',
+            message: `Branch(${item.chunkId}) height=0 contains nested Branch(${c.chunkId}, height=${c.height})`,
+          })
+        }
+      } else if (c.kind !== 'branch' || c.height !== item.height - 1) {
+        violations.push({
+          code: 'BRANCH_HEIGHT_MISMATCH',
+          message: `Branch(${item.chunkId}) height=${item.height} child[${i}] is ${c.kind}${c.kind === 'branch' ? `(height=${c.height})` : ''}, expected branch(height=${item.height - 1})`,
+        })
+      }
       verifyItem(c, off)
       width += c.utf16Width
       nodes += c.kind === 'chunk' ? c.rowCount : c.nodeCount

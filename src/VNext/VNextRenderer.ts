@@ -49,9 +49,9 @@ import {
   VNEXT_EXT_HAS_IMAGE,
   VNEXT_EXT_HAS_IMAGEMAP,
   VNEXT_EXT_HAS_OSU_CARD,
+  VNEXT_EXT_HAS_RICH_TITLE,
   VNEXT_EXT_HAS_VIDEO,
   VNEXT_FLAG_HAS_DOLLAR,
-  VNEXT_FLAG_HAS_LANDMARK,
 } from './VNextParser'
 import type { VNextExternalResolvers } from './VNextPlugins'
 import { VNextSourceSnapshot } from './SourceSnapshot'
@@ -88,45 +88,49 @@ const STYLE_ALLOWED_PROPS = new Set([
   'border', 'border-radius', 'font-weight', 'font-size', 'text-align', 'gap',
   'flex-direction', 'align-items', 'justify-content',
 ])
-const CHUNK_HTML_CACHE = new Map<VNextSyntaxChunk, ChunkHtmlCacheEntry>()
+type CachedHtmlOwner = VNextSyntaxChunk | VNextContainerNode
+const CHUNK_HTML_CACHE = new Map<CachedHtmlOwner, ChunkHtmlCacheEntry>()
 let chunkHtmlCacheTotalChars = 0
 
-function getCachedChunkHtml(chunk: VNextSyntaxChunk): ChunkHtmlCacheEntry | undefined {
-  const hit = CHUNK_HTML_CACHE.get(chunk)
+function getCachedChunkHtml(owner: CachedHtmlOwner): ChunkHtmlCacheEntry | undefined {
+  const hit = CHUNK_HTML_CACHE.get(owner)
   if (hit !== undefined) {
     // Refresh LRU order in O(1)
-    CHUNK_HTML_CACHE.delete(chunk)
-    CHUNK_HTML_CACHE.set(chunk, hit)
+    CHUNK_HTML_CACHE.delete(owner)
+    CHUNK_HTML_CACHE.set(owner, hit)
   }
   return hit
 }
 
-function setCachedChunkHtml(chunk: VNextSyntaxChunk, entry: Omit<ChunkHtmlCacheEntry, 'chars'>): void {
+function setCachedChunkHtml(owner: CachedHtmlOwner, entry: Omit<ChunkHtmlCacheEntry, 'chars'>): void {
   const chars = entry.html.length + entry.trailingBreak.length
   if (chars > CHUNK_HTML_CACHE_MAX_CHARS) return
-  const prev = CHUNK_HTML_CACHE.get(chunk)
+  const prev = CHUNK_HTML_CACHE.get(owner)
   if (prev !== undefined) {
     chunkHtmlCacheTotalChars -= prev.chars
-    CHUNK_HTML_CACHE.delete(chunk)
+    CHUNK_HTML_CACHE.delete(owner)
   }
   while (
     CHUNK_HTML_CACHE.size >= CHUNK_HTML_CACHE_MAX_ENTRIES ||
     chunkHtmlCacheTotalChars + chars > CHUNK_HTML_CACHE_MAX_CHARS
   ) {
-    const oldest = CHUNK_HTML_CACHE.entries().next().value as [VNextSyntaxChunk, ChunkHtmlCacheEntry] | undefined
+    const oldest = CHUNK_HTML_CACHE.entries().next().value as [CachedHtmlOwner, ChunkHtmlCacheEntry] | undefined
     if (!oldest) break
     CHUNK_HTML_CACHE.delete(oldest[0])
     chunkHtmlCacheTotalChars -= oldest[1].chars
   }
-  CHUNK_HTML_CACHE.set(chunk, { ...entry, chars })
+  CHUNK_HTML_CACHE.set(owner, { ...entry, chars })
   chunkHtmlCacheTotalChars += chars
 }
 
 type ChunkHtmlTree = VNextSyntaxChunk | VNextContainerNode | VNextChildBranch
 
-/** Evict all cached chunk HTML entries belonging to `snapshot` (returns estimated bytes freed). */
-export function evictChunkHtmlCacheFor(snapshot: VNextSyntaxSnapshot): number {
-  return evictChunkHtmlTree(snapshot.root)
+/** Evict cached chunk HTML entries belonging to `snapshot`, optionally keeping chunks overlapping `keepRange`. */
+export function evictChunkHtmlCacheFor(
+  snapshot: VNextSyntaxSnapshot,
+  keepRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset },
+): number {
+  return evictChunkHtmlTree(snapshot.root, keepRange)
 }
 
 /** Internal to a synchronous history cleanup, with no intervening cache writes. */
@@ -144,7 +148,14 @@ export function beginChunkHtmlEvictionBatch(): (snapshot: VNextSyntaxSnapshot) =
 function evictChunkHtmlDiff(item: ChunkHtmlTree, prior?: ChunkHtmlTree): number {
   if (item === prior || CHUNK_HTML_CACHE.size === 0) return 0
   if (item.kind === 'container' && prior?.kind === 'container') {
-    return evictChunkHtmlDiff(item.body, prior.body)
+    let bytes = 0
+    const hit = CHUNK_HTML_CACHE.get(item)
+    if (hit !== undefined) {
+      CHUNK_HTML_CACHE.delete(item)
+      chunkHtmlCacheTotalChars -= hit.chars
+      bytes += hit.chars * 2
+    }
+    return bytes + evictChunkHtmlDiff(item.body, prior.body)
   }
   if (item.kind === 'branch' && prior?.kind === 'branch' && item.height === prior.height) {
     let bytes = 0
@@ -154,10 +165,28 @@ function evictChunkHtmlDiff(item: ChunkHtmlTree, prior?: ChunkHtmlTree): number 
   return evictChunkHtmlTree(item)
 }
 
-function evictChunkHtmlTree(root: ChunkHtmlTree): number {
+function evictChunkHtmlTree(
+  root: ChunkHtmlTree,
+  keepRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset },
+): number {
   if (CHUNK_HTML_CACHE.size === 0) return 0
   let freedChars = 0
-  const visit = (item: ChunkHtmlTree) => {
+  const visit = (item: ChunkHtmlTree, baseOff: number) => {
+    const endOff = baseOff + item.utf16Width
+    if (keepRange && endOff > keepRange.start && baseOff < keepRange.end) {
+      if (item.kind === 'chunk') return
+      if (item.kind === 'container') {
+        visit(item.body, baseOff + item.leading)
+        return
+      }
+      let off = baseOff
+      for (let i = 0; i < item.children.length; i++) {
+        const c = item.children[i]
+        visit(c, off)
+        off += c.utf16Width
+      }
+      return
+    }
     if (item.kind === 'chunk') {
       const hit = CHUNK_HTML_CACHE.get(item)
       if (hit !== undefined) {
@@ -168,12 +197,23 @@ function evictChunkHtmlTree(root: ChunkHtmlTree): number {
       return
     }
     if (item.kind === 'container') {
-      visit(item.body)
+      const hit = CHUNK_HTML_CACHE.get(item)
+      if (hit !== undefined) {
+        CHUNK_HTML_CACHE.delete(item)
+        chunkHtmlCacheTotalChars -= hit.chars
+        freedChars += hit.chars
+      }
+      visit(item.body, baseOff + item.leading)
       return
     }
-    for (let i = 0; i < item.children.length; i++) visit(item.children[i])
+    let off = baseOff
+    for (let i = 0; i < item.children.length; i++) {
+      const c = item.children[i]
+      visit(c, off)
+      off += c.utf16Width
+    }
   }
-  visit(root)
+  visit(root, 0)
   return freedChars * 2
 }
 
@@ -809,7 +849,12 @@ export function renderVNextDocumentHtml(
   const isOsu = theme === 'osu'
   const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
   const plugins = options.pluginRegistry
-  const hasOsuTitleClaims = Boolean(options.revision && options.dedicatedQueries && options.revision.dialectConfig.pairing === 'osu')
+  const hasOsuTitleClaims = Boolean(
+    options.revision &&
+    options.dedicatedQueries &&
+    options.revision.dialectConfig.pairing === 'osu' &&
+    (options.revision.hasParsedTokenIndex === false || (snapshot.root.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) !== 0),
+  )
   const canUseChunkCacheBase =
     (!plugins || plugins.isEmpty) &&
     !options.mentionResolver &&
@@ -1733,7 +1778,7 @@ export function renderVNextDocumentHtml(
       suppressAutolinkDepth === 0 &&
       activePaint === null &&
       activeClaimedTags.size === 0 &&
-      (!hasOsuTitleClaims || (chunk.flagsMask & VNEXT_FLAG_HAS_LANDMARK) === 0)
+      (!hasOsuTitleClaims || (chunk.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) === 0)
     let stateKey = -1
     let chunkStartIdx = -1
     let prevMinMutated = Infinity
@@ -2249,135 +2294,214 @@ export function renderVNextDocumentHtml(
       renderChunk(item, baseOff)
     } else if (item.kind === 'container') {
       const k = kinds[item.kindId]
-      const pluginDef = plugins?.getByKind(k)
-      if (pluginDef) {
-        const savedLen = out.length
-        visit(item.body, baseOff + item.leading)
-        const childrenHtml = out.splice(savedLen).join('')
-        out.push(pluginDef.render({
-          occurrenceId: item.occurrenceId,
-          kindName: k,
-          utf16Start: baseOff,
-          utf16End: baseOff + item.utf16Width,
-          attrText: item.attrText ?? extractSourceAttrText(source, baseOff, item.leading),
-          innerText: source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing),
-          childrenHtml,
-        }))
-        leaveNode(item.kindId, k)
-        return
-      }
-      if (EFFECT_KINDS.has(k)) {
-        const attrRaw = stripAttrEq(item.attrText ?? extractSourceAttrText(source, baseOff, item.leading))
-        const plain = extractBranchPlainText(item.body, baseOff + item.leading)
-        const paint = createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw)))
-        if (activePaint) skipEffectPaint(activePaint, plain)
-        const outerPaint = activePaint
-        const outerMute = paintMuteDepth
-        activePaint = paint
-        paintMuteDepth = 0
-        out.push(`<span${inlineNodeAttr(item.occurrenceId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
-        visit(item.body, baseOff + item.leading)
-        out.push('</span>')
-        activePaint = outerPaint
-        paintMuteDepth = outerMute
-        leaveNode(item.kindId, k)
-        return
-      }
-      if (k === 'imagemap') {
-        const html = renderMap(baseOff + item.leading, baseOff + item.utf16Width - item.trailing, item.occurrenceId)
-        if (isOsu && imOpenings.length > 0) {
-          const tail = imEnterBlock()
-          out.push(html)
-          if (tail) out.push(tail)
-        } else {
-          out.push(html)
+      const win = options.windowRange
+      const containerInsideWindow = !win || (baseOff > win.start && baseOff + item.utf16Width < win.end)
+      const containerCacheEligible =
+        item !== snapshot.root &&
+        options.onlyOccurrenceId === undefined &&
+        canUseChunkCacheBase &&
+        k !== 'list_item' &&
+        containerInsideWindow &&
+        (!tokenResolver || (item.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) &&
+        (!options.mediaProxy || (item.extFlagsMask & MEDIA_PROXY_EXT_MASK) === 0) &&
+        suppressAutolinkDepth === 0 &&
+        activePaint === null &&
+        activeClaimedTags.size === 0 &&
+        imOpenings.length === 0 &&
+        compositionAncestors.length === 0 &&
+        (!hasOsuTitleClaims || (item.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) === 0)
+      let cStateKey = -1
+      let cStartIdx = -1
+      let cPrevMinMutated = Infinity
+      const cYtBefore = youtubeEmbeds
+      const cImCutBefore = imBlockCutCount
+      if (containerCacheEligible) {
+        const eatIn = carry.budget === Infinity ? 3 : (carry.budget > 2 ? 2 : carry.budget)
+        cStateKey = baseRenderKey | (eatIn << 6) | (carry.crossed ? 256 : 0) | (carry.lineOpen ? 512 : 0)
+        const hit = getCachedChunkHtml(item)
+        if (hit !== undefined && hit.key === cStateKey) {
+          if (hit.html) out.push(hit.html)
+          if (hit.trailingBreak) out.push(hit.trailingBreak)
+          carry.budget = hit.eatOut
+          carry.crossed = hit.crossedOut
+          carry.lineOpen = hit.lineOpenOut
+          return
         }
-        leaveNode(item.kindId, k)
-        return
+        cStartIdx = out.length
+        cPrevMinMutated = minMutatedOutIdx
+        minMutatedOutIdx = cStartIdx
       }
-      const kid = item.kindId
-      const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
-      if (k === 'list_item' && !isLyne) {
-        convertTrailingBreaksToSwallowed(0, false)
-      }
-      enterNode(kid, k)
-      const hasMedia = k === 'url' ? branchHasMedia(item.body, kinds) : false
-      const innerFallback = (k === 'url' || k === 'profile') &&
-        !(item.attrText && item.attrText.length > 1) &&
-        !(item.leading > 5 && source.reader.charCodeAt(baseOff + (k === 'url' ? 4 : 8)) === 61)
-        ? source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing) : undefined
-      const [o, cl] = openAndClose(k, item.occurrenceId, baseOff, item.leading, item.attrText, item.titleSubtree, hasMedia, innerFallback)
 
-      const cutsOuterInline = isOsu && imOpenings.length > 0 && ((kf & KF_OSU_CUT_BLOCK) !== 0 || (kid >= BUILTIN_KIND_COUNT && OSU_CUT_BLOCK_KINDS.has(k)))
-      const isReopenInline = isOsu && (kf & KF_OSU_REOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
-      const isNonReopenInline = isOsu && (kf & KF_OSU_NONREOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
+      const emitContainer = () => {
+        const pluginDef = plugins?.getByKind(k)
+        if (pluginDef) {
+          const savedLen = out.length
+          visit(item.body, baseOff + item.leading)
+          const childrenHtml = out.splice(savedLen).join('')
+          out.push(pluginDef.render({
+            occurrenceId: item.occurrenceId,
+            kindName: k,
+            utf16Start: baseOff,
+            utf16End: baseOff + item.utf16Width,
+            attrText: item.attrText ?? extractSourceAttrText(source, baseOff, item.leading),
+            innerText: source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing),
+            childrenHtml,
+          }))
+          leaveNode(item.kindId, k)
+          return
+        }
+        if (EFFECT_KINDS.has(k)) {
+          const attrRaw = stripAttrEq(item.attrText ?? extractSourceAttrText(source, baseOff, item.leading))
+          const plain = extractBranchPlainText(item.body, baseOff + item.leading)
+          const paint = createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw)))
+          if (activePaint) skipEffectPaint(activePaint, plain)
+          const outerPaint = activePaint
+          const outerMute = paintMuteDepth
+          activePaint = paint
+          paintMuteDepth = 0
+          out.push(`<span${inlineNodeAttr(item.occurrenceId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
+          visit(item.body, baseOff + item.leading)
+          out.push('</span>')
+          activePaint = outerPaint
+          paintMuteDepth = outerMute
+          leaveNode(item.kindId, k)
+          return
+        }
+        if (k === 'imagemap') {
+          const html = renderMap(baseOff + item.leading, baseOff + item.utf16Width - item.trailing, item.occurrenceId)
+          if (isOsu && imOpenings.length > 0) {
+            const tail = imEnterBlock()
+            out.push(html)
+            if (tail) out.push(tail)
+          } else {
+            out.push(html)
+          }
+          leaveNode(item.kindId, k)
+          return
+        }
+        const kid = item.kindId
+        const kf = kid < BUILTIN_KIND_COUNT ? BUILTIN_KIND_FLAGS[kid] : 0
+        if (k === 'list_item' && !isLyne) {
+          convertTrailingBreaksToSwallowed(0, false)
+        }
+        enterNode(kid, k)
+        const hasMedia = k === 'url' ? branchHasMedia(item.body, kinds) : false
+        const innerFallback = (k === 'url' || k === 'profile') &&
+          !(item.attrText && item.attrText.length > 1) &&
+          !(item.leading > 5 && source.reader.charCodeAt(baseOff + (k === 'url' ? 4 : 8)) === 61)
+          ? source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing) : undefined
+        const [o, cl] = openAndClose(k, item.occurrenceId, baseOff, item.leading, item.attrText, item.titleSubtree, hasMedia, innerFallback)
 
-      let blockTail = ''
-      let inlineDepth = -1
-      if (cutsOuterInline) {
-        blockTail = imEnterBlock()
-        if (isNonReopenInline) inlineDepth = imEnterInline(o, cl, false)
-      } else if (isReopenInline || isNonReopenInline) {
-        inlineDepth = imEnterInline(o, cl, isReopenInline)
-      }
-      const openIdx = out.length
-      if (o) out.push(o)
+        const cutsOuterInline = isOsu && imOpenings.length > 0 && ((kf & KF_OSU_CUT_BLOCK) !== 0 || (kid >= BUILTIN_KIND_COUNT && OSU_CUT_BLOCK_KINDS.has(k)))
+        const isReopenInline = isOsu && (kf & KF_OSU_REOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
+        const isNonReopenInline = isOsu && (kf & KF_OSU_NONREOPEN_INLINE) !== 0 && o.length > 0 && cl.length > 0
 
-      const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
-      const bodyStartIdx = out.length
-      if (!isLyne || k === 'pane') {
-        carry.open(kid < BUILTIN_KIND_COUNT
-          ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
-          : afterOpenBudget(k))
-      }
-      const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
-      if (suppressesAutolink) suppressAutolinkDepth++
-      const mutesPaint = activePaint !== null && k === 'color'
-      if (mutesPaint) paintMuteDepth++
-      const tracksInset = COMPOSITION_INSET_KINDS.has(k)
-      if (tracksInset) compositionAncestors.push(k)
-      if (k === 'composition') {
-        renderCompositionBody(baseOff, item.leading, (renderChild) => {
-          const visitChildren = (tree: ChunkHtmlTree, at: Utf16Offset): void => {
-            if (tree.kind === 'branch') {
-              for (const child of tree.children) {
-                visitChildren(child, at)
-                at += child.utf16Width
-              }
-            } else if (tree.kind === 'container') {
-              renderChild(kinds[tree.kindId], at, tree.utf16Width, tree.leading, () => visit(tree, at))
-            } else {
-              for (let i = 0; i < tree.rootCount; i++) {
-                const slot = tree.rootSlot(i)
-                renderChild(kinds[tree.kindId(slot)], at + tree.startDelta(slot), tree.width(slot), tree.leading(slot),
-                  () => renderChunk(tree, at, slot))
+        let blockTail = ''
+        let inlineDepth = -1
+        if (cutsOuterInline) {
+          blockTail = imEnterBlock()
+          if (isNonReopenInline) inlineDepth = imEnterInline(o, cl, false)
+        } else if (isReopenInline || isNonReopenInline) {
+          inlineDepth = imEnterInline(o, cl, isReopenInline)
+        }
+        const openIdx = out.length
+        if (o) out.push(o)
+
+        const trimInner = isOsu && (kf & KF_INNER_EDGE_TRIM) !== 0
+        const bodyStartIdx = out.length
+        if (!isLyne || k === 'pane') {
+          carry.open(kid < BUILTIN_KIND_COUNT
+            ? (BUILTIN_AFTER_OPEN[kid] === 255 ? Infinity : BUILTIN_AFTER_OPEN[kid])
+            : afterOpenBudget(k))
+        }
+        const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
+        if (suppressesAutolink) suppressAutolinkDepth++
+        const mutesPaint = activePaint !== null && k === 'color'
+        if (mutesPaint) paintMuteDepth++
+        const tracksInset = COMPOSITION_INSET_KINDS.has(k)
+        if (tracksInset) compositionAncestors.push(k)
+        if (k === 'composition') {
+          renderCompositionBody(baseOff, item.leading, (renderChild) => {
+            const visitChildren = (tree: ChunkHtmlTree, at: Utf16Offset): void => {
+              if (tree.kind === 'branch') {
+                for (const child of tree.children) {
+                  visitChildren(child, at)
+                  at += child.utf16Width
+                }
+              } else if (tree.kind === 'container') {
+                renderChild(kinds[tree.kindId], at, tree.utf16Width, tree.leading, () => visit(tree, at))
+              } else {
+                for (let i = 0; i < tree.rootCount; i++) {
+                  const slot = tree.rootSlot(i)
+                  renderChild(kinds[tree.kindId(slot)], at + tree.startDelta(slot), tree.width(slot), tree.leading(slot),
+                    () => renderChunk(tree, at, slot))
+                }
               }
             }
+            visitChildren(item.body, baseOff + item.leading)
+          })
+        } else {
+          visit(item.body, baseOff + item.leading)
+        }
+        if (tracksInset) compositionAncestors.pop()
+        if (mutesPaint) paintMuteDepth--
+        if (suppressesAutolink) suppressAutolinkDepth--
+        if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
+          if (trimInner) stripLeadingSwallowed(bodyStartIdx)
+          convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
+        } else if (trimInner) {
+          stripLeadingSwallowed(bodyStartIdx)
+        }
+
+        const listClosedByTitle = isOsu && k === 'list' && o.length > 0 && rewriteOsuListPreamble(openIdx, bodyStartIdx)
+
+        if (inlineDepth >= 0) {
+          if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
+        } else if (cl && !listClosedByTitle) {
+          out.push(cl)
+        }
+        if (blockTail) out.push(blockTail)
+        leaveNode(kid, k)
+      }
+
+      emitContainer()
+
+      if (containerCacheEligible) {
+        const mutatedBefore = minMutatedOutIdx < cStartIdx
+        minMutatedOutIdx = Math.min(cPrevMinMutated, minMutatedOutIdx)
+        if (
+          !mutatedBefore &&
+          imOpenings.length === 0 &&
+          suppressAutolinkDepth === 0 &&
+          youtubeEmbeds === cYtBefore &&
+          activeClaimedTags.size === 0 &&
+          compositionAncestors.length === 0 &&
+          activePaint === null
+        ) {
+          let trailingBreak = ''
+          if (out.length > cStartIdx) {
+            const last = out[out.length - 1]
+            if (last === '<br>' || (last.startsWith('<br ') && last.endsWith('>')) || last.startsWith('<div class="bb-empty-line"')) {
+              trailingBreak = out.pop()!
+            }
           }
-          visitChildren(item.body, baseOff + item.leading)
-        })
-      } else {
-        visit(item.body, baseOff + item.leading)
+          const html = out.length === cStartIdx
+            ? ''
+            : (out.length === cStartIdx + 1 ? out[cStartIdx] : out.slice(cStartIdx).join(''))
+          out.length = cStartIdx
+          if (html) out.push(html)
+          if (trailingBreak) out.push(trailingBreak)
+          setCachedChunkHtml(item, {
+            key: cStateKey,
+            html,
+            trailingBreak,
+            pureInline: imBlockCutCount === cImCutBefore,
+            eatOut: carry.budget,
+            crossedOut: carry.crossed,
+            lineOpenOut: carry.lineOpen,
+          })
+        }
       }
-      if (tracksInset) compositionAncestors.pop()
-      if (mutesPaint) paintMuteDepth--
-      if (suppressesAutolink) suppressAutolinkDepth--
-      if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
-        if (trimInner) stripLeadingSwallowed(bodyStartIdx)
-        convertTrailingBreaksToSwallowed(bodyStartIdx, trimInner)
-      } else if (trimInner) {
-        stripLeadingSwallowed(bodyStartIdx)
-      }
-
-      const listClosedByTitle = isOsu && k === 'list' && o.length > 0 && rewriteOsuListPreamble(openIdx, bodyStartIdx)
-
-      if (inlineDepth >= 0) {
-        if (imExitInline(inlineDepth, isReopenInline && !cutsOuterInline)) out.push(cl)
-      } else if (cl && !listClosedByTitle) {
-        out.push(cl)
-      }
-      if (blockTail) out.push(blockTail)
-      leaveNode(kid, k)
     } else {
       const win = options.windowRange
       let off = baseOff

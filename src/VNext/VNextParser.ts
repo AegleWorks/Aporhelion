@@ -1105,12 +1105,17 @@ export function acquireScratchCollector(source: string, existingKinds?: readonly
   return new VNextNativeCollector(source, existingKinds, estimatedNodes)
 }
 
+/** Drop oversized pooled collectors (> ~4.4 MB) / child stacks (> 256 KB) after giant parses. */
+const MAX_POOLED_COLLECTOR_CAP = 65_536
+const MAX_POOLED_CHILD_STACK_CAP = 65_536
+
 export function releaseScratchCollector(col: VNextNativeCollector): void {
   if (col === pooledCollector) {
     col.source = ''
     col.count = 0
     col.childrenCount = 0
     if (col.syntheticAttrs !== null) col.syntheticAttrs.clear()
+    if (col.capacity > MAX_POOLED_COLLECTOR_CAP) pooledCollector = null
     pooledCollectorInUse = false
   }
 }
@@ -1487,6 +1492,11 @@ const LAZY_TAGS: readonly [tagId: number, spec: number][] = [
   [VNEXT_TAG_YOUTUBE, 0],
 ]
 
+const MAX_POOLED_OSU_PAIRING_CAP = 131_072
+let pooledOsuNlBefore: Int32Array | null = null
+let pooledOsuConsumedClose: Uint8Array | null = null
+let pooledOsuScratchInUse = false
+
 /**
  * In-place SoA osu! pairing pass over `VNextTokenBuffer`.
  * Unsealed open/close tokens are marked with `VNEXT_TOK_FLAG_DEMOTED` — zero
@@ -1506,6 +1516,28 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
   const aux: OsuPairingAux = {}
   const hasBoxAttrs = buf.hasBoxAttrs
   let titleTags: Map<number, TitleTagBuckets> | null = null
+
+  const ownsScratch = !pooledOsuScratchInUse
+  let nlBefore: Int32Array
+  let consumedClose: Uint8Array
+  if (ownsScratch) {
+    pooledOsuScratchInUse = true
+    if (pooledOsuNlBefore === null || pooledOsuNlBefore.length < n + 1) {
+      pooledOsuNlBefore = new Int32Array(n + 1)
+    }
+    if (pooledOsuConsumedClose === null || pooledOsuConsumedClose.length < n) {
+      pooledOsuConsumedClose = new Uint8Array(n)
+    } else if (n > 0) {
+      pooledOsuConsumedClose.fill(0, 0, n)
+    }
+    nlBefore = pooledOsuNlBefore
+    consumedClose = pooledOsuConsumedClose
+  } else {
+    nlBefore = new Int32Array(n + 1)
+    consumedClose = new Uint8Array(n)
+  }
+
+  try {
 
   // Pass 1: Demote neverSeal (`center`, `colour`) and collect box-title block tags
   for (let i = 0; i < n; i++) {
@@ -1589,7 +1621,7 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
   const openersByTag: (number[] | undefined)[] = new Array(VNEXT_FIRST_DYNAMIC_TAG_ID)
   const closersByTag: (number[] | undefined)[] = new Array(VNEXT_FIRST_DYNAMIC_TAG_ID)
   const allByTag: (number[] | undefined)[] = new Array(VNEXT_FIRST_DYNAMIC_TAG_ID)
-  const nlBefore = new Int32Array(n + 1)
+  nlBefore[0] = 0
   let nl = 0
   for (let i = 0; i < n; i++) {
     const k = kinds[i]
@@ -1615,7 +1647,6 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
   }
 
   // Pass 4: Lazy families
-  const consumedClose = new Uint8Array(n)
   for (let li = 0; li < LAZY_TAGS.length; li++) {
     const [tid, spec] = LAZY_TAGS[li]
     const openers = openersByTag[tid]
@@ -1820,6 +1851,17 @@ export function applyVNextOsuPairing(buf: VNextTokenBuffer): OsuPairingAux {
   }
 
   return aux
+  } finally {
+    if (ownsScratch) {
+      if (pooledOsuNlBefore !== null && pooledOsuNlBefore.length > MAX_POOLED_OSU_PAIRING_CAP + 1) {
+        pooledOsuNlBefore = null
+      }
+      if (pooledOsuConsumedClose !== null && pooledOsuConsumedClose.length > MAX_POOLED_OSU_PAIRING_CAP) {
+        pooledOsuConsumedClose = null
+      }
+      pooledOsuScratchInUse = false
+    }
+  }
 }
 
 function sealVNextLazyWithTitle(
@@ -2839,7 +2881,12 @@ function parseVNextTokensQuasarFast(
       docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, writeIdx, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
     }
   }
-  if (ownsPooledChildStack) pooledChildStackInUse = false
+  if (ownsPooledChildStack) {
+    if (pooledChildStack !== null && pooledChildStack.length > MAX_POOLED_CHILD_STACK_CAP) {
+      pooledChildStack = null
+    }
+    pooledChildStackInUse = false
+  }
   return docRow
 }
 
@@ -3532,6 +3579,11 @@ export function parseVNextTokens(
       docRow = col.appendNodeFromStack(VNEXT_KIND_DOCUMENT, childStack, 0, writeIdx, 0, 0, -1, 0, 0, undefined, 0, hasAnyDollar)
     }
   }
-  if (ownsPooledChildStack) pooledChildStackInUse = false
+  if (ownsPooledChildStack) {
+    if (pooledChildStack !== null && pooledChildStack.length > MAX_POOLED_CHILD_STACK_CAP) {
+      pooledChildStack = null
+    }
+    pooledChildStackInUse = false
+  }
   return docRow
 }

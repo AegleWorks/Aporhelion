@@ -1,42 +1,10 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { TagRegistry, type TagHandlerContext } from '../Model/TagRegistry'
-import type { VNextVisualNode } from '../VNext/VNextVisualNode'
-import type { NodeKind, NodeMetadata } from '../Types/core'
+import { evaluateEffect, type EffectKind, type EffectParams, type StyledSegment } from '../Utils/EffectMath'
+import type { NodeMetadata } from '../Types/core'
 
-/**
- * The four effect tags (gradient, sinewave, grow, rainbow) serialize through
- * ONE evaluator — `evaluateEffect` in `Utils/EffectMath` — presented two ways
- * (toBBCode / toRenderNode). The same evaluator backs the HTML renderer's
- * preview and Text Studio's compiler, so this snapshot pins all three.
- *
- * `EffectSegments.snapshot.json` is byte-exact expected output: colors, sizes,
- * word/whitespace handling, globalOffset/documentLength, empty-text fallbacks.
- *
- * It was re-captured when the effect maths moved into the shared kernel. Three
- * behaviours changed deliberately and are pinned in their new form:
- *
- *  - Whitespace no longer consumes a step of a gradient, and no longer gets a
- *    `[color]` tag of its own. Colouring a space is invisible and costs 15
- *    characters of the 60 000-character budget.
- *  - `ease-in` / `ease-out` / `ease-in-out` are recognised. They used to fall
- *    through to `default: return t`, so a document asking for an eased
- *    gradient silently got a linear one.
- *  - Adjacent runs that resolve to the same style are merged, so a quantised
- *    or single-colour gradient emits one tag instead of one per character.
- *  - `unit: 'word'` measures by word as well as stepping by word. Measuring
- *    by character meant each word took the colour of its first letter, so a
- *    three-word gradient stopped 60% of the way to its end colour.
- *
- * `sinewave` is deliberately NOT expressed through the axis/waveform model:
- * its argument is the character index in radians, so its period is fixed in
- * characters rather than stretching with the text.
- *
- * The inputs here must stay in sync with the snapshot's cases by index.
- */
-
-const CASES: Array<{ kind: string; text: string; metadata: NodeMetadata }> = [
+const CASES: Array<{ kind: EffectKind; text: string; metadata: NodeMetadata }> = [
   { kind: 'gradient', text: 'Hola Mundo', metadata: { colors: ['#FF0000', '#00FF00', '#0000FF'], unit: 'character', easing: 'linear' } },
   { kind: 'gradient', text: 'uno dos tres', metadata: { colors: ['#112233', '#445566'], unit: 'word', easing: 'ease-in' } },
   { kind: 'gradient', text: 'abcdef', metadata: { colors: ['#FF66AB'], unit: 'character', easing: 'linear', globalOffset: 3, documentLength: 20 } },
@@ -53,31 +21,32 @@ const SNAPSHOT: SnapshotCase[] = JSON.parse(
   readFileSync(join(__dirname, 'EffectSegments.snapshot.json'), 'utf8'),
 )
 
-function effectNode(kind: string, text: string, metadata: NodeMetadata): VNextVisualNode {
-  const leaf = { kind: 'text', text, children: [] }
-  return { kind, metadata, children: [leaf] } as unknown as VNextVisualNode
+function segmentsToBBCode(segments: StyledSegment[]): string {
+  let out = ''
+  for (const s of segments) {
+    if (s.color !== undefined) out += `[color=${s.color}]${s.text}[/color]`
+    else if (s.size !== undefined) out += `[size=${s.size}]${s.text}[/size]`
+    else out += s.text
+  }
+  return out
 }
 
-describe('effect handlers match the pre-consolidation outputs exactly', () => {
-  const registry = new TagRegistry()
-
+describe('effect evaluator matches the pre-consolidation snapshot exactly', () => {
   CASES.forEach((c, i) => {
     it(`${c.kind} ${JSON.stringify(c.text)}`, () => {
       const expected = SNAPSHOT[i]
       expect(expected.kind).toBe(c.kind)
       expect(expected.text).toBe(c.text)
 
-      const node = effectNode(c.kind, c.text, c.metadata)
-      const def = registry.getByKind(c.kind as NodeKind)!
-      const ctx: TagHandlerContext = {
-        node,
-        source: '',
-        visitChildren: () => 'FALLBACK',
-        renderChild: () => ({ kind: 'text', text: '', children: [], props: {} }),
-      }
-
-      expect(def.toBBCode!(ctx)).toBe(expected.bb)
-      expect(JSON.parse(JSON.stringify(def.toRenderNode!(ctx)))).toEqual(expected.rn)
+      const { globalOffset, documentLength, ...rest } = c.metadata as Record<string, unknown>
+      const segments = c.text
+        ? evaluateEffect(c.text, c.kind, rest as EffectParams, {
+            globalOffset: globalOffset as number | undefined,
+            documentLength: documentLength as number | undefined,
+          })
+        : []
+      const bb = segments.length === 0 ? 'FALLBACK' : segmentsToBBCode(segments)
+      expect(bb).toBe(expected.bb)
     })
   })
 })

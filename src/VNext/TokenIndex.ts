@@ -652,10 +652,33 @@ function spliceTokenBranch(
     base += c.pageCount
   }
   if (nextNodes.length === 0) return new VNextTokenBranch(0, [])
-  if (nextNodes.length <= branchFactor && nextNodes.every((n) => n.kind === 'tbranch' && n.height === branch.height - 1)) {
-    return new VNextTokenBranch(branch.height, nextNodes)
+  const expectedHeight = branch.height - 1
+  let allUniform = true
+  for (let i = 0; i < nextNodes.length; i++) {
+    const n = nextNodes[i]
+    if (n.kind !== 'tbranch' || n.height !== expectedHeight) {
+      allUniform = false
+      break
+    }
   }
-  // Normalize only the affected level if heights diverged
+  if (allUniform) {
+    if (nextNodes.length <= branchFactor) {
+      return new VNextTokenBranch(branch.height, nextNodes)
+    }
+    // O(branchFactor) B-Tree split propagation without flattening all descendant leaves!
+    let level: VNextTokenBranch[] = nextNodes as VNextTokenBranch[]
+    let curHeight = branch.height
+    while (level.length > branchFactor) {
+      const grouped: VNextTokenBranch[] = []
+      for (let i = 0; i < level.length; i += branchFactor) {
+        grouped.push(new VNextTokenBranch(curHeight, level.slice(i, i + branchFactor)))
+      }
+      level = grouped
+      curHeight++
+    }
+    return level.length === 1 ? level[0] : new VNextTokenBranch(curHeight, level)
+  }
+  // Normalize only when heights diverged due to underflow
   const leaves: VNextTokenPage[] = []
   for (let i = 0; i < nextNodes.length; i++) collectTokenPages(nextNodes[i], leaves)
   return buildTokenBranch(leaves, branchFactor)

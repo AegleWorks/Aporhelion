@@ -1,47 +1,23 @@
 /**
- * Lines — what "the line the caret is on" means, derived from the tree.
+ * Lines — what "the line the caret is on" means, derived natively from
+ * Quasar vNext's `VNextSyntaxSnapshot` / `VNextNodeView`.
  *
  * At the root of a document the parser groups inline content into `paragraph`
  * nodes, so a line there is a node. Inside a container it is not: the body of
- * `[box]una\notra [b]x[/b][/box]` is `text, spacing, text, bold` — the tree is
- * faithful to the source, and BBCode has no syntax for a paragraph. A line is
- * a presentation concept, and this is where it is defined: a maximal run of
- * inline children of a line-bearing container, between two breaks (a newline,
- * an empty line, or a block child).
- *
- * Derived, not stored, on purpose — the Roslyn split: the syntax tree stays
- * the source's shape, and meaning built on top of it lives beside it. Growing
- * paragraphs inside every container would have changed the tree that the
- * incremental parser, the exporters and the osu! newline rules all read.
- *
- * Consumers: the HTML renderer wraps each line in an element carrying its id,
- * and the editor resolves a caret or a click to a line through the same
- * functions, so both sides agree on where one ends.
- *
- * ─── Identity ───────────────────────────────────────────────────────────
- *
- * A line is named after its first node: `line:<id of the first child>`. Node
- * ids are kept across edits (`preserveNodeIds`, red-tree reuse), so typing in
- * a line leaves its id — and the attribute the preview carries — unchanged,
- * which is what lets the DOM morpher skip it. A line whose first node goes
- * away is a different line, and resolving its old id answers null.
+ * `[box]una\notra [b]x[/b][/box]` is `text, spacing, text, bold`. A line is a
+ * maximal run of inline children of a line-bearing container, between two
+ * breaks (a newline, an empty line, or a block child).
  */
 
-import type { VNextVisualNode } from '../VNext/VNextVisualNode'
-import type { NodeId, NodeKind } from '../Types/core'
+import type { NodeKind } from '../Types/core'
 import { isBlockKind } from '../BBCode/tagKinds'
+import type { OccurrenceId } from '../VNext/contracts'
+import type { VNextDocumentRevision } from '../VNext/DocumentRevision'
+import { findVNextAncestorChain, findVNextNodeView, type VNextNodeView } from '../VNext/VNextCommands'
 
 /** Prefix of a line's id. Node ids never contain `:`. */
 export const LINE_ID_PREFIX = 'line:'
 
-/**
- * Containers whose children flow as text, and so have lines.
- *
- * Not the root (it has `paragraph` nodes), not `paragraph` or `heading` (each
- * is one line already), not containers of structure (`list` holds items,
- * `tables` rows, `columns` and `gallery` cells, `imagemap` hotspots), and not
- * raw ones (`code`).
- */
 const LINE_CONTAINERS: ReadonlySet<string> = new Set([
   'box', 'boxw', 'spoilerbox', 'notice', 'wnotice', 'quote', 'list_item',
   'center', 'left', 'right', 'align', 'scroll', 'container',
@@ -53,9 +29,9 @@ export function breaksLine(kind: string): boolean {
 }
 
 /** A line inside `container`: its children `[from, to)` and their span. */
-export interface TextLine {
+export interface VNextTextLine {
   readonly id: string
-  readonly container: VNextVisualNode
+  readonly container: VNextNodeView
   readonly from: number
   readonly to: number
   readonly start: number
@@ -67,23 +43,13 @@ export function hasLines(kind: string): boolean {
   return LINE_CONTAINERS.has(kind)
 }
 
-/**
- * Whether `node`'s content is split into lines: a container kind, or an inline
- * wrapper that holds a block.
- *
- * `[color=#fff]nota\n[box=A]…[/box]\nasasa[/color]` is a colour around a
- * whole section — the renderer's `<span>` holds the boxes, and the browser
- * lays it out as a run of pieces. Treated as inline, a caret on `asasa`
- * resolved to the colour itself, and its highlight outlined every piece: the
- * note, the box, the text, the next boxes. Holding a block, it is laid out as
- * a container, and a caret in it belongs to a line like in any box.
- */
-export function bearsLines(node: VNextVisualNode): boolean {
-  if (LINE_CONTAINERS.has(node.kind)) return true
-  if (isBlockKind(node.kind as NodeKind) || node.kind === 'document' || node.kind === 'paragraph') return false
-  const children = node.children
+/** Whether `node`'s content is split into lines: a container kind, or an inline wrapper holding a block. */
+export function vNextBearsLines(node: VNextNodeView): boolean {
+  if (LINE_CONTAINERS.has(node.kindName)) return true
+  if (isBlockKind(node.kindName as NodeKind) || node.kindName === 'document' || node.kindName === 'paragraph') return false
+  const children = node.children()
   for (let i = 0; i < children.length; i++) {
-    if (isBlockKind(children[i].kind as NodeKind)) return true
+    if (isBlockKind(children[i]!.kindName as NodeKind)) return true
   }
   return false
 }
@@ -92,39 +58,37 @@ export function isLineId(id: string): boolean {
   return id.startsWith(LINE_ID_PREFIX)
 }
 
-/** The line of `container` that begins at child `from` (which must not break a line). */
-function lineAt(container: VNextVisualNode, from: number, children?: readonly VNextVisualNode[]): TextLine {
-  const count = children?.length ?? container.childCount
+function vNextLineAt(container: VNextNodeView, from: number, children: readonly VNextNodeView[]): VNextTextLine {
   let to = from
-  while (to < count) {
-    const kid = children?.[to] ?? container.childAt(to)
-    if (!kid || breaksLine(kid.kind)) break
+  while (to < children.length) {
+    const kid = children[to]
+    if (!kid || breaksLine(kid.kindName)) break
     to++
   }
-  const first = children?.[from] ?? container.childAt(from)!
-  const last = children?.[to - 1] ?? container.childAt(to - 1)!
+  const first = children[from]!
+  const last = children[to - 1]!
   return {
-    id: LINE_ID_PREFIX + first.id,
+    id: LINE_ID_PREFIX + String(first.occurrenceId),
     container,
     from,
     to,
-    start: first.range.start,
-    end: last.range.end,
+    start: first.utf16Start,
+    end: last.utf16End,
   }
 }
 
 /** Every line of `container`, in order. Empty when it has no lines. */
-export function linesOf(container: VNextVisualNode): TextLine[] {
-  if (!bearsLines(container)) return []
-  const lines: TextLine[] = []
-  const children = container.children
+export function vNextLinesOf(container: VNextNodeView): VNextTextLine[] {
+  if (!vNextBearsLines(container)) return []
+  const lines: VNextTextLine[] = []
+  const children = container.children()
   let i = 0
   while (i < children.length) {
-    if (breaksLine(children[i].kind)) {
+    if (breaksLine(children[i]!.kindName)) {
       i++
       continue
     }
-    const line = lineAt(container, i, children)
+    const line = vNextLineAt(container, i, children)
     lines.push(line)
     i = line.to
   }
@@ -132,42 +96,48 @@ export function linesOf(container: VNextVisualNode): TextLine[] {
 }
 
 /**
- * The line `node` belongs to, or null when it is in none: at the root (where
- * the line is the `paragraph` node itself), inside a container without lines,
- * or a node that is itself a break or a block.
- *
- * Climbs through inline ancestors, so a text leaf inside `[b]` inside a box
- * belongs to the box's line that holds the `[b]`.
+ * The line at `offset` (or enclosing `target`) inside `rev`, or `null` when
+ * the position is not inside a line-bearing container.
  */
-export function lineOf(node: VNextVisualNode): TextLine | null {
-  let child: VNextVisualNode = node
-  let parent = node.parent
-  while (parent !== null && !bearsLines(parent)) {
-    if (breaksLine(parent.kind)) return null
-    child = parent
-    parent = parent.parent
+export function vNextLineOf(rev: VNextDocumentRevision, offset: number): VNextTextLine | null {
+  const probe = offset > 0 && offset === rev.source.utf16Length ? offset - 1 : offset
+  const chain = findVNextAncestorChain(rev.syntax, probe)
+  if (chain.length < 2) return null
+
+  let childIdx = chain.length - 1
+  let parentIdx = childIdx - 1
+  while (parentIdx >= 0 && !vNextBearsLines(chain[parentIdx]!)) {
+    if (breaksLine(chain[parentIdx]!.kindName)) return null
+    childIdx = parentIdx
+    parentIdx--
   }
-  if (parent === null || breaksLine(child.kind)) return null
-  let from = child.index ?? (child as unknown as { indexInParent?: number }).indexInParent ?? 0
-  while (from > 0) {
-    const prevChild = parent.childAt(from - 1)
-    if (!prevChild || breaksLine(prevChild.kind)) break
-    from--
-  }
-  return lineAt(parent, from)
+  if (parentIdx < 0) return null
+  const container = chain[parentIdx]!
+  const child = chain[childIdx]!
+  if (breaksLine(child.kindName)) return null
+
+  const kids = container.children()
+  let idx = kids.findIndex((k) => k.occurrenceId === child.occurrenceId)
+  if (idx < 0) return null
+  while (idx > 0 && !breaksLine(kids[idx - 1]!.kindName)) idx--
+  return vNextLineAt(container, idx, kids)
 }
 
-/**
- * The line a `line:` id names in `root`, or null when that id is not a line
- * id, its first node is gone, or that node no longer begins a line.
- */
-export function resolveLineId(root: VNextVisualNode, id: string): TextLine | null {
+/** Resolves a `line:<occurrenceId>` id against `rev`, or `null` if stale/invalid. */
+export function resolveVNextLineId(rev: VNextDocumentRevision, id: string): VNextTextLine | null {
   if (!isLineId(id)) return null
-  const first = root.findById(id.slice(LINE_ID_PREFIX.length) as NodeId)
-  const container = first?.parent
-  if (!first || !container || !bearsLines(container) || breaksLine(first.kind)) return null
-  const index = first.index
-  const children = container.children
-  if (index > 0 && !breaksLine(children[index - 1].kind)) return null
-  return lineAt(container, index, children)
+  const occNum = Number(id.slice(LINE_ID_PREFIX.length))
+  if (!Number.isInteger(occNum) || occNum < 0) return null
+  const first = findVNextNodeView(rev.syntax, occNum as OccurrenceId)
+  if (!first || breaksLine(first.kindName)) return null
+  const chain = findVNextAncestorChain(rev.syntax, first.utf16Start)
+  const firstIdx = chain.findIndex((n) => n.occurrenceId === first.occurrenceId)
+  if (firstIdx <= 0) return null
+  const container = chain[firstIdx - 1]!
+  if (!vNextBearsLines(container)) return null
+  const kids = container.children()
+  const idx = kids.findIndex((k) => k.occurrenceId === first.occurrenceId)
+  if (idx < 0) return null
+  if (idx > 0 && !breaksLine(kids[idx - 1]!.kindName)) return null
+  return vNextLineAt(container, idx, kids)
 }

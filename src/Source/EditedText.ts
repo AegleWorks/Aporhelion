@@ -152,19 +152,25 @@ function commonRopeEdge(left: RopeNode, right: RopeNode, limit: number, reverse:
     const length = Math.min(a.length - aOffset, b.length - bOffset, limit - matched)
     const aFrom = reverse ? a.to - aOffset - length : a.from + aOffset
     const bFrom = reverse ? b.to - bOffset - length : b.from + bOffset
-    if (!(aFrom === bFrom && a.buf === b.buf) &&
-        a.buf.text.slice(aFrom, aFrom + length) !== b.buf.text.slice(bFrom, bFrom + length)) {
-      if (equalityOnly) return matched
-      let lo = 0
-      let hi = length
-      while (hi - lo > 1) {
-        const mid = lo + Math.floor((hi - lo) / 2)
-        const start = reverse ? length - mid : lo
-        const end = start + mid - lo
-        if (a.buf.text.slice(aFrom + start, aFrom + end) === b.buf.text.slice(bFrom + start, bFrom + end)) lo = mid
-        else hi = mid
+    if (!(aFrom === bFrom && a.buf === b.buf)) {
+      // Zero-allocation charCodeAt scan avoids substring slicing on both matches and mismatches.
+      const aText = a.buf.text
+      const bText = b.buf.text
+      if (reverse) {
+        const aEnd = aFrom + length - 1
+        const bEnd = bFrom + length - 1
+        for (let k = 0; k < length; k++) {
+          if (aText.charCodeAt(aEnd - k) !== bText.charCodeAt(bEnd - k)) {
+            return equalityOnly ? matched : matched + k
+          }
+        }
+      } else {
+        for (let k = 0; k < length; k++) {
+          if (aText.charCodeAt(aFrom + k) !== bText.charCodeAt(bFrom + k)) {
+            return equalityOnly ? matched : matched + k
+          }
+        }
       }
-      return matched + lo
     }
     matched += length
     aOffset += length
@@ -275,13 +281,45 @@ function buildLeafNodes(pieces: readonly Piece[]): RopeNode[] {
   return nodes
 }
 
+function coalesceSiblingNodes(children: readonly RopeNode[]): RopeNode[] {
+  const out: RopeNode[] = []
+  for (let i = 0; i < children.length; i++) {
+    const cur = children[i]
+    if (out.length > 0) {
+      const prev = out[out.length - 1]
+      if (prev.isLeaf && cur.isLeaf && prev.pieces.length + cur.pieces.length <= LEAF_MAX) {
+        const mergedPieces: Piece[] = []
+        for (let p = 0; p < prev.pieces.length; p++) mergedPieces.push(prev.pieces[p])
+        for (let p = 0; p < cur.pieces.length; p++) appendPieceList(mergedPieces, cur.pieces[p])
+        out[out.length - 1] = makeLeaf(mergedPieces)
+        continue
+      }
+      if (!prev.isLeaf && !cur.isLeaf && prev.height === cur.height && prev.children.length + cur.children.length <= BRANCH_MAX) {
+        out[out.length - 1] = makeBranch(prev.height, prev.children.concat(cur.children))
+        continue
+      }
+    }
+    out.push(cur)
+  }
+  return out
+}
+
 function buildBranchNodes(height: number, children: readonly RopeNode[]): RopeNode[] {
-  if (children.length <= BRANCH_MAX) return [makeBranch(height, children)]
+  const compacted = children.length > 1 ? coalesceSiblingNodes(children) : children
+  if (compacted.length <= BRANCH_MAX) return [makeBranch(height, compacted)]
   const nodes: RopeNode[] = []
-  for (let i = 0; i < children.length; i += BRANCH_MAX) {
-    nodes.push(makeBranch(height, children.slice(i, Math.min(i + BRANCH_MAX, children.length))))
+  for (let i = 0; i < compacted.length; i += BRANCH_MAX) {
+    nodes.push(makeBranch(height, compacted.slice(i, Math.min(i + BRANCH_MAX, compacted.length))))
   }
   return nodes
+}
+
+function collapseSingleChildRoot(node: RopeNode): RopeNode {
+  let cur = node
+  while (!cur.isLeaf && cur.children.length === 1) {
+    cur = cur.children[0]
+  }
+  return cur
 }
 
 function wrapHeight(nodes: RopeNode[], height: number): RopeNode {
@@ -291,7 +329,7 @@ function wrapHeight(nodes: RopeNode[], height: number): RopeNode {
     h++
     cur = buildBranchNodes(h, cur)
   }
-  return cur[0]
+  return collapseSingleChildRoot(cur[0])
 }
 
 /** Persistent concat of two balanced RopeNodes of arbitrary heights in O(|h1 - h2|). */
@@ -818,13 +856,50 @@ export class EditedText {
   }
 
   indexOf(character: string, from = 0): number {
-    if (character.length !== 1) return this.toString().indexOf(character, from)
-    if (this.root === null || this.length === 0) return -1
+    const needleLen = character.length
     const start = from < 0 ? 0 : from
-    if (start >= this.length) return -1
+    if (needleLen === 0) return start > this.length ? this.length : start
+    if (this.root === null || this.length === 0 || needleLen > this.length || start > this.length - needleLen) return -1
     if (this.flat !== undefined) return this.flat.indexOf(character, start)
 
-    const search = (node: RopeNode, nodeStart: number): number => {
+    if (needleLen === 1) {
+      const search = (node: RopeNode, nodeStart: number): number => {
+        if (node.isLeaf) {
+          let pos = nodeStart
+          const pieces = node.pieces
+          for (let i = 0; i < pieces.length; i++) {
+            const p = pieces[i]
+            const end = pos + p.length
+            if (end > start) {
+              const localFrom = p.from + (start > pos ? start - pos : 0)
+              const hit = p.buf.text.indexOf(character, localFrom)
+              if (hit !== -1 && hit < p.to) return pos + (hit - p.from)
+            }
+            pos = end
+          }
+          return -1
+        }
+        let pos = nodeStart
+        const kids = node.children
+        for (let i = 0; i < kids.length; i++) {
+          const c = kids[i]
+          const end = pos + c.length
+          if (end > start) {
+            const hit = search(c, pos)
+            if (hit !== -1) return hit
+          }
+          pos = end
+        }
+        return -1
+      }
+      return search(this.root, 0)
+    }
+
+    // Streaming multi-char search across pieces with an O(needleLen) seam buffer (zero rope flattening!).
+    const overlap = needleLen - 1
+    let carry = ''
+    let carryStart = 0
+    const searchMulti = (node: RopeNode, nodeStart: number): number => {
       if (node.isLeaf) {
         let pos = nodeStart
         const pieces = node.pieces
@@ -832,9 +907,34 @@ export class EditedText {
           const p = pieces[i]
           const end = pos + p.length
           if (end > start) {
-            const localFrom = p.from + (start > pos ? start - pos : 0)
-            const hit = p.buf.text.indexOf(character, localFrom)
-            if (hit !== -1 && hit < p.to) return pos + (hit - p.from)
+            const skip = start > pos ? start - pos : 0
+            const localFrom = p.from + skip
+            const segStart = pos + skip
+            const segLen = p.to - localFrom
+            if (carry.length > 0) {
+              const headLen = segLen < overlap ? segLen : overlap
+              const seam = carry + p.buf.text.slice(localFrom, localFrom + headLen)
+              const seamHit = seam.indexOf(character)
+              if (seamHit !== -1) return carryStart + seamHit
+            }
+            if (segLen >= needleLen) {
+              const hit = p.buf.text.indexOf(character, localFrom)
+              if (hit !== -1 && hit + needleLen <= p.to) return pos + (hit - p.from)
+            }
+            if (segLen >= overlap) {
+              carry = p.buf.text.slice(p.to - overlap, p.to)
+              carryStart = end - overlap
+            } else {
+              const combined = carry + p.buf.text.slice(localFrom, p.to)
+              if (combined.length > overlap) {
+                const drop = combined.length - overlap
+                carry = combined.slice(drop)
+                carryStart = (carry.length > 0 ? carryStart : segStart) + drop
+              } else {
+                if (carry.length === 0) carryStart = segStart
+                carry = combined
+              }
+            }
           }
           pos = end
         }
@@ -846,34 +946,98 @@ export class EditedText {
         const c = kids[i]
         const end = pos + c.length
         if (end > start) {
-          const hit = search(c, pos)
+          const hit = searchMulti(c, pos)
           if (hit !== -1) return hit
         }
         pos = end
       }
       return -1
     }
-    return search(this.root, 0)
+    return searchMulti(this.root, 0)
   }
 
   lastIndexOf(character: string, from = this.length - 1): number {
-    if (character.length !== 1) return this.toString().lastIndexOf(character, from)
-    if (this.root === null || this.length === 0) return -1
-    const clamped = from < 0 ? -1 : from >= this.length ? this.length - 1 : from
-    if (clamped < 0) return -1
+    const needleLen = character.length
+    if (needleLen === 0) return from < 0 ? 0 : from > this.length ? this.length : from
+    if (this.root === null || this.length === 0 || needleLen > this.length) return -1
+    if (needleLen === 1) {
+      const clamped = from < 0 ? -1 : from >= this.length ? this.length - 1 : from
+      if (clamped < 0) return -1
+      if (this.flat !== undefined) return this.flat.lastIndexOf(character, clamped)
+
+      const search = (node: RopeNode, nodeStart: number): number => {
+        if (node.isLeaf) {
+          const pieces = node.pieces
+          let end = nodeStart + node.length
+          for (let i = pieces.length - 1; i >= 0; i--) {
+            const p = pieces[i]
+            const start = end - p.length
+            if (clamped >= start) {
+              const localMax = Math.min(p.to - 1, p.from + (clamped - start))
+              const hit = p.buf.text.lastIndexOf(character, localMax)
+              if (hit >= p.from) return start + (hit - p.from)
+            }
+            end = start
+          }
+          return -1
+        }
+        const kids = node.children
+        let end = nodeStart + node.length
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const c = kids[i]
+          const start = end - c.length
+          if (clamped >= start) {
+            const hit = search(c, start)
+            if (hit !== -1) return hit
+          }
+          end = start
+        }
+        return -1
+      }
+      return search(this.root, 0)
+    }
+
+    const maxStart = this.length - needleLen
+    const clamped = from < 0 ? 0 : from > maxStart ? maxStart : from
     if (this.flat !== undefined) return this.flat.lastIndexOf(character, clamped)
 
-    const search = (node: RopeNode, nodeStart: number): number => {
+    // Streaming reverse multi-char search across pieces with an O(needleLen) seam buffer (zero flattening!).
+    const overlap = needleLen - 1
+    const maxEndExclusive = clamped + needleLen
+    let rightCarry = ''
+    const searchMultiReverse = (node: RopeNode, nodeStart: number): number => {
       if (node.isLeaf) {
         const pieces = node.pieces
         let end = nodeStart + node.length
         for (let i = pieces.length - 1; i >= 0; i--) {
           const p = pieces[i]
           const start = end - p.length
-          if (clamped >= start) {
-            const localMax = Math.min(p.to - 1, p.from + (clamped - start))
-            const hit = p.buf.text.lastIndexOf(character, localMax)
-            if (hit >= p.from) return start + (hit - p.from)
+          if (start < maxEndExclusive) {
+            const effEnd = end < maxEndExclusive ? end : maxEndExclusive
+            const effLen = effEnd - start
+            const localEnd = p.from + effLen
+            if (rightCarry.length > 0 && effEnd === end) {
+              const tailLen = effLen < overlap ? effLen : overlap
+              const seamStart = effEnd - tailLen
+              const seam = p.buf.text.slice(localEnd - tailLen, localEnd) + rightCarry
+              const seamMax = Math.min(seam.length - needleLen, clamped - seamStart)
+              if (seamMax >= 0) {
+                const seamHit = seam.lastIndexOf(character, seamMax)
+                if (seamHit !== -1) return seamStart + seamHit
+              }
+            }
+            if (effLen >= needleLen) {
+              const maxLocalStart = p.from + Math.min(effLen - needleLen, clamped - start)
+              if (maxLocalStart >= p.from) {
+                const hit = p.buf.text.lastIndexOf(character, maxLocalStart)
+                if (hit >= p.from) return start + (hit - p.from)
+              }
+            }
+            if (effLen >= overlap) {
+              rightCarry = p.buf.text.slice(p.from, p.from + overlap)
+            } else {
+              rightCarry = (p.buf.text.slice(p.from, localEnd) + rightCarry).slice(0, overlap)
+            }
           }
           end = start
         }
@@ -884,15 +1048,15 @@ export class EditedText {
       for (let i = kids.length - 1; i >= 0; i--) {
         const c = kids[i]
         const start = end - c.length
-        if (clamped >= start) {
-          const hit = search(c, start)
+        if (start < maxEndExclusive) {
+          const hit = searchMultiReverse(c, start)
           if (hit !== -1) return hit
         }
         end = start
       }
       return -1
     }
-    return search(this.root, 0)
+    return searchMultiReverse(this.root, 0)
   }
 
   /**

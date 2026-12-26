@@ -1,7 +1,18 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { AnchorSet, diffText, mapOffset, type Stickiness, type TextEdit } from '../Anchors/AnchorSet'
+import {
+  VNextAnchorSet as AnchorSet,
+  diffUtf16Text as diffText,
+  mapVNextOffset as mapOffset,
+  type VNextStickiness as Stickiness,
+} from '../VNext/VNextAnchors'
+
+interface TextEdit {
+  start: number
+  end: number
+  text: string
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0
@@ -14,18 +25,18 @@ function mulberry32(seed: number): () => number {
 }
 
 describe('mapOffset', () => {
-  const insert = (at: number, text: string): TextEdit => ({ start: at, end: at, text })
+  const insert = (at: number, insertedText: string) => ({ start: at, end: at, insertedText })
   it('leaves offsets before the edit alone and shifts the ones after it', () => {
     expect(mapOffset(2, insert(5, 'abc'), 1)).toBe(2)
     expect(mapOffset(9, insert(5, 'abc'), 1)).toBe(12)
-    expect(mapOffset(9, { start: 3, end: 6, text: '' }, 1)).toBe(6)
+    expect(mapOffset(9, { start: 3, end: 6, insertedText: '' }, 1)).toBe(6)
   })
   it('puts an offset at an insertion point before or after it, as asked', () => {
     expect(mapOffset(5, insert(5, 'abc'), -1)).toBe(5)
     expect(mapOffset(5, insert(5, 'abc'), 1)).toBe(8)
   })
   it('keeps the edges of a replaced range unambiguous', () => {
-    const edit = { start: 3, end: 6, text: 'XY' }
+    const edit = { start: 3, end: 6, insertedText: 'XY' }
     expect(mapOffset(3, edit, 1)).toBe(3)
     expect(mapOffset(6, edit, -1)).toBe(5)
     expect(mapOffset(4, edit, -1)).toBe(3)
@@ -164,14 +175,14 @@ describe('AnchorSet — properties under random edits', () => {
         const edit = { start, end, text: randomText(rand, Math.floor(rand() * 4)) }
         const next = exact.text.slice(0, start) + edit.text + exact.text.slice(end)
         const found = diffText(exact.text, next)
-        if (found) expect(exact.text.slice(0, found.start) + found.text + exact.text.slice(found.end)).toBe(next)
+        if (found) expect(exact.text.slice(0, found.start) + found.insertedText + exact.text.slice(found.end)).toBe(next)
         exact.applyChange(edit)
         diffed.updateText(next)
         expect(diffed.text).toBe(exact.text)
         // The diff may place an ambiguous edit elsewhere in a run of equal
         // characters (the plan's known limit); anchors clear of both agree.
         const lo = Math.min(start, found?.start ?? start) - 1
-        const hi = Math.max(start + edit.text.length, (found?.start ?? start) + (found?.text.length ?? 0)) + 1
+        const hi = Math.max(start + edit.text.length, (found?.start ?? start) + (found?.insertedText.length ?? 0)) + 1
         for (const a of exact.all()) {
           const b = diffed.get(a.id)!
           if (a.end < lo || a.start > hi) { expect([b.start, b.end]).toEqual([a.start, a.end]); compared++ }

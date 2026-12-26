@@ -521,7 +521,8 @@ export function rebaseUtf16Edits(
     // Reject if the intervening region touched the edit's span
     const touches =
       edit.start === edit.end
-        ? edit.start > region.oldStart && edit.start < region.oldEnd
+        ? (edit.start > region.oldStart && edit.start < region.oldEnd) ||
+          (region.oldStart === region.oldEnd && edit.start === region.oldStart)
         : edit.start < region.oldEnd && edit.end > region.oldStart
     if (touches) return null
 
@@ -530,6 +531,15 @@ export function rebaseUtf16Edits(
     out.push({ start, end, insertedText: edit.insertedText })
   }
   return out
+}
+
+/** Convenience wrapper: rebases `edits` from `from` directly to `to`. */
+export function rebaseUtf16EditsBetween(
+  edits: readonly Utf16Edit[],
+  from: SourceReader,
+  to: SourceReader,
+): Utf16Edit[] | null {
+  return rebaseUtf16Edits(edits, changedUtf16Region(from, to))
 }
 
 // ─── Plan Construction & Revision Application ────────────────────────────────

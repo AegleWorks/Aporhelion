@@ -76,7 +76,7 @@ describe.each(['osu', 'quasar'] as const)('bounded prose transaction (%s)', pair
     ['tag', '[b]Hello[/b]', 1, 1, 'i'],
     ['dollar/export summary', 'Price $9', 6, 1, 'q'],
     ['list whitespace', '[list]   [*]hi[/list]', 7, 1, 'x'],
-    ['raw', '[code]Hello[/code]', 7, 1, 'x'],
+    ['raw bracket', '[code]Hello[/code]', 7, 1, '['],
     ['full deletion', '[i]x[/i]', 3, 1, ''],
     ['bare link scheme', '[url]htxp://host[/url]', 7, 1, 't'],
     ['bracket seam', '[ abc]', 1, 1, ''],
@@ -86,9 +86,9 @@ describe.each(['osu', 'quasar'] as const)('bounded prose transaction (%s)', pair
     const src = head + '\n[b]Later[/b]'
     check(src, [edit(start, width, replacement), edit(src.indexOf('Later'), 1, 'M')], 'full-document', pairing)
   })
-  it('uses a bounded fallback for 17 edits and refuses overlaps without a commit', () => {
-    const s = 'abc '.repeat(17)
-    check(s, Array.from({ length: 17 }, (_, i) => edit(i * 4, 1, 'Z')), 'full-document', pairing)
+  it('uses a bounded fallback above 128 edits and refuses overlaps without a commit', () => {
+    const s = 'abc '.repeat(129)
+    check(s, Array.from({ length: 129 }, (_, i) => edit(i * 4, 1, 'Z')), 'full-document', pairing)
     const b = VNextSyntaxBackend.open(s, config(pairing))
     const before = b.store.current
     expect(b.applyEdits([edit(2, 3, 'Hi'), edit(4, 2, 'No')]).ok).toBe(false)

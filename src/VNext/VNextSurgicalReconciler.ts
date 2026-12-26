@@ -335,6 +335,43 @@ function splitVNextLeafEdit(
   }))
 }
 
+/** O(1) structural DOM emptiness check — avoids serializing the entire container via `innerHTML`. */
+function isContainerEmptyDom(container: HTMLElement): boolean {
+  let soleElement: Element | null = null
+  for (let child = container.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3) {
+      const text = (child.nodeValue ?? '').replace(ZWSP_RE, '')
+      if (text.trim() !== '') return false
+      continue
+    }
+    if (child.nodeType === 1) {
+      if (soleElement !== null) return false
+      soleElement = child as Element
+      continue
+    }
+    return false
+  }
+  if (soleElement === null) return true
+  if (soleElement.tagName === 'BR' && soleElement.attributes.length === 0) return true
+  if (soleElement.tagName === 'P' && soleElement.attributes.length === 0) {
+    let innerSole: Element | null = null
+    for (let c = soleElement.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if ((c.nodeValue ?? '').replace(ZWSP_RE, '').trim() !== '') return false
+        continue
+      }
+      if (c.nodeType === 1) {
+        if (innerSole !== null) return false
+        innerSole = c as Element
+        continue
+      }
+      return false
+    }
+    return innerSole !== null && innerSole.tagName === 'BR' && innerSole.attributes.length === 0
+  }
+  return false
+}
+
 // ─── Main Cursor-Native Reconciler ───────────────────────────────────────────
 
 /**
@@ -346,23 +383,21 @@ export function reconcileVNextDomToEditPlan(
   container: HTMLElement,
   options: VNextReconcileOptions = {},
 ): VNextReconcileResult {
-  const source = rev.source.slice(0, rev.source.utf16Length)
+  let cachedSource: string | null = typeof rev.source.reader === 'string' ? rev.source.reader : null
+  const getFullSource = (): string => {
+    if (cachedSource === null) cachedSource = rev.source.slice(0, rev.source.utf16Length)
+    return cachedSource
+  }
   const counts = { textLeaves: 0, lineRuns: 0, filledLines: 0, reserialized: 0, deletions: 0 }
 
-  const rawHtml = normalizedInnerHtml(container)
-  const visibleText = (container.innerText ?? container.textContent ?? '')
-    .replace(ZWSP_RE, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\n$/, '')
-
-  // Empty container -> delete all if source was non-empty
-  if (!rawHtml.trim() || rawHtml.trim() === '<br>' || rawHtml.trim() === '<p><br></p>') {
-    if (source === '') {
+  // Empty container -> delete all if source was non-empty (O(1) DOM check, zero innerHTML/innerText)
+  if (isContainerEmptyDom(container)) {
+    if (rev.source.utf16Length === 0) {
       const plan = createEditPlan(rev, [], { label: 'Reconcile canvas', origin: 'canvas' })
       return { plan, edits: [], hasChanges: false, resultingSource: '', route: 'unchanged', counts }
     }
     counts.deletions = 1
-    const plan = createEditPlan(rev, [{ start: 0, end: source.length, insertedText: '' }], {
+    const plan = createEditPlan(rev, [{ start: 0, end: rev.source.utf16Length, insertedText: '' }], {
       label: 'Clear canvas',
       origin: 'canvas',
     })
@@ -379,7 +414,7 @@ export function reconcileVNextDomToEditPlan(
   // Fast path: single-chain inline/effect wrapper document (e.g. `[b][gradient=...]hello[/gradient][/b]`)
   if (!options.dirty) {
     let innermostStart = 0
-    let innermostEnd = source.length
+    let innermostEnd = rev.source.utf16Length
     let hasWrapper = false
     let nonTextSiblings = 0
     walkPreorder(rev.syntax, (n) => {
@@ -395,10 +430,15 @@ export function reconcileVNextDomToEditPlan(
     })
 
     if (hasWrapper && nonTextSiblings === 0 && innermostEnd >= innermostStart) {
-      const prevInner = source.slice(innermostStart, innermostEnd)
+      // Read `innerText` ONLY when this rare single-wrapper fast path actually matches.
+      const visibleText = (container.innerText ?? container.textContent ?? '')
+        .replace(ZWSP_RE, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n$/, '')
+      const prevInner = rev.source.slice(innermostStart, innermostEnd)
       if (prevInner === visibleText) {
         const plan = createEditPlan(rev, [], { label: 'Reconcile canvas', origin: 'canvas' })
-        return { plan, edits: [], hasChanges: false, resultingSource: source, route: 'unchanged', counts }
+        return { plan, edits: [], hasChanges: false, resultingSource: getFullSource(), route: 'unchanged', counts }
       }
       counts.textLeaves = 1
       const delta = computeUtf16Delta(prevInner, visibleText).map((d) => ({
@@ -411,19 +451,15 @@ export function reconcileVNextDomToEditPlan(
         plan,
         edits: plan.edits,
         hasChanges: plan.edits.length > 0,
-        resultingSource: applyUtf16EditsToString(source, plan.edits),
+        resultingSource: applyUtf16EditsToString(getFullSource(), plan.edits),
         route: plan.edits.length > 0 ? 'surgical' : 'unchanged',
         counts,
       }
     }
   }
 
-  // Pair top-level DOM elements with their VNextNodeViews via OccurrenceId
-  const rootView = getVNextRootView(rev.syntax)
-  const expectedTopLevel = rootView.children()
-  const domElements = Array.from(container.children) as HTMLElement[]
-
   const fullFallback = (reason: VNextReconcileFullReason): VNextReconcileResult => {
+    const source = getFullSource()
     const serialized = serializeDomToBBCode(container).replace(/\n$/, '')
     const delta = computeUtf16Delta(source, serialized)
     if (delta.length > 0) counts.reserialized++
@@ -439,35 +475,56 @@ export function reconcileVNextDomToEditPlan(
     }
   }
 
-  if (expectedTopLevel.length === 0 || domElements.length === 0) {
+  const domElements = container.children
+  if (domElements.length === 0 || rev.syntax.root.body.nodeCount === 0) {
     return fullFallback('no-baseline')
   }
 
-  const seenOccIds = new Set<OccurrenceId>()
-  const paired: { el: HTMLElement; node: VNextNodeView }[] = []
-
-  for (const el of domElements) {
-    const occId = readElementOccurrenceId(el)
-    if (occId === null) {
-      return fullFallback('unpaired-top-level')
-    }
-    if (seenOccIds.has(occId)) {
-      return fullFallback('duplicate-ids')
-    }
-    seenOccIds.add(occId)
-    const node = findVNextNodeView(rev.syntax, occId)
-    if (!node) {
-      return fullFallback('unpaired-top-level')
-    }
-    paired.push({ el, node })
-  }
-
   const dirtySet = options.dirty ? new Set<Node>(options.dirty) : null
+  const paired: { el: HTMLElement; node: VNextNodeView }[] = []
   const rawEdits: Utf16Edit[] = []
-  let usedElementRoute = false
 
-  // 1. Deleted top-level blocks (present in expectedTopLevel, absent from DOM)
-  if (!dirtySet) {
+  if (dirtySet) {
+    // O(D log N) dirty-scoped fast path: pair ONLY the mutated direct children without
+    // materializing `rootView.children()` or walking clean blocks across the whole document.
+    const seenDirtyOccIds = new Set<OccurrenceId>()
+    for (const candidate of dirtySet) {
+      if (candidate.nodeType !== 1) return fullFallback('unpaired-top-level')
+      const el = candidate as HTMLElement
+      if (el.parentElement !== container) continue
+      const occId = readElementOccurrenceId(el)
+      if (occId === null) return fullFallback('unpaired-top-level')
+      if (seenDirtyOccIds.has(occId)) return fullFallback('duplicate-ids')
+      seenDirtyOccIds.add(occId)
+      const node = findVNextNodeView(rev.syntax, occId)
+      if (!node) return fullFallback('unpaired-top-level')
+      paired.push({ el, node })
+    }
+  } else {
+    const rootView = getVNextRootView(rev.syntax)
+    const expectedTopLevel = rootView.children()
+    if (expectedTopLevel.length === 0) {
+      return fullFallback('no-baseline')
+    }
+    const seenOccIds = new Set<OccurrenceId>()
+    for (let i = 0; i < domElements.length; i++) {
+      const el = domElements[i] as HTMLElement
+      const occId = readElementOccurrenceId(el)
+      if (occId === null) {
+        return fullFallback('unpaired-top-level')
+      }
+      if (seenOccIds.has(occId)) {
+        return fullFallback('duplicate-ids')
+      }
+      seenOccIds.add(occId)
+      const node = findVNextNodeView(rev.syntax, occId)
+      if (!node) {
+        return fullFallback('unpaired-top-level')
+      }
+      paired.push({ el, node })
+    }
+
+    // 1. Deleted top-level blocks (present in expectedTopLevel, absent from DOM)
     for (const expected of expectedTopLevel) {
       if (expected.occurrenceId === rev.syntax.root.occurrenceId) continue
       if (!seenOccIds.has(expected.occurrenceId)) {
@@ -477,10 +534,10 @@ export function reconcileVNextDomToEditPlan(
     }
   }
 
+  let usedElementRoute = false
+
   // 2. Inspect dirty (or all) paired blocks
   for (const { el, node } of paired) {
-    if (dirtySet && !dirtySet.has(el)) continue
-
     // Revealed swallowed newline edited by user
     const revealedSide = el.getAttribute(VNEXT_REVEALED_LINE_ATTR)
     if (revealedSide === 'start' || revealedSide === 'end') {
@@ -518,7 +575,7 @@ export function reconcileVNextDomToEditPlan(
 
     // Fallback to element-level re-serialization for ONLY this dirty block
     const blockBbcode = serializeDomToBBCode(el).replace(/\n+$/, '')
-    const origSlice = source.slice(node.utf16Start, node.utf16End)
+    const origSlice = rev.source.slice(node.utf16Start, node.utf16End)
     if (blockBbcode !== origSlice) {
       usedElementRoute = true
       counts.reserialized++
@@ -534,7 +591,7 @@ export function reconcileVNextDomToEditPlan(
     plan,
     edits: plan.edits,
     hasChanges: plan.edits.length > 0,
-    resultingSource: applyUtf16EditsToString(source, plan.edits),
+    resultingSource: plan.edits.length === 0 ? getFullSource() : applyUtf16EditsToString(getFullSource(), plan.edits),
     route,
     counts,
   }

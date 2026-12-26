@@ -15,7 +15,6 @@
  * mismo sitio.
  */
 
-import type { VNextVisualNode } from '../VNext/VNextVisualNode'
 import type { TokenResolverFn } from '../Tokens'
 
 /** #rgb / #rgba / #rrggbb / #rrggbbaa, una palabra clave CSS, o rgb()/hsl(). */
@@ -29,40 +28,6 @@ const CSS_SIZE_RE = /^\d{1,4}(?:\.\d{1,2})?$/
 const CSS_FONT_RE = /^[A-Za-z0-9 ,_-]{1,120}$/
 
 const BARE_HEX_RE = /^[0-9a-f]{3,8}$/i
-
-/**
- * El valor del atributo de un nodo.
- *
- * Los atributos BBCode vienen como `=VALOR` (`=#61afef`, `="Autor"`,
- * `=https://osu.ppy.sh`): se quita el `=` y las comillas envolventes. Una
- * etiqueta sin atributo —el contenido de un `[img]`, por ejemplo— devuelve su
- * texto tal cual.
- *
- * Con `key`, gana lo que haya en `metadata`: es lo que escribe el Inspector al
- * editar una propiedad, y tiene que pesar más que el texto original del
- * documento, que todavía no se ha reescrito.
- */
-export function nodeAttrValue(node: VNextVisualNode, key?: string): string {
-  if (key) {
-    const meta = node.metadata?.[key]
-    if (typeof meta === 'string' && meta) return meta
-  }
-
-  const text = node.text || ''
-  if (!text) return ''
-
-  const eqIdx = text.indexOf('=')
-  if (eqIdx < 0) return text
-
-  let value = text.slice(eqIdx + 1)
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1)
-  }
-  return value
-}
 
 /**
  * Un color que se puede meter en un `style`, o `null`.
@@ -185,36 +150,6 @@ export function sanitizeFontSize(raw: string, resolver?: TokenResolverFn): strin
     }
   }
   return CSS_SIZE_RE.test(v) ? v : null
-}
-
-/**
- * El mayor tamaño de letra dentro de `node`, relativo al suyo.
- *
- * Un degradado se pinta con `background-clip: text`, así que su caja de fondo
- * sólo mide lo que mide SU tipografía. Un `[size=200]` dentro de él dibuja
- * glifos del doble de alto, y lo que cae fuera de la caja de fondo se imprime
- * transparente: el texto aparecía cortado por arriba y por abajo. Quien pinta
- * el degradado usa este factor para agrandar la caja.
- *
- * Los tamaños anidados se multiplican, como en CSS: `[size=150][size=150]`
- * pinta al 225 %. Se corta en 4 (el 400 % que admite Lyne) para que un
- * `[size=9999]` no genere un padding absurdo antes de que el renderizador lo
- * tope.
- */
-export function maxFontSizeScale(node: VNextVisualNode, resolver?: TokenResolverFn): number {
-  let max = 1
-  const visit = (current: VNextVisualNode, inherited: number) => {
-    let scale = inherited
-    if (current.kind === 'font_size') {
-      const size = sanitizeFontSize(nodeAttrValue(current, 'size'), resolver)
-      const percent = size ? Number(size) : NaN
-      if (Number.isFinite(percent) && percent > 0) scale *= percent / 100
-    }
-    if (scale > max) max = scale
-    for (const child of current.children) visit(child, scale)
-  }
-  for (const child of node.children) visit(child, 1)
-  return Math.min(4, max)
 }
 
 /** La familia de `[font=…]`, o `null`. */

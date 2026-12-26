@@ -11,6 +11,10 @@
  * via ephemeral `VNextNodeView` frames.
  */
 
+import type { TokenResolverFn } from '../Tokens'
+import { isBlockKind } from '../BBCode/tagKinds'
+import type { NodeKind } from '../Types/core'
+import { sanitizeFontSize } from '../Syntax/nodeAttr'
 import type {
   OccurrenceId,
   SourceSnapshot,
@@ -393,6 +397,87 @@ export function wrapSelectionPlan(
         ]
   return createEditPlan(rev, edits, {
     selection: { start: start + open.length, end: end + open.length },
+    label: `Wrap in [${tag}]`,
+    origin: 'command',
+  })
+}
+
+function collectVNextInlineRuns(
+  node: VNextNodeView,
+  start: Utf16Offset,
+  end: Utf16Offset,
+  out: Array<{ start: Utf16Offset; end: Utf16Offset }>,
+): void {
+  let runStart = -1
+  let runEnd = -1
+  const close = () => {
+    if (runStart >= 0 && runEnd > runStart) out.push({ start: runStart, end: runEnd })
+    runStart = -1
+    runEnd = -1
+  }
+  const kids = node.children()
+  for (let i = 0; i < kids.length; i++) {
+    const child = kids[i]!
+    if (child.utf16End <= start || child.utf16Start >= end) {
+      close()
+      continue
+    }
+    const kind = child.kindName
+    if (kind === 'text') {
+      const s = Math.max(start, child.utf16Start)
+      const e = Math.min(end, child.utf16End)
+      if (runStart >= 0) runEnd = e
+      else { runStart = s; runEnd = e }
+      if (e < child.utf16End) close()
+      continue
+    }
+    if (LAYOUT_KINDS.has(kind)) {
+      close()
+      continue
+    }
+    const inline = !isBlockKind(kind as NodeKind)
+    if (inline && child.utf16Start >= start && child.utf16End <= end && child.children().length > 0) {
+      if (runStart >= 0) runEnd = child.utf16End
+      else { runStart = child.utf16Start; runEnd = child.utf16End }
+      continue
+    }
+    close()
+    collectVNextInlineRuns(child, start, end, out)
+  }
+  close()
+}
+
+/**
+ * Wraps `[span.start, span.end]` in `[tag]` run-by-run so selections crossing
+ * inline tag or block boundaries stay strictly well-nested.
+ */
+export function wrapSelectionRunsPlan(
+  rev: VNextDocumentRevision,
+  span: Utf16Span,
+  tag: string,
+  attr?: string,
+): VNextEditPlan {
+  const { start, end } = normalizeSpan(rev, span)
+  if (start === end) return wrapSelectionPlan(rev, span, tag, attr)
+  const runs: Array<{ start: Utf16Offset; end: Utf16Offset }> = []
+  collectVNextInlineRuns(getVNextRootView(rev.syntax), start, end, runs)
+  if (runs.length <= 1) {
+    return wrapSelectionPlan(rev, runs[0] ?? { start, end }, tag, attr)
+  }
+  const open = attr !== undefined && attr !== '' ? `[${tag}=${attr}]` : `[${tag}]`
+  const close = `[/${tag}]`
+  const edits: Utf16Edit[] = []
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i]!
+    edits.push(
+      { start: r.start, end: r.start, insertedText: open },
+      { start: r.end, end: r.end, insertedText: close },
+    )
+  }
+  const selStart = runs[0]!.start + open.length
+  const selEnd = runs[runs.length - 1]!.end + (runs.length * open.length) + ((runs.length - 1) * close.length)
+  return createEditPlan(rev, edits, {
+    selection: { start: selStart, end: selEnd },
     label: `Wrap in [${tag}]`,
     origin: 'command',
   })
@@ -1591,6 +1676,103 @@ export function replaceWithLineBreakVNext(
     broken.selection,
     'break',
   )
+}
+
+export function inlineFormatHostAtRange(
+  rev: VNextDocumentRevision,
+  start: Utf16Offset,
+  end: Utf16Offset = start,
+  format: VNextToggleFormat,
+): Utf16Span | null {
+  const { start: from, end: to } = normalizeSpan(rev, { start, end })
+  if (to <= from) return null
+  const spec = FORMAT_TO_TAG[format]
+  const probe = from > 0 && from === rev.source.utf16Length ? from - 1 : from
+  const ancestors = findVNextAncestorChain(rev.syntax, probe)
+  for (let i = ancestors.length - 1; i >= 1; i--) {
+    const node = ancestors[i]
+    if (node.kindName === spec.kind && node.innerStart <= from && to <= node.innerEnd) {
+      return { start: node.innerStart, end: node.innerEnd }
+    }
+  }
+  return null
+}
+
+/**
+ * Recursively extracts plain text from a `VNextNodeView` subtree.
+ * `spacing` and `empty_line` leaves become `'\n'` so multi-line blocks preserve line breaks.
+ */
+export function extractVNextTextContent(rev: VNextDocumentRevision, node: VNextNodeView): string {
+  if (node.kindName === 'text') return rev.source.slice(node.utf16Start, node.utf16End)
+  if (node.kindName === 'spacing' || node.kindName === 'empty_line') return '\n'
+  const children = node.children()
+  if (children.length === 0) {
+    return node.innerEnd > node.innerStart ? rev.source.slice(node.innerStart, node.innerEnd) : ''
+  }
+  let out = ''
+  for (let i = 0; i < children.length; i++) {
+    out += extractVNextTextContent(rev, children[i])
+  }
+  return out
+}
+
+/**
+ * Reads the normalized attribute value of a `VNextNodeView` (`=VALUE`, unquoted).
+ * For tags without `=` (e.g. `[img]url[/img]`), returns inner text when `leading > 0`.
+ */
+export function vNextNodeAttrValue(rev: VNextDocumentRevision, node: VNextNodeView): string {
+  const raw = node.attrText(rev.source)
+  if (raw !== undefined) {
+    let value = raw.startsWith('=') ? raw.slice(1) : raw
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1)
+    }
+    return value
+  }
+  if (node.leading > 0) {
+    const open = rev.source.slice(node.utf16Start, node.innerStart)
+    const eqIdx = open.indexOf('=')
+    if (eqIdx >= 0 && open.endsWith(']')) {
+      let value = open.slice(eqIdx + 1, -1)
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1)
+      }
+      return value
+    }
+  }
+  return ''
+}
+
+/**
+ * Maximum nested `[size=...]` font-size scale inside a `VNextNodeView` subtree,
+ * capped at 4x (matching Lyne's 400% ceiling).
+ */
+export function vNextMaxFontSizeScale(
+  rev: VNextDocumentRevision,
+  node: VNextNodeView,
+  resolver?: TokenResolverFn,
+): number {
+  let max = 1
+  const visit = (current: VNextNodeView, inherited: number) => {
+    let scale = inherited
+    if (current.kindName === 'font_size') {
+      const size = sanitizeFontSize(vNextNodeAttrValue(rev, current), resolver)
+      const percent = size ? Number(size) : NaN
+      if (Number.isFinite(percent) && percent > 0) scale *= percent / 100
+    }
+    if (scale > max) max = scale
+    const kids = current.children()
+    for (let i = 0; i < kids.length; i++) visit(kids[i], scale)
+  }
+  const topKids = node.children()
+  for (let i = 0; i < topKids.length; i++) visit(topKids[i], 1)
+  return Math.min(4, max)
 }
 
 /**

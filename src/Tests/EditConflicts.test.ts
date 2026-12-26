@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import {
-  classifyOverlap,
-  editsConflict,
-  compareEditPriority,
-  resolveEditConflicts,
-  type PlannedEdit,
-} from '../Edits/EditPlan'
+  classifyUtf16Overlap as classifyOverlap,
+  utf16EditsConflict as editsConflict,
+  compareVNextEditPriority as compareEditPriority,
+  resolveVNextEditPlan as resolveEditConflicts,
+  type VNextPlannedEdit as PlannedEdit,
+} from '../VNext/VNextEditPlan'
 
 /**
  * The conflict contract behind the BBCode optimizer.
@@ -24,7 +24,7 @@ const edit = (
   text: string,
   ruleId = 'r',
   priority = 0,
-): PlannedEdit => ({ start, end, text, ruleId, priority })
+): PlannedEdit => ({ start, end, insertedText: text, ruleId, priority })
 
 // ── Geometry ──────────────────────────────────────────────────────
 
@@ -155,7 +155,7 @@ describe('resolveEditConflicts — invalid ranges', () => {
   it('keeps the rest of the batch when one rule emits garbage', () => {
     // One broken rule must not destroy an otherwise good minify run.
     const { accepted } = resolveEditConflicts([edit(0, 99, 'bad'), edit(0, 3, 'good')], 10)
-    expect(accepted.map(e => e.text)).toEqual(['good'])
+    expect(accepted.map(e => e.insertedText)).toEqual(['good'])
   })
 })
 
@@ -283,7 +283,7 @@ function messyBatch(): PlannedEdit[] {
     out.push({
       start,
       end: start + width,
-      text: `t${i}`,
+      insertedText: `t${i}`,
       ruleId: rules[i % rules.length],
       priority: i % 5,
     })
@@ -315,7 +315,7 @@ describe('resolveEditConflicts — invariants', () => {
     const batch = messyBatch()
     const baseline = resolveEditConflicts(batch, 200)
     const fingerprint = (r: ReturnType<typeof resolveEditConflicts>) =>
-      r.accepted.map(e => `${e.start}-${e.end}:${e.ruleId}:${e.text}`).join('|')
+      r.accepted.map(e => `${e.start}-${e.end}:${e.ruleId}:${e.insertedText}`).join('|')
 
     for (const seed of [1, 42, 1337, 90210, 5]) {
       const shuffled = resolveEditConflicts(shuffle(batch, seed), 200)
@@ -348,7 +348,7 @@ describe('merge run + shorten hex', () => {
     // The merge already emitted the shortened form, so nothing is lost by
     // dropping the hex edits — a rule that rewrites a region owns that
     // region's normal form.
-    expect(accepted[0].text).toContain('#F00')
+    expect(accepted[0].insertedText).toContain('#F00')
   })
 
   it('still shortens a colour no other rule claimed', () => {

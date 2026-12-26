@@ -1,4 +1,3 @@
-export { compileCompositionText, type CompositionIssue, type TextCompilation } from './compileText'
 export {
   DEFAULT_COMPOSITION,
   OSU_USERPAGE_WIDTH,

@@ -79,6 +79,9 @@ describe('native SDK', () => {
       'BBCodeDocumentModel', 'HTMLDocumentModel', 'HTMLRenderer', 'BBCodeExporter',
       'GreenNode', 'RedNode', 'IncrementalParser', 'SurgicalReconciler',
       'CanvasHistory', 'scanBBCode', 'createBBCodeScanner',
+      'TagRegistry', 'RenderTree', 'VNextVisualNode',
+      'AnchorSet', 'toggleInlineFormat', 'applyEditsToSource',
+      'LightbulbHost', 'transformOffset', 'nodeAttrValue', 'maxFontSizeScale',
     ]) {
       expect(sdk).not.toHaveProperty(name)
     }

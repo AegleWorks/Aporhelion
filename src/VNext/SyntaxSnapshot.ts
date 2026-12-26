@@ -39,15 +39,18 @@ import {
   VNEXT_FLAG_HAS_NEWLINE,
   VNEXT_FLAG_HAS_SAME_NAME_NEST,
   VNEXT_KIND_BOX,
+  VNEXT_KIND_CODE,
   VNEXT_KIND_COLOR,
   VNEXT_KIND_DOCUMENT,
   VNEXT_KIND_EMPTY_CHECK,
   VNEXT_KIND_EMPTY_LINE,
   VNEXT_KIND_EXT_FLAG,
+  VNEXT_KIND_IMAGEMAP,
   VNEXT_KIND_IS_COUNTED_BLOCK,
   VNEXT_KIND_IS_LANDMARK,
   VNEXT_KIND_NO_CLOSE_REQUIRED,
   VNEXT_KIND_PARAGRAPH,
+  VNEXT_KIND_RAW,
   VNEXT_KIND_SAME_NAME_FLAG,
   VNEXT_KIND_SPACING,
   VNEXT_KIND_SPOILERBOX,
@@ -134,6 +137,16 @@ const INTERNAL_CHUNK_COLS_SYM = Symbol('vnext.chunkColumns')
 /** Package-internal helper: hydrates `chunk` once and returns its direct typed views. */
 export function readChunkColumnsInternal(chunk: VNextSyntaxChunk): InternalChunkColumns {
   return chunk[INTERNAL_CHUNK_COLS_SYM]()
+}
+
+function hasUnsafeRawBodyChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 91 /* [ */ || c === 93 /* ] */ || c === 10 /* \n */ || c === 13 /* \r */ || c === 36 /* $ */) {
+      return true
+    }
+  }
+  return false
 }
 
 function hasUnsafeProseSyntaxChar(text: string): boolean {
@@ -858,6 +871,127 @@ export class VNextSyntaxChunk implements SyntaxChunkView {
     })
     patched.#checkedProseSlot = slot
     return patched
+  }
+
+  /**
+   * Immutable CoW patch for an interior text edit strictly inside a closed raw block
+   * (`[code]...[/code]`, `[imagemap]...[/imagemap]`, `[raw]...[/raw]`) preserving 100%
+   * of OccurrenceIds and token monoids with zero full-document reparse.
+   */
+  tryPatchRawBodyLeaf(
+    localStart: Utf16Offset,
+    localEnd: Utf16Offset,
+    delta: number,
+    insertText: string,
+    prevSource: SourceReader,
+    chunkBaseOffset: Utf16Offset,
+    kinds: readonly string[],
+    outerClosedRawContainer: boolean,
+    probeStart = localStart,
+  ): VNextSyntaxChunk | null {
+    if (this.rowCount === 0) return null
+    if (hasUnsafeRawBodyChar(insertText)) return null
+    if (localEnd > localStart && hasUnsafeRawBodyChar(prevSource.slice(chunkBaseOffset + localStart, chunkBaseOffset + localEnd))) {
+      return null
+    }
+    if (this.#buffer === null) this.#hydrate()
+
+    const startDelta = this.#startDelta!
+    const width = this.#width!
+    const trailing = this.#trailing!
+    const subtreeSize = this.#subtreeSize!
+    const parentDelta = this.#parentDelta!
+    const kindIds = this.#kindIds!
+
+    const probeOff = probeStart > 0 && probeStart === this.utf16Width ? probeStart - 1 : probeStart
+    const slot = this.findSlotAtLocalOffset(probeOff)
+    if (slot < 0 || subtreeSize[slot] !== 1) return null
+    if (kindIds[slot] !== VNEXT_KIND_TEXT && kinds[kindIds[slot]] !== 'text') return null
+    if (this.#syntheticTexts?.has(slot)) return null
+
+    const leafStart = startDelta[slot]
+    const leafWidth = width[slot]
+    if (localStart < leafStart || localEnd > leafStart + leafWidth) return null
+    if (leafWidth + delta <= 0) return null
+
+    let insideClosedRaw = outerClosedRawContainer
+    let cur = slot
+    while (parentDelta[cur] > 0) {
+      cur -= parentDelta[cur]
+      const ckid = kindIds[cur]
+      const isRawKind =
+        ckid === VNEXT_KIND_CODE ||
+        ckid === VNEXT_KIND_IMAGEMAP ||
+        ckid === VNEXT_KIND_RAW
+      if (isRawKind) {
+        if (trailing[cur] === 0) return null
+        insideClosedRaw = true
+        continue
+      }
+      if (ckid < UNSAFE_PROSE_KIND_TABLE.length ? UNSAFE_PROSE_KIND_TABLE[ckid] === 1 : UNSAFE_PROSE_ANCESTORS.has(kinds[ckid])) {
+        return null
+      }
+    }
+    if (!insideClosedRaw) return null
+
+    const n = this.rowCount
+    const nextUtf16Width = this.utf16Width + delta
+    let nextBuf: ArrayBuffer
+    let nextLayout: CompactChunkLayout = this.#layout
+    let boundCols: BoundCompactChunkColumns
+    let nextStart: UintArray
+    let nextWidth: UintArray
+
+    if (nextLayout.offsetStride === 2 && nextUtf16Width > 0xffff) {
+      nextLayout = { ...nextLayout, offsetStride: 4 }
+      const alloc = allocateCompactChunkColumns(n, nextLayout)
+      nextBuf = alloc.buffer
+      boundCols = alloc
+      nextStart = alloc.startDelta
+      nextWidth = alloc.width
+      nextStart.set(startDelta)
+      nextWidth.set(width)
+      alloc.leading.set(this.#leading!)
+      alloc.trailing.set(trailing)
+      alloc.subtreeSize.set(subtreeSize)
+      alloc.parentDelta.set(parentDelta)
+      if (alloc.flags && this.#flags) alloc.flags.set(this.#flags)
+    } else {
+      nextBuf = this.#buffer!.slice(0)
+      boundCols = bindCompactChunkColumns(nextBuf, n, nextLayout)
+      nextStart = boundCols.startDelta
+      nextWidth = boundCols.width
+    }
+
+    nextWidth[slot] += delta
+    let anc = slot
+    while (parentDelta[anc] > 0) {
+      anc -= parentDelta[anc]
+      nextWidth[anc] += delta
+    }
+    for (let j = slot + 1; j < n; j++) nextStart[j] += delta
+
+    return new VNextSyntaxChunk({
+      rowCount: this.rowCount,
+      rootCount: this.rootCount,
+      utf16Width: nextUtf16Width,
+      blockCount: this.blockCount,
+      landmarkCount: this.landmarkCount,
+      flagsMask: this.flagsMask,
+      extFlagsMask: this.extFlagsMask,
+      occMin: this.occMin,
+      occMax: this.occMax,
+      occContiguous: this.occContiguous,
+      buffer: nextBuf,
+      layout: nextLayout,
+      boundCols,
+      kindIds,
+      occIds: this.#occIds,
+      rootSlots: this.#rootSlots!,
+      attrTexts: this.#attrTexts,
+      syntheticTexts: this.#syntheticTexts,
+      titleSubtrees: this.#titleSubtrees,
+    })
   }
 
   /**

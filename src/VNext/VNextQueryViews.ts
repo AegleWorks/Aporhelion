@@ -429,8 +429,47 @@ export interface FusedQueryViewsResult {
 
 type ColorVisitor = (color: string, start: number, end: number) => void
 
+interface RelativeOutlineEntry {
+  readonly occId: OccurrenceId
+  readonly kind: string
+  readonly relStart: number
+  readonly relEnd: number
+  readonly label: string
+}
+
+interface RelativeLinkEntry {
+  readonly occId: OccurrenceId
+  readonly kind: 'url' | 'email'
+  readonly relStart: number
+  readonly relEnd: number
+  readonly target: string
+}
+
+interface RelativeFoldingEntry {
+  readonly occId: OccurrenceId
+  readonly kind: string
+  readonly relStart: number
+  readonly relEnd: number
+}
+
+interface RelativeImagemapEntry {
+  readonly occId: OccurrenceId
+  readonly relStart: number
+  readonly relEnd: number
+  readonly relInnerStart: number
+  readonly relInnerEnd: number
+}
+
+interface RelativeCodeLensEntry {
+  readonly occId: OccurrenceId
+  readonly kind: string
+  readonly relStart: number
+  readonly relEnd: number
+  readonly attrText: string | undefined
+}
+
 interface RelativeChunkViews {
-  readonly outline: readonly { occId: OccurrenceId; kind: string; relStart: number; relEnd: number; label: string }[]
+  readonly outline: readonly RelativeOutlineEntry[]
   readonly sections: readonly { occId: OccurrenceId; kind: string; relStart: number; relEnd: number; title: string }[]
   readonly colors: readonly { occId: OccurrenceId; color: string; relStart: number; relEnd: number }[]
 }
@@ -443,6 +482,11 @@ interface RelativeChunkViews {
  */
 export class VNextQueryViewsCache {
   private byChunk = new WeakMap<VNextSyntaxChunk, RelativeChunkViews>()
+  private outlineByChunk = new WeakMap<VNextSyntaxChunk, readonly RelativeOutlineEntry[]>()
+  private linksByChunk = new WeakMap<VNextSyntaxChunk, readonly RelativeLinkEntry[]>()
+  private foldsByChunk = new WeakMap<VNextSyntaxChunk, readonly RelativeFoldingEntry[]>()
+  private imagemapsByChunk = new WeakMap<VNextSyntaxChunk, readonly RelativeImagemapEntry[]>()
+  private codelensByChunk = new WeakMap<VNextSyntaxChunk, readonly RelativeCodeLensEntry[]>()
   private outlineBySnap = new WeakMap<VNextSyntaxSnapshot, { outline: OutlineEntry[]; branchesPruned: number; chunksScanned: number }>()
   private linksBySnap = new WeakMap<VNextSyntaxSnapshot, readonly LinkEntry[]>()
   private foldsBySnap = new WeakMap<VNextSyntaxSnapshot, readonly FoldingSpan[]>()
@@ -452,6 +496,11 @@ export class VNextQueryViewsCache {
 
   clear(): void {
     this.byChunk = new WeakMap()
+    this.outlineByChunk = new WeakMap()
+    this.linksByChunk = new WeakMap()
+    this.foldsByChunk = new WeakMap()
+    this.imagemapsByChunk = new WeakMap()
+    this.codelensByChunk = new WeakMap()
     this.outlineBySnap = new WeakMap()
     this.linksBySnap = new WeakMap()
     this.foldsBySnap = new WeakMap()
@@ -485,11 +534,10 @@ export class VNextQueryViewsCache {
         return
       }
       if (item.kind === 'chunk') {
-        const cached = this.byChunk.get(item)
-        if (cached !== undefined) {
-          const list = cached.outline
-          for (let i = 0; i < list.length; i++) {
-            const e = list[i]
+        const cachedList = this.byChunk.get(item)?.outline ?? this.outlineByChunk.get(item)
+        if (cachedList !== undefined) {
+          for (let i = 0; i < cachedList.length; i++) {
+            const e = cachedList[i]
             outline.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, label: e.label })
           }
           return
@@ -505,16 +553,21 @@ export class VNextQueryViewsCache {
         const occMin = item.occMin
         const occContig = item.occContiguous
         const n = item.rowCount
+        const chunkOut: RelativeOutlineEntry[] = []
         for (let s = 0; s < n; s++) {
           const k = kinds[cKinds[s]]
           if (!OUTLINE_KINDS.has(k)) continue
-          const st = baseOff + cStart[s]
+          const relStart = cStart[s]
+          const relEnd = relStart + cWidth[s]
+          const st = baseOff + relStart
           const l = cLead[s]
           const raw = cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, l)
           const label = raw ? (raw.startsWith('=') ? raw.slice(1) : raw) : k
           const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
-          outline.push({ occurrenceId: occId, kind: k, start: st, end: st + cWidth[s], label })
+          chunkOut.push({ occId, kind: k, relStart, relEnd, label })
+          outline.push({ occurrenceId: occId, kind: k, start: st, end: baseOff + relEnd, label })
         }
+        this.outlineByChunk.set(item, chunkOut)
       } else if (item.kind === 'container') {
         const k = kinds[item.kindId]
         if (OUTLINE_KINDS.has(k)) {
@@ -539,51 +592,278 @@ export class VNextQueryViewsCache {
   }
 
   extractLinks(rev: VNextDocumentRevision): readonly LinkEntry[] {
-    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_URL) === 0 && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) {
+    const parsed = hasParsedTokens(rev)
+    if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_URL) === 0 && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) {
       return EMPTY_LINKS
     }
-    let res = this.linksBySnap.get(rev.syntax)
-    if (res === undefined) {
-      res = extractLinksView(rev)
-      this.linksBySnap.set(rev.syntax, res)
+    const memo = this.linksBySnap.get(rev.syntax)
+    if (memo !== undefined) return memo
+
+    const out: LinkEntry[] = []
+    const kinds = rev.syntax.kinds
+    const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+      if (parsed && (item.flagsMask & VNEXT_FLAG_HAS_URL) === 0 && (item.extFlagsMask & VNEXT_EXT_HAS_EMAIL) === 0) return
+      if (item.kind === 'chunk') {
+        let cached = this.linksByChunk.get(item)
+        if (cached === undefined) {
+          const cols = readChunkColumnsInternal(item)
+          const cKinds = cols.kindIds
+          const cStart = cols.startDelta
+          const cWidth = cols.width
+          const cLead = cols.leading
+          const cTrail = cols.trailing
+          const cOcc = cols.occIds
+          const cAttr = cols.attrTexts
+          const occMin = item.occMin
+          const occContig = item.occContiguous
+          const n = item.rowCount
+          const entries: RelativeLinkEntry[] = []
+          for (let s = 0; s < n; s++) {
+            const k = kinds[cKinds[s]]
+            if (!LINK_KINDS.has(k)) continue
+            const relStart = cStart[s]
+            const relEnd = relStart + cWidth[s]
+            const absStart = baseOff + relStart
+            const l = cLead[s]
+            const rawAttr = cAttr?.get(s) ?? extractSourceAttrText(rev.source, absStart, l)
+            const attrVal = rawAttr ? (rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr).trim() : ''
+            const target = attrVal || rev.source.slice(absStart + l, baseOff + relEnd - cTrail[s]).trim()
+            if (!target) continue
+            const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+            entries.push({ occId, kind: k as 'url' | 'email', relStart, relEnd, target })
+          }
+          cached = entries
+          this.linksByChunk.set(item, cached)
+        }
+        for (let i = 0; i < cached.length; i++) {
+          const e = cached[i]
+          out.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, target: e.target })
+        }
+      } else if (item.kind === 'container') {
+        const k = kinds[item.kindId]
+        if (LINK_KINDS.has(k)) {
+          const rawAttr = item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading)
+          const attrVal = rawAttr ? (rawAttr.startsWith('=') ? rawAttr.slice(1) : rawAttr).trim() : ''
+          const target = attrVal || rev.source.slice(baseOff + item.leading, baseOff + item.utf16Width - item.trailing).trim()
+          if (target) {
+            out.push({ occurrenceId: item.occurrenceId, kind: k as 'url' | 'email', start: baseOff, end: baseOff + item.utf16Width, target })
+          }
+        }
+        visit(item.body, baseOff + item.leading)
+      } else {
+        let off = baseOff
+        for (let i = 0; i < item.children.length; i++) {
+          visit(item.children[i], off)
+          off += item.children[i].utf16Width
+        }
+      }
     }
-    return res
+    visit(rev.syntax.root, 0)
+    this.linksBySnap.set(rev.syntax, out)
+    return out
   }
 
   extractFoldingRanges(rev: VNextDocumentRevision): readonly FoldingSpan[] {
-    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) {
+    const parsed = hasParsedTokens(rev)
+    if (parsed && (rev.syntax.root.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) {
       return EMPTY_FOLDS
     }
-    let res = this.foldsBySnap.get(rev.syntax)
-    if (res === undefined) {
-      res = extractFoldingRangesView(rev)
-      this.foldsBySnap.set(rev.syntax, res)
+    const memo = this.foldsBySnap.get(rev.syntax)
+    if (memo !== undefined) return memo
+
+    const out: FoldingSpan[] = []
+    const kinds = rev.syntax.kinds
+    const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+      if (parsed && (item.flagsMask & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) return
+      if (item.kind === 'chunk') {
+        let cached = this.foldsByChunk.get(item)
+        if (cached === undefined) {
+          const cols = readChunkColumnsInternal(item)
+          const cFlags = cols.flags
+          const cKinds = cols.kindIds
+          const cStart = cols.startDelta
+          const cWidth = cols.width
+          const cOcc = cols.occIds
+          const occMin = item.occMin
+          const occContig = item.occContiguous
+          const n = item.rowCount
+          const entries: RelativeFoldingEntry[] = []
+          for (let s = 0; s < n; s++) {
+            if (parsed && cFlags !== null && (cFlags[s] & VNEXT_FLAG_HAS_MULTILINE_BLOCK) === 0) continue
+            const k = kinds[cKinds[s]]
+            if (!FOLDABLE_KINDS.has(k)) continue
+            const relStart = cStart[s]
+            const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+            entries.push({ occId, kind: k, relStart, relEnd: relStart + cWidth[s] })
+          }
+          cached = entries
+          this.foldsByChunk.set(item, cached)
+        }
+        for (let i = 0; i < cached.length; i++) {
+          const e = cached[i]
+          out.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd })
+        }
+      } else if (item.kind === 'container') {
+        const k = kinds[item.kindId]
+        if (FOLDABLE_KINDS.has(k)) {
+          out.push({ occurrenceId: item.occurrenceId, kind: k, start: baseOff, end: baseOff + item.utf16Width })
+        }
+        visit(item.body, baseOff + item.leading)
+      } else {
+        let off = baseOff
+        for (let i = 0; i < item.children.length; i++) {
+          visit(item.children[i], off)
+          off += item.children[i].utf16Width
+        }
+      }
     }
-    return res
+    visit(rev.syntax.root, 0)
+    this.foldsBySnap.set(rev.syntax, out)
+    return out
   }
 
   extractImagemaps(rev: VNextDocumentRevision): readonly ImagemapEntry[] {
-    if (hasParsedTokens(rev) && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_IMAGEMAP) === 0) {
+    const parsed = hasParsedTokens(rev)
+    if (parsed && (rev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_IMAGEMAP) === 0) {
       return EMPTY_IMAGEMAPS
     }
-    let res = this.imagemapsBySnap.get(rev.syntax)
-    if (res === undefined) {
-      res = extractImagemapsView(rev)
-      this.imagemapsBySnap.set(rev.syntax, res)
+    const memo = this.imagemapsBySnap.get(rev.syntax)
+    if (memo !== undefined) return memo
+
+    const out: ImagemapEntry[] = []
+    const kinds = rev.syntax.kinds
+    const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+      if (parsed && (item.extFlagsMask & VNEXT_EXT_HAS_IMAGEMAP) === 0) return
+      if (item.kind === 'chunk') {
+        let cached = this.imagemapsByChunk.get(item)
+        if (cached === undefined) {
+          const cols = readChunkColumnsInternal(item)
+          const cKinds = cols.kindIds
+          const cStart = cols.startDelta
+          const cWidth = cols.width
+          const cLead = cols.leading
+          const cTrail = cols.trailing
+          const cOcc = cols.occIds
+          const occMin = item.occMin
+          const occContig = item.occContiguous
+          const n = item.rowCount
+          const entries: RelativeImagemapEntry[] = []
+          for (let s = 0; s < n; s++) {
+            const k = kinds[cKinds[s]]
+            if (!IMAGEMAP_KINDS.has(k)) continue
+            const relStart = cStart[s]
+            const relEnd = relStart + cWidth[s]
+            const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+            entries.push({ occId, relStart, relEnd, relInnerStart: relStart + cLead[s], relInnerEnd: relEnd - cTrail[s] })
+          }
+          cached = entries
+          this.imagemapsByChunk.set(item, cached)
+        }
+        for (let i = 0; i < cached.length; i++) {
+          const e = cached[i]
+          out.push({
+            occurrenceId: e.occId,
+            start: baseOff + e.relStart,
+            end: baseOff + e.relEnd,
+            innerStart: baseOff + e.relInnerStart,
+            innerEnd: baseOff + e.relInnerEnd,
+          })
+        }
+      } else if (item.kind === 'container') {
+        const k = kinds[item.kindId]
+        if (IMAGEMAP_KINDS.has(k)) {
+          out.push({
+            occurrenceId: item.occurrenceId,
+            start: baseOff,
+            end: baseOff + item.utf16Width,
+            innerStart: baseOff + item.leading,
+            innerEnd: baseOff + item.utf16Width - item.trailing,
+          })
+        }
+        visit(item.body, baseOff + item.leading)
+      } else {
+        let off = baseOff
+        for (let i = 0; i < item.children.length; i++) {
+          visit(item.children[i], off)
+          off += item.children[i].utf16Width
+        }
+      }
     }
-    return res
+    visit(rev.syntax.root, 0)
+    this.imagemapsBySnap.set(rev.syntax, out)
+    return out
   }
 
   extractCodeLensTargets(rev: VNextDocumentRevision): readonly CodeLensTarget[] {
-    if (hasParsedTokens(rev) && (rev.syntax.root.flagsMask & CODELENS_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & CODELENS_EXT_MASK) === 0) {
+    const parsed = hasParsedTokens(rev)
+    if (parsed && (rev.syntax.root.flagsMask & CODELENS_FLAG_MASK) === 0 && (rev.syntax.root.extFlagsMask & CODELENS_EXT_MASK) === 0) {
       return EMPTY_CODELENS
     }
-    let res = this.codelensBySnap.get(rev.syntax)
-    if (res === undefined) {
-      res = extractCodeLensTargetsView(rev)
-      this.codelensBySnap.set(rev.syntax, res)
+    const memo = this.codelensBySnap.get(rev.syntax)
+    if (memo !== undefined) return memo
+
+    const out: CodeLensTarget[] = []
+    const kinds = rev.syntax.kinds
+    const visit = (item: VNextSyntaxChunk | VNextContainerNode | VNextChildBranch, baseOff: Utf16Offset) => {
+      if (parsed && (item.flagsMask & CODELENS_FLAG_MASK) === 0 && (item.extFlagsMask & CODELENS_EXT_MASK) === 0) return
+      if (item.kind === 'chunk') {
+        let cached = this.codelensByChunk.get(item)
+        if (cached === undefined) {
+          const cols = readChunkColumnsInternal(item)
+          const cKinds = cols.kindIds
+          const cStart = cols.startDelta
+          const cWidth = cols.width
+          const cLead = cols.leading
+          const cOcc = cols.occIds
+          const cAttr = cols.attrTexts
+          const occMin = item.occMin
+          const occContig = item.occContiguous
+          const n = item.rowCount
+          const entries: RelativeCodeLensEntry[] = []
+          for (let s = 0; s < n; s++) {
+            const k = kinds[cKinds[s]]
+            if (!CODELENS_KINDS.has(k)) continue
+            const relStart = cStart[s]
+            const st = baseOff + relStart
+            const occId = (occContig || cOcc === null ? occMin + s : cOcc[s]) as OccurrenceId
+            entries.push({
+              occId,
+              kind: k,
+              relStart,
+              relEnd: relStart + cWidth[s],
+              attrText: cAttr?.get(s) ?? extractSourceAttrText(rev.source, st, cLead[s]),
+            })
+          }
+          cached = entries
+          this.codelensByChunk.set(item, cached)
+        }
+        for (let i = 0; i < cached.length; i++) {
+          const e = cached[i]
+          out.push({ occurrenceId: e.occId, kind: e.kind, start: baseOff + e.relStart, end: baseOff + e.relEnd, attrText: e.attrText })
+        }
+      } else if (item.kind === 'container') {
+        const k = kinds[item.kindId]
+        if (CODELENS_KINDS.has(k)) {
+          out.push({
+            occurrenceId: item.occurrenceId,
+            kind: k,
+            start: baseOff,
+            end: baseOff + item.utf16Width,
+            attrText: item.attrText ?? extractSourceAttrText(rev.source, baseOff, item.leading),
+          })
+        }
+        visit(item.body, baseOff + item.leading)
+      } else {
+        let off = baseOff
+        for (let i = 0; i < item.children.length; i++) {
+          visit(item.children[i], off)
+          off += item.children[i].utf16Width
+        }
+      }
     }
-    return res
+    visit(rev.syntax.root, 0)
+    this.codelensBySnap.set(rev.syntax, out)
+    return out
   }
 
   /** Fused single-pass extraction of ALL 4 views with per-chunk & per-snapshot memoization. */

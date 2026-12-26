@@ -1,7 +1,6 @@
 import { VNextSyntaxBackend } from './VNextSyntaxBackend'
 import { describe, expect, it } from 'vitest'
-import { applyEditsToSource } from '../Edits/applyEdits'
-import { registerValidatorFixes } from '../Fixes/validatorFixes'
+import { applyUtf16EditsToString } from './VNextEditPlan'
 import {
   provideNeutralCodeActions,
   provideNeutralDocumentColors,
@@ -12,7 +11,6 @@ import {
 describe('VNext Monaco providers', () => {
 
   it('3. Native Monaco Providers (colors, symbols, hover, quick fixes)', () => {
-    registerValidatorFixes()
     const src = '[heading]Intro[/heading]\n[color=#ff2244]Red[/color]\n[b][i]cross[/b][/i]\n[u]unclosed'
 
     const backend = VNextSyntaxBackend.open(src, {
@@ -39,7 +37,10 @@ describe('VNext Monaco providers', () => {
       expect(crossedAction!.isAutomatic).toBe(false)
 
       // Applying the unclosed-tag quick fix closes [u] cleanly
-      const fixed = applyEditsToSource(src, [...unclosedAction!.edits])
+      const fixed = applyUtf16EditsToString(
+        src,
+        unclosedAction!.edits.map((e) => ({ start: e.start, end: e.end, insertedText: e.text })),
+      )
       expect(fixed.endsWith('[/u]')).toBe(true)
 
     } finally {

@@ -20,6 +20,7 @@ import {
   applyBatchEditsToRevision,
   applyEditToRevision,
   branchFromRevision,
+  compactSyntaxSnapshot,
   createDocumentRevision,
   rebaseArchivedRevision,
   type VNextDocumentRevision,
@@ -83,6 +84,7 @@ export class VNextDocumentStore {
   readonly contextInterner = new VNextContextInterner()
   readonly diagnosticsOverlay = new VNextDiagnosticsOverlay()
   readonly pluginRegistry = new VNextPluginRegistry()
+  private structuralEditsSinceCompact = 0
   private readonly repairs: RepairTelemetry = {
     fastProse: 0,
     localChunk: 0,
@@ -167,6 +169,14 @@ export class VNextDocumentStore {
       this.pruneHistoryIfNeeded()
       const scope = next.deltaFromParent?.repairScope
       this.recordRepairScope(scope)
+      if (scope === 'local-chunk' || scope === 'escalated-container') {
+        this.structuralEditsSinceCompact++
+        if (this.structuralEditsSinceCompact >= 512) {
+          this.compactIfFragmented()
+        }
+      } else if (scope === 'full-document') {
+        this.structuralEditsSinceCompact = 0
+      }
       if (scope === 'escalated-container' || scope === 'full-document') {
         this.recordEscalatedCause(base, utf16Edit, editDurationMs)
       }
@@ -208,6 +218,14 @@ export class VNextDocumentStore {
       this.pruneHistoryIfNeeded()
       const scope = next.deltaFromParent?.repairScope
       this.recordRepairScope(scope)
+      if (scope === 'local-chunk' || scope === 'escalated-container') {
+        this.structuralEditsSinceCompact++
+        if (this.structuralEditsSinceCompact >= 512) {
+          this.compactIfFragmented()
+        }
+      } else if (scope === 'full-document') {
+        this.structuralEditsSinceCompact = 0
+      }
       if (scope === 'escalated-container' || scope === 'full-document') {
         this.recordEscalatedCause(base, originalEdits[0], editDurationMs)
       }
@@ -224,9 +242,12 @@ export class VNextDocumentStore {
   private pruneHistoryIfNeeded(): void {
     if (this.revisions.size <= this.maxHistoryRevisions) return
     const toRemove = this.revisions.size - this.maxHistoryRevisions
+    const evictHtml = toRemove > 1 ? beginChunkHtmlEvictionBatch() : evictChunkHtmlCacheFor
     let removed = 0
     for (const id of this.revisions.keys()) {
       if (id === this._current.id) continue
+      const evicted = this.revisions.get(id)
+      if (evicted) evictHtml(evicted.syntax)
       this.revisions.delete(id)
       this.children.delete(id)
       this.preferredChild.delete(id)
@@ -236,28 +257,60 @@ export class VNextDocumentStore {
   }
 
   /**
+   * Compact fragmented underfilled chunks (< 25% average fill across > 64 chunks) in place
+   * while preserving 100% of OccurrenceIds, `revisionId`, `source`, and `tokenIndex`.
+   */
+  compactIfFragmented(force = false): boolean {
+    const rev = this._current
+    const syn = rev.syntax
+    const cap = syn.config.chunkCapacity
+    const isFragmented =
+      syn.chunkCount > 64 &&
+      syn.nodeCount < syn.chunkCount * Math.max(1, cap >>> 2)
+    if (!force && !isFragmented) {
+      if (this.structuralEditsSinceCompact >= 512) this.structuralEditsSinceCompact = 0
+      return false
+    }
+    const res = compactSyntaxSnapshot(rev)
+    this.structuralEditsSinceCompact = 0
+    if (!res.changed) return false
+    evictChunkHtmlCacheFor(syn)
+    const compacted: VNextDocumentRevision = { ...rev, syntax: res.syntax }
+    this._current = compacted
+    this.revisions.set(compacted.id, compacted)
+    return true
+  }
+
+  /**
    * Release decoded syntax columns, cached HTML strings, diagnostic caches, and stale history
    * without losing document state (pool-backed chunks re-hydrate transparently in ~0.03 ms).
-   * When `keepRange` is given, syntax chunks overlapping `[start, end)` remain hot in RAM.
+   * When `keepRange` is given, syntax chunks and cached HTML overlapping `[start, end)` remain hot in RAM.
    */
   hibernate(
     keepRange?: { readonly start: Utf16Offset; readonly end: Utf16Offset },
     options?: { readonly retainRevisions?: number },
   ): VNextHibernateResult {
+    // Full tab hibernation is the ideal zero-jank window to compact fragmented edited trees.
+    if (!keepRange && this.structuralEditsSinceCompact > 0) {
+      this.compactIfFragmented()
+    }
     const { chunksDehydrated, titlesDehydrated, bytesFreed } = this._current.syntax.dehydrate(keepRange)
     const retain = options?.retainRevisions ?? (keepRange ? this.maxHistoryRevisions : 8)
-    const evictHtml = this.revisions.size > retain ? beginChunkHtmlEvictionBatch() : evictChunkHtmlCacheFor
-    const htmlCacheFreed = evictHtml(this._current.syntax)
+    const htmlCacheFreed = evictChunkHtmlCacheFor(this._current.syntax, keepRange)
     const viewportHtmlFreed = keepRange ? 0 : evictViewportHtmlString(this._current)
-    this.diagnosticsOverlay.clearCache()
+    // Only wipe diagnostics cache on full hibernation; scroll-driven keepRange hibernation keeps diagnostics hot.
+    if (!keepRange) {
+      this.diagnosticsOverlay.clearCache()
+    }
 
     let revisionsPruned = 0
     if (this.revisions.size > retain) {
       const toRemove = this.revisions.size - retain
+      const evictHistoryHtml = toRemove > 1 ? beginChunkHtmlEvictionBatch() : evictChunkHtmlCacheFor
       for (const id of this.revisions.keys()) {
         if (id === this._current.id) continue
         const evicted = this.revisions.get(id)
-        if (evicted) evictHtml(evicted.syntax)
+        if (evicted) evictHistoryHtml(evicted.syntax)
         this.revisions.delete(id)
         this.children.delete(id)
         this.preferredChild.delete(id)

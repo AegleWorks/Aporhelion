@@ -14,10 +14,10 @@
  *    edit rebasing.
  */
 
-import type { CodeActionKind } from '../Types/diagnostics'
+import type { CodeActionKind, Diagnostic, DiagnosticFix, FixOperation } from '../Types/diagnostics'
+import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import { maxFontSizeFor } from '../Utils/FontSizeLimits'
-import type { Utf16Edit, Utf16Offset, Utf16Span } from './contracts'
-import type { VNextDocumentRevision } from './DocumentRevision'
+import type { OccurrenceId, Utf16Edit, Utf16Offset, Utf16Span } from './contracts'
 import {
   findVNextAncestorChain,
   findVNextNodeView,
@@ -34,6 +34,7 @@ import {
   rebaseUtf16Edits,
   rebaseUtf16Offset,
   resolveVNextEditPlan,
+  utf16EditsConflict,
   type VNextEditPlan,
   type VNextPlannedEdit,
 } from './VNextEditPlan'
@@ -52,6 +53,7 @@ export interface VNextCodeFixProvider {
   readonly priority?: number
   readonly fixAllGroup?: string
   readonly fixAllTitle?: string
+  readonly mergeInsertions?: 'innermost-first'
   computeEdits(diagnostic: VNextDiagnostic, rev: VNextDocumentRevision): readonly Utf16Edit[]
 }
 
@@ -1072,3 +1074,193 @@ export class VNextLightbulbHost {
 }
 
 export { findVNextNodeView }
+
+// ─── VNext Fix Utilities (replaces legacy Fixes/fixForDiagnostic, fixSet, Edits/fixEdits) ─
+
+/** Converts an embedded `DiagnosticFix` into native `Utf16Edit[]`. */
+export function fixToUtf16Edits(fix: DiagnosticFix): Utf16Edit[] {
+  const edits: Utf16Edit[] = []
+  for (const op of fix.operations as readonly FixOperation[]) {
+    switch (op.kind) {
+      case 'replace_text':
+        edits.push({ start: op.range.start, end: op.range.end, insertedText: op.newText })
+        break
+      case 'insert_text':
+        edits.push({ start: op.position, end: op.position, insertedText: op.text })
+        break
+      case 'delete_range':
+        edits.push({ start: op.range.start, end: op.range.end, insertedText: '' })
+        break
+      case 'wrap_in_tag':
+        edits.push({ start: op.range.start, end: op.range.start, insertedText: `[${op.tagName}]` })
+        edits.push({ start: op.range.end, end: op.range.end, insertedText: `[/${op.tagName}]` })
+        break
+    }
+  }
+  return edits
+}
+
+let sharedDefaultFixRegistry: VNextCodeFixRegistry | null = null
+let sharedEmptyFixRev: VNextDocumentRevision | null = null
+
+function getSharedDefaultFixRegistry(): VNextCodeFixRegistry {
+  return (sharedDefaultFixRegistry ??= createDefaultVNextCodeFixRegistry())
+}
+
+function getSharedEmptyFixRev(): VNextDocumentRevision {
+  return (sharedEmptyFixRev ??= createDocumentRevision('', {
+    dialect: 'miliastry',
+    pairing: 'quasar',
+    strictMode: false,
+    tagRegistryVersion: 1,
+  }))
+}
+
+/**
+ * Resolves a single `DiagnosticFix` for a `Diagnostic` or `VNextDiagnostic`
+ * through the default `VNextCodeFixRegistry`, falling back to any embedded fix.
+ */
+export function fixForVNextDiagnostic(
+  diagnostic: Diagnostic | VNextDiagnostic,
+  rev?: VNextDocumentRevision,
+): DiagnosticFix | null {
+  const registry = getSharedDefaultFixRegistry()
+  const provider = registry.get(diagnostic.code)
+  if (provider) {
+    const targetRev = rev ?? getSharedEmptyFixRev()
+    const vnextDiag: VNextDiagnostic = 'start' in diagnostic
+      ? diagnostic
+      : {
+          code: diagnostic.code,
+          tier: 'local',
+          severity: diagnostic.severity === 'error' ? 'error' : diagnostic.severity === 'warning' ? 'warning' : 'info',
+          message: diagnostic.message,
+          start: diagnostic.range?.start ?? 0,
+          end: diagnostic.range?.end ?? 0,
+          occurrenceId: -1 as OccurrenceId,
+          nodeKind: diagnostic.nodeKind ?? '',
+          data: diagnostic.data,
+        }
+    try {
+      const edits = provider.computeEdits(vnextDiag, targetRev)
+      if (edits.length > 0) {
+        const operations: FixOperation[] = edits.map((e) =>
+          e.start === e.end
+            ? { kind: 'insert_text', position: e.start, text: e.insertedText }
+            : e.insertedText.length === 0
+              ? { kind: 'delete_range', range: { start: e.start, end: e.end } }
+              : { kind: 'replace_text', range: { start: e.start, end: e.end }, newText: e.insertedText },
+        )
+        return {
+          description: resolveTitle(provider, vnextDiag, targetRev),
+          isAutomatic: resolveAutomatic(provider, vnextDiag, targetRev),
+          operations,
+        }
+      }
+    } catch {
+      // Fall through to embedded fix.
+    }
+  }
+  return 'fixes' in diagnostic ? (diagnostic.fixes?.[0] ?? null) : null
+}
+
+/**
+ * Pairwise conflict-free set of UTF-16 edits kept sorted by `start` for O(log N)
+ * conflict checks during Fix-All aggregation.
+ */
+export class VNextAcceptedEdits {
+  private readonly edits: Utf16Edit[] = []
+
+  conflicts(edit: Utf16Edit): boolean {
+    const list = this.edits
+    let lo = 0
+    let hi = list.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (list[mid].end < edit.start) lo = mid + 1
+      else hi = mid
+    }
+    for (let i = lo; i < list.length && list[i].start <= edit.end; i++) {
+      if (utf16EditsConflict(list[i], edit)) return true
+    }
+    return false
+  }
+
+  conflictsAny(edits: readonly Utf16Edit[]): boolean {
+    for (const edit of edits) if (this.conflicts(edit)) return true
+    return false
+  }
+
+  add(edits: readonly Utf16Edit[]): void {
+    const list = this.edits
+    for (const edit of edits) {
+      let lo = 0
+      let hi = list.length
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (list[mid].start < edit.start || (list[mid].start === edit.start && list[mid].end <= edit.end)) lo = mid + 1
+        else hi = mid
+      }
+      list.splice(lo, 0, edit)
+    }
+  }
+
+  backToFront(): Utf16Edit[] {
+    return [...this.edits].sort((a, b) => b.start - a.start || b.end - a.end)
+  }
+}
+
+export interface VNextFixCandidate {
+  diagnostic: Diagnostic
+  edits: Utf16Edit[]
+  count: number
+}
+
+const MERGEABLE_INSERTION_CODES = new Set(['unclosed-tag'])
+
+/**
+ * Merges coincident single insertions (e.g. multiple missing closers at the same offset)
+ * innermost-first (`[/i][/b]`) so Fix-All resolves nested unclosed tags in one pass.
+ */
+export function mergeVNextInsertionRuns(
+  candidates: readonly VNextFixCandidate[],
+  registry: VNextCodeFixRegistry = getSharedDefaultFixRegistry(),
+): VNextFixCandidate[] {
+  const out: VNextFixCandidate[] = []
+  const groups = new Map<string, VNextFixCandidate[]>()
+  for (const c of candidates) {
+    const edit = c.edits.length === 1 ? c.edits[0] : null
+    const provider = registry.get(c.diagnostic.code)
+    const mergeable =
+      edit !== null &&
+      edit.start === edit.end &&
+      (provider?.mergeInsertions === 'innermost-first' || MERGEABLE_INSERTION_CODES.has(c.diagnostic.code))
+    if (!mergeable) {
+      out.push(c)
+      continue
+    }
+    const key = `${c.diagnostic.code}@${edit.start}`
+    const group = groups.get(key)
+    if (group) group.push(c)
+    else {
+      groups.set(key, [c])
+      out.push({ diagnostic: c.diagnostic, edits: [], count: -1 })
+    }
+  }
+  if (groups.size === 0) return out
+  const merged = new Map<Diagnostic, VNextFixCandidate>()
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      merged.set(group[0].diagnostic, group[0])
+      continue
+    }
+    const ordered = [...group].sort((a, b) => (b.diagnostic.range?.start ?? 0) - (a.diagnostic.range?.start ?? 0))
+    const at = ordered[0].edits[0].start
+    merged.set(group[0].diagnostic, {
+      diagnostic: group[0].diagnostic,
+      edits: [{ start: at, end: at, insertedText: ordered.map((c) => c.edits[0].insertedText).join('') }],
+      count: ordered.reduce((n, c) => n + c.count, 0),
+    })
+  }
+  return out.map((c) => (c.count === -1 ? merged.get(c.diagnostic)! : c))
+}

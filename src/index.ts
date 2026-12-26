@@ -14,8 +14,6 @@ export { scanVNextTokens, VNEXT_TOKEN_KINDS, type VNextTokenBuffer, type VNextSc
 export const BBCODE_RAW_TAGS: readonly string[] = Object.freeze(['code'])
 export type { Token, TokenKind, Trivia, TriviaKind } from './Types/tokens'
 
-export type { VNextVisualNode } from './VNext/VNextVisualNode'
-
 // ── Source text and locations ──
 //
 // Offsets are the tree's currency; line/column is the reader's. `SourceText`
@@ -41,16 +39,18 @@ export {
   type Divider,
   type DividerGap,
 } from './Semantic/dividers'
-export { lineOf, linesOf, resolveLineId, isLineId, hasLines, bearsLines, breaksLine, LINE_ID_PREFIX, type TextLine } from './Semantic/lines'
+export {
+  vNextLineOf,
+  vNextLinesOf,
+  resolveVNextLineId,
+  vNextBearsLines,
+  isLineId,
+  hasLines,
+  breaksLine,
+  LINE_ID_PREFIX,
+  type VNextTextLine,
+} from './Semantic/lines'
 export type { Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticFix, FixOperation, CodeActionKind } from './Types/diagnostics'
-
-// ── Tag Registry ──
-export { TagRegistry, type TagDefinition, type TagHandler } from './Model/TagRegistry'
-// El texto plano de un subárbol. Se exporta porque fuera de Quasar nadie puede
-// reimplementarlo bien: `[code]` es literal y los saltos de línea son hojas
-// `spacing` sin texto propio, así que un recorrido ingenuo los pierde.
-export { extractTextContent } from './Model/TagRegistry'
-export type { TextChange } from './Edits/TextChange'
 
 export { MILIASTRY_ONLY_TAGS, LYNE_ONLY_TAGS, type ExportTarget } from './BBCode/exportTargets'
 export { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './Visitors/domMarkers'
@@ -59,73 +59,7 @@ export { findPreviewTextLeaf, findPreviewTextLeafIn } from './Visitors/PreviewTe
 export { morphHTML, morphElement, morphWindowSpan } from './Visitors/DOMMorpher'
 export { HeightSumTree, type HeightLookupHit, type ViewportSlice } from './Visitors/HeightSumTree'
 
-// ── Commands ──
-export { insertLineBreak, joinBackward, joinForward, deleteSelection, deleteRange } from './Commands/StructuralEdits'
-export { insertContent, insertTypedText, replaceWithLineBreak, isBlockContent, type ParseSource } from './Commands/InsertContent'
-export { toggleInlineFormat, inlineFormatsAt, inlineFormatHostAt, wrapInTag, applyColor, type ToggleFormat, type FormatEdit, type SourceSelection } from './Commands/InlineFormat'
-export { alignmentAt, alignmentOf, toggleAlignment, type Alignment } from './Commands/Alignment'
-
-export { registerLinterFixes } from './Fixes/linterFixes'
-
 export { computeTextDelta, type SurgicalEdit as QuasarSurgicalEdit } from './Utils/textDiff'
-
-// ── Lightbulb Engine (fixes, refactorings, fix-all, host) ──
-//
-// The public surface for the lightbulb migration: parents used to reach
-// these through `@miliastry/quasar/src/Fixes/...` deep imports against
-// source, which put engine internals on the wrong side of the package
-// boundary. They belong here instead, same as everything else the barrel
-// already re-exports.
-export {
-  registerCodeFix,
-  getCodeFix,
-  getCodeFixMeta,
-  unregisterCodeFix,
-  isAutomaticFix,
-  type CodeFixContext,
-  type CodeFixProvider,
-  type CodeFixMeta,
-} from './Fixes/CodeFixRegistry'
-export {
-  planFixAll,
-  planFixAllGroups,
-  fixAll,
-  fixAllDocuments,
-  UnimplementedError,
-  MAX_FIX_ALL_PASSES,
-  type FixAllScope,
-  type BatchResult,
-  type FixAllOptions,
-  type FixAllTarget,
-  type FixAllPlan,
-} from './Fixes/BatchFixer'
-export {
-  LightbulbHost,
-  queryLightbulb,
-  type LightbulbQuery,
-  type LightbulbAction,
-} from './Fixes/LightbulbHost'
-export {
-  registerRefactoring,
-  unregisterRefactoring,
-  getRefactoring,
-  matchRefactorings,
-  previewRefactoring,
-  type RefactoringProvider,
-} from './Fixes/RefactoringRegistry'
-export { combineBoldsProvider } from './Fixes/refactorings/combineBolds'
-export { registerValidatorFixes, ensureValidatorFixes } from './Fixes/validatorFixes'
-export { AcceptedEdits, mergeInsertionRuns, type FixCandidate } from './Fixes/fixSet'
-export { fixForDiagnostic } from './Fixes/fixForDiagnostic'
-
-// ── BBCode Optimizer (edit plan, conflict contract, rules) ──
-export {
-  classifyOverlap, editsConflict, compareEditPriority, resolveEditConflicts,
-  type PlannedEdit, type RejectedEdit, type ResolvedEditPlan, type EditRejectionReason, type OverlapRelation,
-} from './Edits/EditPlan'
-export { applyEditsToSource } from './Edits/applyEdits'
-export { rebaseEdits, rebaseEditsThrough, rebaseOffset, changedRegion, type ChangedRegion } from './Edits/rebaseEdits'
-export { fixToSurgicalEdits } from './Edits/fixEdits'
 
 // ── BBCode Bridge ──
 export { MAX_NESTING_DEPTH } from './BBCode/tagKinds'
@@ -137,9 +71,6 @@ export {
   getBBCodeTagNames,
   type BBCodeDialect,
 } from './BBCode/tagKinds'
-
-// ── Collab (position transforms — see QuasarCollab.MD) ──
-export { transformOffset, transformRange, type TransformBias } from './Collab/positions'
 
 // ── Visuals ──
 export { bindBoxDrawer, toggleBoxWithDrawer, toggleSpoilerboxWithDrawer, BOX_TOGGLE_EVENT } from './Visuals/BoxDrawer'
@@ -227,12 +158,10 @@ export { applyRemapActions } from './Restyle/applyRemapActions'
 // Semántica de atributos de etiqueta, compartida con quien pinte BBCode
 // fuera del HTMLRenderer (los presets del lienzo, por ejemplo).
 export {
-  nodeAttrValue,
   parseImgAttr,
   sanitizeColor,
   sanitizeFontSize,
   sanitizeFontFamily,
-  maxFontSizeScale,
 } from './Syntax/nodeAttr'
 export type { ImgAttr } from './Syntax/nodeAttr'
 
@@ -250,13 +179,6 @@ export type {
 // ── Audio Runtime ──
 export { setupLyneAudioRuntime, bindLyneAudio } from './Visuals/LyneAudio'
 
-
-// ── Anchors (docs/11-Anchors-Plan.md) ──
-export {
-  AnchorSet, mapOffset, mapAnchor, diffText,
-  type Anchor, type AddAnchorOptions, type Stickiness, type TextEdit,
-} from './Anchors/AnchorSet'
-export { anchorForNode, resolveNode, openerRange } from './Anchors/bind'
 export { convertMarkdownToOsu, type MarkdownToOsuResult } from './Markdown/MarkdownToOsu'
 export { type MarkdownLoss } from './Markdown/MarkdownLoss'
 export { exportVNextPortableMarkdown, type PortableMarkdownResult } from './Visitors/PortableMarkdownExporter'
@@ -283,6 +205,8 @@ export {
   fastUtf16Hash,
   PersistenceCorruptionError,
   type DifferentialSaveMetrics,
+  type SerializeVNextOptions,
+  type SerializeVNextViewportOptions,
 } from './VNext/VNextPersistence'
 export {
   lz4CompressBlock,
@@ -483,6 +407,7 @@ export {
   rebaseUtf16Offset,
   mapOffsetThroughEdits,
   rebaseUtf16Edits,
+  rebaseUtf16EditsBetween,
   createEditPlan,
   applyEditPlanToRevision,
   applyEditPlanToStore,
@@ -504,6 +429,7 @@ export {
   insertTextPlan,
   replaceRangePlan,
   wrapSelectionPlan,
+  wrapSelectionRunsPlan,
   queryInlineFormatsAtRange,
   toggleInlineFormatPlan,
   setInlineAttrFormatPlan,
@@ -532,6 +458,12 @@ export {
   insertContentVNext,
   replaceWithLineBreakVNext,
   insertTypedTextVNext,
+  inlineFormatHostAtRange,
+  extractVNextTextContent,
+  vNextNodeAttrValue,
+  vNextMaxFontSizeScale,
+  type VNextToggleFormat,
+  type VNextAlignment,
   type VNextNodeView,
   type VNextAttrFormatTag,
   type InsertContentOptions,
@@ -569,6 +501,11 @@ export {
   createDefaultVNextRefactoringRegistry,
   applyAllVNextFixes,
   VNextLightbulbHost,
+  fixToUtf16Edits,
+  fixForVNextDiagnostic,
+  VNextAcceptedEdits,
+  mergeVNextInsertionRuns,
+  type VNextFixCandidate,
   type VNextCodeFixProvider,
   type VNextRefactoringContext,
   type VNextRefactoringProvider,
@@ -670,6 +607,25 @@ export {
   type VNextVisualsOptions,
   type VNextVisualsBinding,
 } from './VNext/VNextOutputs'
+export {
+  getTagDefinition,
+  getTagDefinitionByKind,
+  hasTagDefinition,
+  getAllTagDefinitions,
+  type TagDefinition,
+  type PropertyDefinition,
+} from './BBCode/tagCatalog'
+export {
+  readVNextNodeMeta,
+  getVNextTitleChildren,
+  findVNextParent,
+  findVNextNodeById,
+  findVNextNodeAtOffset,
+  walkVNextNodeViews,
+  createVNextRevision,
+  vNextNodeAttr,
+  type VNextNodeMeta,
+} from './VNext/VNextNodeMeta'
 export {
   compileVNextCompositionText,
   compileVNextCompositionsPlan,

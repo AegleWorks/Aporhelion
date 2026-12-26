@@ -1433,6 +1433,20 @@ export function createDocumentRevision(
 
 // ─── Incremental Persistent Edit (Fast-Prose + Local CoW Splice) ─────────────
 
+function collectBranchLeaves(
+  items: readonly (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[],
+  out: (VNextSyntaxChunk | VNextContainerNode)[],
+): void {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]
+    if (it.kind === 'branch') {
+      collectBranchLeaves(it.children, out)
+    } else {
+      out.push(it)
+    }
+  }
+}
+
 function spliceBranchByOffset(
   branch: VNextChildBranch,
   baseOffset: number,
@@ -1460,6 +1474,7 @@ function spliceBranchByOffset(
       off = cEnd
     }
     if (firstAffected === -1) {
+      if (replacementItems.length === 0) return branch
       firstAffected = branch.children.length
       lastAffected = branch.children.length - 1
     }
@@ -1475,12 +1490,18 @@ function spliceBranchByOffset(
       ...replacementItems,
       ...branch.children.slice(lastAffected + 1),
     ] as (VNextSyntaxChunk | VNextContainerNode)[]
+    if (nextChildren.length === 0) {
+      metrics.branchesCreated++
+      return new VNextChildBranch(0, [])
+    }
     return buildVNextBranchTree(nextChildren, branchFactor, metrics)
   }
 
   let off = baseOffset
-  const nextChildren: (VNextSyntaxChunk | VNextContainerNode | VNextChildBranch)[] = []
+  const expectedChildHeight = branch.height - 1
+  const nextChildren: VNextChildBranch[] = []
   let inserted = false
+  let heightMismatch = false
   for (let i = 0; i < branch.children.length; i++) {
     const child = branch.children[i] as VNextChildBranch
     const cEnd = off + child.utf16Width
@@ -1488,15 +1509,63 @@ function spliceBranchByOffset(
       ? (editStart >= off && (editStart < cEnd || (i === branch.children.length - 1 && editStart === cEnd)))
       : (cEnd > editStart && off < editEnd)
     if (!overlaps) {
+      if (child.height !== expectedChildHeight) heightMismatch = true
       nextChildren.push(child)
-    } else if (!inserted) {
+    } else {
+      // Recurse into every overlapping child: insert replacements in the first,
+      // and splice out only the overlapped prefix of subsequent overlapping children
+      // so untouched trailing chunks after `editEnd` are preserved.
+      const subReplacement = !inserted ? replacementItems : []
       inserted = true
-      nextChildren.push(spliceBranchByOffset(child, off, editStart, editEnd, replacementItems, branchFactor, metrics))
+      const sub = spliceBranchByOffset(child, off, editStart, editEnd, subReplacement, branchFactor, metrics)
+      if (sub.children.length > 0) {
+        if (sub.height === expectedChildHeight) {
+          nextChildren.push(sub)
+        } else if (sub.height === branch.height) {
+          // O(branchFactor) B-Tree split propagation: unpack uniform children directly.
+          for (let k = 0; k < sub.children.length; k++) {
+            const grand = sub.children[k] as VNextChildBranch
+            if (grand.height !== expectedChildHeight) heightMismatch = true
+            nextChildren.push(grand)
+          }
+        } else {
+          heightMismatch = true
+          nextChildren.push(sub)
+        }
+      }
     }
     off = cEnd
   }
+
+  if (nextChildren.length === 0) {
+    metrics.branchesCreated++
+    return new VNextChildBranch(0, [])
+  }
+  if (heightMismatch) {
+    const leaves: (VNextSyntaxChunk | VNextContainerNode)[] = []
+    collectBranchLeaves(nextChildren, leaves)
+    return buildVNextBranchTree(leaves, branchFactor, metrics)
+  }
+  if (nextChildren.length <= branchFactor) {
+    metrics.branchesCreated++
+    return new VNextChildBranch(branch.height, nextChildren)
+  }
+
+  // Propagate overflow upward preserving uniform B-Tree height.
+  let level: VNextChildBranch[] = nextChildren
+  let curHeight = branch.height
+  while (level.length > branchFactor) {
+    const grouped: VNextChildBranch[] = []
+    for (let i = 0; i < level.length; i += branchFactor) {
+      metrics.branchesCreated++
+      grouped.push(new VNextChildBranch(curHeight, level.slice(i, i + branchFactor)))
+    }
+    level = grouped
+    curHeight++
+  }
+  if (level.length === 1) return level[0]
   metrics.branchesCreated++
-  return new VNextChildBranch(branch.height, nextChildren)
+  return new VNextChildBranch(curHeight, level)
 }
 
 function findSpanForEdit(
@@ -1901,6 +1970,24 @@ interface QuasarConvergenceCandidate {
   readonly observedCloses: ReadonlySet<number>
 }
 
+function isDocParagraphBreakingTag(tid: number, dialect: 'osu' | 'miliastry' | 'lyne'): boolean {
+  if (tid === VNEXT_TAG_STAR || tid >= VNEXT_FIRST_DYNAMIC_TAG_ID) return false
+  const kindId = getVNextDialectTagTable(dialect)[tid]
+  return kindId !== 0 && VNEXT_KIND_BREAKS_PARAGRAPH[kindId] === 1
+}
+
+function collectorRootBreaksParagraph(col: VNextNativeCollector, rootRow: number): boolean {
+  const rb = rootRow << 4
+  const fc = col.nodes[rb + COL_FIRST_CHILD]
+  const cc = col.nodes[rb + COL_CHILD_COUNT]
+  for (let i = 0; i < cc; i++) {
+    const childRow = col.children[fc + i]
+    const ck = col.nodes[(childRow << 4) + COL_KIND]
+    if (ck < BUILTIN_KIND_COUNT && VNEXT_KIND_BREAKS_PARAGRAPH[ck] === 1) return true
+  }
+  return false
+}
+
 /**
  * Algebraic Quasar convergence candidate check:
  * Proves boundaries & lexer brackets are isolated (supporting stray `]` and unclosed `[` via
@@ -1922,7 +2009,13 @@ function scanConvergedQuasarCandidate(
 ): QuasarConvergenceCandidate | null {
   if (QUASAR_RAW_TAG_RE.test(sliceText)) return null
   const len = sliceText.length
-  if (len > 0) {
+  let needLeftBlock = false
+  let needRightBlock = false
+  if (len === 0) {
+    if (!atDocStart && !atDocEnd && isNewlineCode(prevChar) === isNewlineCode(nextChar)) {
+      return null
+    }
+  } else {
     const c0 = sliceText.charCodeAt(0)
     const cLast = sliceText.charCodeAt(len - 1)
     if (!atDocStart) {
@@ -1931,6 +2024,9 @@ function scanConvergedQuasarCandidate(
         ? (c0 === 10 || c0 === 13 || c0 === 91 || prevChar === 10 || prevChar === 13)
         : (c0 === 10 || c0 === 13 || c0 === 91 || prevChar === 10 || prevChar === 13 || prevChar === 93)
       if (!cleanLeft) return null
+      if (inDocument && !isNewlineCode(prevChar) && !isNewlineCode(c0)) {
+        needLeftBlock = true
+      }
     }
     if (!atDocEnd) {
       if (isNewlineCode(nextChar) && isNewlineCode(cLast)) return null
@@ -1940,6 +2036,9 @@ function scanConvergedQuasarCandidate(
         ? (cLast === 10 || cLast === 13 || cLast === 93 || nextChar === 10 || nextChar === 13)
         : (cLast === 10 || cLast === 13 || cLast === 93 || nextChar === 10 || nextChar === 13 || nextChar === 91)
       if (!cleanRight) return null
+      if (inDocument && !isNewlineCode(nextChar) && !isNewlineCode(cLast)) {
+        needRightBlock = true
+      }
     }
   }
 
@@ -1961,16 +2060,32 @@ function scanConvergedQuasarCandidate(
   if (buf.hasUnclosedBracket && !atDocEnd && !rev.tokenIndex.suffixHasNoUnmatchedCloseBracket(rev.source.reader, sEnd)) {
     return null
   }
+  if (needLeftBlock) {
+    if (
+      buf.count === 0 ||
+      buf.starts[0] !== 0 ||
+      buf.kinds[0] !== VNEXT_TOK_OPEN ||
+      !isDocParagraphBreakingTag(buf.tagIds[0], dialect)
+    ) {
+      return null
+    }
+  }
 
   const stack: number[] = []
   const openedTags = new Set<number>()
   const observedCloses = new Set<number>()
+  let rightClosesTopBlock = false
 
   for (let i = 0; i < buf.count; i++) {
     const k = buf.kinds[i]
+    const isLastTok = i === buf.count - 1 && buf.ends[i] === len
     if (k === VNEXT_TOK_OPEN) {
       const tid = buf.tagIds[i]
-      if (tid !== VNEXT_TAG_STAR && tid !== VNEXT_TAG_HR && tid !== VNEXT_TAG_SEPARATOR && isKnownVNextTagId(tid, dialect)) {
+      if (tid === VNEXT_TAG_HR || tid === VNEXT_TAG_SEPARATOR) {
+        if (isLastTok && stack.length === 0 && isDocParagraphBreakingTag(tid, dialect)) {
+          rightClosesTopBlock = true
+        }
+      } else if (tid !== VNEXT_TAG_STAR && isKnownVNextTagId(tid, dialect)) {
         stack.push(tid)
         openedTags.add(tid)
       }
@@ -1980,6 +2095,9 @@ function scanConvergedQuasarCandidate(
       const found = stack.lastIndexOf(tid)
       if (found !== -1) {
         stack.length = found
+        if (isLastTok && stack.length === 0 && isDocParagraphBreakingTag(tid, dialect)) {
+          rightClosesTopBlock = true
+        }
       } else {
         if (ancestorKindIds.length > 0) {
           const tagName = buf.tagNameOf(tid)
@@ -2004,6 +2122,7 @@ function scanConvergedQuasarCandidate(
       }
     }
   }
+  if (needRightBlock && !rightClosesTopBlock) return null
   return { buf, openedTags, observedCloses }
 }
 
@@ -2078,7 +2197,13 @@ function scanIsolatedSlice(
   if ((pairing === 'osu' ? RAW_OR_GLOBAL_TAG_RE : QUASAR_RAW_TAG_RE).test(sliceText)) return null
 
   const len = sliceText.length
-  if (len > 0) {
+  let needLeftBlock = false
+  let needRightBlock = false
+  if (len === 0) {
+    if (!atDocStart && !atDocEnd && isNewlineCode(prevChar) === isNewlineCode(nextChar)) {
+      return null
+    }
+  } else {
     const c0 = sliceText.charCodeAt(0)
     const cLast = sliceText.charCodeAt(len - 1)
     if (!atDocStart) {
@@ -2089,6 +2214,10 @@ function scanIsolatedSlice(
       } else if (inDocument) {
         const cleanLeft = c0 === 10 || c0 === 13 || c0 === 91 || prevChar === 10 || prevChar === 13
         if (!cleanLeft) return null
+        if (!isNewlineCode(prevChar) && !isNewlineCode(c0)) {
+          if (pairing === 'osu') return null
+          needLeftBlock = true
+        }
       } else {
         const cleanLeft = c0 === 10 || c0 === 13 || c0 === 91 || prevChar === 10 || prevChar === 13 || prevChar === 93
         if (!cleanLeft) return null
@@ -2100,6 +2229,10 @@ function scanIsolatedSlice(
         if (inDocument) {
           const cleanRight = cLast === 10 || cLast === 13 || cLast === 93 || nextChar === 10 || nextChar === 13
           if (!cleanRight) return null
+          if (!isNewlineCode(nextChar) && !isNewlineCode(cLast)) {
+            if (pairing === 'osu') return null
+            needRightBlock = true
+          }
         } else {
           const cleanRight = cLast === 10 || cLast === 13 || cLast === 93 || nextChar === 10 || nextChar === 13 || nextChar === 91
           if (!cleanRight) return null
@@ -2123,13 +2256,32 @@ function scanIsolatedSlice(
   // Verify strictly balanced open/close BBCode tag stack (zero orphan opens, zero crossed closes!)
   // Unknown tags (e.g. `[600DPI 1000Hz]`) are emitted as literal text by VNextParser and never push onto the stack.
   const buf = scanVNextTokens(sliceText, { pairing })
+  if (needLeftBlock) {
+    if (
+      buf.count === 0 ||
+      buf.starts[0] !== 0 ||
+      buf.kinds[0] !== VNEXT_TOK_OPEN ||
+      !isDocParagraphBreakingTag(buf.tagIds[0], dialect)
+    ) {
+      return null
+    }
+  }
+
   const stack: number[] = []
   let nonDotallDepth = 0
+  let rightClosesTopBlock = false
   for (let i = 0; i < buf.count; i++) {
     const k = buf.kinds[i]
+    const isLastTok = i === buf.count - 1 && buf.ends[i] === len
     if (k === VNEXT_TOK_OPEN) {
       const tid = buf.tagIds[i]
-      if (tid === VNEXT_TAG_STAR || tid === VNEXT_TAG_HR || tid === VNEXT_TAG_SEPARATOR) continue
+      if (tid === VNEXT_TAG_HR || tid === VNEXT_TAG_SEPARATOR) {
+        if (isLastTok && stack.length === 0 && isDocParagraphBreakingTag(tid, dialect)) {
+          rightClosesTopBlock = true
+        }
+        continue
+      }
+      if (tid === VNEXT_TAG_STAR) continue
       if (!isKnownVNextTagId(tid, dialect)) continue
       if (pairing === 'osu' && tid < VNEXT_FIRST_DYNAMIC_TAG_ID && OSU_NON_DOTALL_TAG_TABLE[tid] === 1) {
         nonDotallDepth++
@@ -2147,12 +2299,17 @@ function scanIsolatedSlice(
         nonDotallDepth--
       }
       stack.pop()
+      if (isLastTok && stack.length === 0 && isDocParagraphBreakingTag(tid, dialect)) {
+        rightClosesTopBlock = true
+      }
     } else if (k === VNEXT_TOK_NEWLINE && nonDotallDepth > 0) {
       // In osu! mode, a newline inside a NON_DOTALL tag (e.g. [heading]) changes global pairing!
       return null
     }
   }
-  return stack.length === 0 ? buf : null
+  if (stack.length !== 0) return null
+  if (needRightBlock && !rightClosesTopBlock) return null
+  return buf
 }
 
 function hasIdenticalOsuGlobalSkeleton(oldSlice: VNextTokenBuffer, newSlice: VNextTokenBuffer): boolean {
@@ -2219,11 +2376,47 @@ function hasDemotedOsuTag(buf: VNextTokenBuffer): boolean {
   return false
 }
 
+const OSU_SAFE_INCONTAINER_ANCESTOR_KINDS = new Set([
+  'box', 'boxw', 'spoilerbox', 'centre', 'center', 'left', 'right', 'quote', 'notice', 'pane', 'columns', 'card',
+])
+
+function isOsuDisjointBalancedInlineEdit(
+  oldTokens: VNextTokenBuffer,
+  tokens: VNextTokenBuffer,
+  ancestorKindIds: readonly number[],
+  kinds: readonly string[],
+): boolean {
+  if (ancestorKindIds.length === 0) return false
+  for (let i = 0; i < ancestorKindIds.length; i++) {
+    if (!OSU_SAFE_INCONTAINER_ANCESTOR_KINDS.has(kinds[ancestorKindIds[i]])) return false
+  }
+  const checkBuf = (buf: VNextTokenBuffer): boolean => {
+    if (buf.hasAttrBracket || buf.hasAttrNewline) return false
+    const kArr = buf.kinds
+    const tArr = buf.tagIds
+    const fArr = buf.flags
+    for (let i = 0; i < buf.count; i++) {
+      const k = kArr[i]
+      if (k !== VNEXT_TOK_OPEN && k !== VNEXT_TOK_CLOSE) continue
+      const tid = tArr[i]
+      if (tid >= VNEXT_FIRST_DYNAMIC_TAG_ID) return false
+      if (tid === VNEXT_TAG_CENTER || tid === VNEXT_TAG_COLOUR) return false
+      if (OSU_GLOBAL_TAG_TABLE[tid] === 1) return false
+      if ((fArr[i] & VNEXT_TOK_FLAG_HAS_UPPER) !== 0) return false
+    }
+    return true
+  }
+  if (!checkBuf(oldTokens) || !checkBuf(tokens)) return false
+  applyVNextOsuPairing(oldTokens)
+  if (hasDemotedOsuTag(oldTokens)) return false
+  return true
+}
+
 function scanIsolatedEdit(
   before: string, after: string, pairing: 'quasar' | 'osu', dialect: 'osu' | 'miliastry' | 'lyne',
   atStart: boolean, atEnd: boolean, boundaryIsolated: boolean,
   prevChar = -1, nextChar = -1, inDocument = true, allowOrphanClosers = false, inListContainer = false,
-  osuRev?: VNextDocumentRevision, osuSliceStart?: number,
+  osuRev?: VNextDocumentRevision, osuSliceStart?: number, ancestorKindIds?: readonly number[],
 ): { tokens: VNextTokenBuffer; monoidUnchanged: boolean; tokenCountDelta: number; verifyNoDemotedOsu?: boolean } | null {
   const oldTokens = scanIsolatedSlice(before, pairing, dialect, atStart, atEnd, prevChar, nextChar, inDocument, allowOrphanClosers, inListContainer)
   if (!oldTokens) return null
@@ -2247,8 +2440,10 @@ function scanIsolatedEdit(
       return null
     }
     // In osu! pairing, even balanced inline tags like [b]...[/b] are non-nesting
-    // and steal an enclosing/preceding open tag's closer. Escalate whenever a
-    // tag token is added/removed inside a container or after an unbalanced prefix.
+    // and steal an enclosing/preceding open tag's closer. Allow local repair inside
+    // structural containers (box/centre/quote/notice) ONLY when the touched tags are
+    // pure balanced non-global inline tags disjoint from every enclosing ancestor and
+    // the document has zero rich titles and a clean prefix before `osuSliceStart`.
     if (before.includes('[') || after.includes('[')) {
       const hasTagToken = (buf: VNextTokenBuffer): boolean => {
         for (let i = 0; i < buf.count; i++) {
@@ -2258,13 +2453,25 @@ function scanIsolatedEdit(
         return false
       }
       if (hasTagToken(oldTokens) || hasTagToken(tokens)) {
-        if (!inDocument) return null
         if (
           osuRev &&
           osuSliceStart !== undefined &&
           hasFlagBeforeOffset(osuRev.syntax.root, osuSliceStart, 0, VNEXT_EXT_HAS_LITERAL_BRACKET | VNEXT_EXT_HAS_UNBALANCED)
         ) {
           return null
+        }
+        if (!inDocument) {
+          if (
+            !monoidUnchanged ||
+            !osuRev ||
+            osuSliceStart === undefined ||
+            !ancestorKindIds ||
+            (osuRev.syntax.root.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) !== 0 ||
+            !isOsuDisjointBalancedInlineEdit(oldTokens, tokens, ancestorKindIds, osuRev.syntax.kinds)
+          ) {
+            return null
+          }
+          verifyNoDemotedOsu = true
         }
       }
     }
@@ -2462,20 +2669,31 @@ function fullReparseRevision(
     scanVNextTokens(fullText, { pairing, reuseBuf: tokens })
     // Build the index before osu pairing can demote tokens in place.
     const tokenIndex = splice?.index ?? VNextTokenIndex.fromBuffer(tokens, pairing, prev.syntax.config, fullText.length)
-    const occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
-    const estNodes = Math.min(Math.max(256, ((tokens.count * 3) >>> 2) + 64), 1 << 23)
-    col = acquireScratchCollector(fullText, undefined, estNodes)
-    const rootPostRow = parseIntoCollector(tokens, prev.dialectConfig, true, col)
+    let occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
     const metrics = { chunksCreated: 0, branchesCreated: 0, bytesAllocated: 0 }
     // Batch transactions retain the document root ID. Single-edit fallback
-    // historically allocates a fresh root along with its descendants.
+    // historically allocates a fresh root along with its descendants, so it can
+    // use the single-pass direct chunk builder when eligible.
     const rootId = preserveRootId ? prev.syntax.root.occurrenceId : undefined
-    const root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true, rootId)
+    let root = rootId === undefined
+      ? tryBuildQuasarRootDirect(tokens, prev.dialectConfig, prev.syntax.config, occAlloc, metrics)
+      : null
+    let kinds: readonly string[]
+    if (root !== null) {
+      kinds = VNEXT_BUILTIN_KIND_NAMES
+    } else {
+      occAlloc = new BoundedIdAllocator<OccurrenceId>('OccurrenceId', prev.occAllocator.peekNext)
+      const estNodes = Math.min(Math.max(256, ((tokens.count * 3) >>> 2) + 64), 1 << 23)
+      col = acquireScratchCollector(fullText, undefined, estNodes)
+      const rootPostRow = parseIntoCollector(tokens, prev.dialectConfig, true, col)
+      root = buildContainerFromCollector(col, rootPostRow, prev.dialectConfig, prev.syntax.config, occAlloc, metrics, true, rootId)
+      kinds = col.snapshotKinds()
+    }
     const revId = revisionIdAllocator.allocate()
     const syntax = new VNextSyntaxSnapshot({
       revisionId: revId,
       root,
-      kinds: col.snapshotKinds(),
+      kinds,
       config: prev.syntax.config,
       nextOccurrenceId: occAlloc.peekNext as OccurrenceId,
     })
@@ -2573,6 +2791,7 @@ function repairEdit(
     const bodyStart = containerStart + container.leading
     const bodyEnd = containerStart + container.utf16Width - container.trailing
     const kindName = kinds[container.kindId]
+    const inParagraph = container.kindId === VNEXT_KIND_PARAGRAPH
     const isContainerBlock = container.kindId < BUILTIN_KIND_COUNT
       ? VNEXT_KIND_IS_COUNTED_BLOCK[container.kindId] === 1
       : isVNextCountedBlockKind(kindName) > 0
@@ -2742,7 +2961,7 @@ function repairEdit(
         targetStart === bodyStart, targetStart + target.utf16Width === bodyEnd,
         osuIso, cPrevChar, cNextChar, kindName === 'document',
         docCleanForOrphans && container === prev.syntax.root, false,
-        prev, targetStart,
+        prev, targetStart, ancestorKindIds,
       )
       let escalatedBuf: VNextTokenBuffer | null = scanned?.tokens ?? null
       let escalatedMonoidUnchanged = scanned?.monoidUnchanged ?? false
@@ -2783,6 +3002,7 @@ function repairEdit(
           const fragRoot = parseIntoCollector(escalatedBuf, prev.dialectConfig, kindName === 'document', col, parseStateOut)
           if (
             !(scanned?.verifyNoDemotedOsu && hasDemotedOsuTag(escalatedBuf)) &&
+            !(inParagraph && collectorRootBreaksParagraph(col, fragRoot)) &&
             parseStateOut.stackDepthAtEnd === 0 &&
             ((parseStateOut.endAutoClosed === null && escalatedOldAutoClosed === null) ||
               (prev.dialectConfig.pairing === 'quasar' &&
@@ -2798,6 +3018,7 @@ function repairEdit(
             const body = spliceBranchByOffset(
               container.body, bodyStart, targetStart, targetStart + target.utf16Width, replacement, prev.syntax.config.branchFactor, metrics,
             )
+            if (inParagraph && body.utf16Width === 0) return null
             return new VNextContainerNode({
               occurrenceId: container.occurrenceId,
               kindId: container.kindId,
@@ -2822,17 +3043,48 @@ function repairEdit(
 
     // 1) Fast-prose CoW path (shared by BOTH pairing: 'quasar' AND pairing: 'osu'!)
     // Safe interior prose edit cannot alter any tag, bracket, newline, or link -> 0 global pairing impact!
-    if (!unsafeHere && span.singleChunk && edit.start >= span.start && edit.end <= span.end) {
-      const fastChunk = span.singleChunk.tryPatchTextLeaf(
-        edit.start - span.start,
-        edit.end - span.start,
-        delta,
-        edit.insertedText,
-        nextSource.reader,
-        span.start,
-        kinds,
-        probeStart - span.start,
-      )
+    if (span.singleChunk && edit.start >= span.start && edit.end <= span.end) {
+      const outerClosedRawContainer =
+        !inUnsafe &&
+        container.trailing > 0 &&
+        (kindName === 'code' || kindName === 'imagemap' || kindName === 'raw')
+      const fastChunk = !unsafeHere
+        ? (
+            span.singleChunk.tryPatchTextLeaf(
+              edit.start - span.start,
+              edit.end - span.start,
+              delta,
+              edit.insertedText,
+              nextSource.reader,
+              span.start,
+              kinds,
+              probeStart - span.start,
+            ) ??
+            span.singleChunk.tryPatchRawBodyLeaf(
+              edit.start - span.start,
+              edit.end - span.start,
+              delta,
+              edit.insertedText,
+              prev.source.reader,
+              span.start,
+              kinds,
+              false,
+              probeStart - span.start,
+            )
+          )
+        : outerClosedRawContainer
+          ? span.singleChunk.tryPatchRawBodyLeaf(
+              edit.start - span.start,
+              edit.end - span.start,
+              delta,
+              edit.insertedText,
+              prev.source.reader,
+              span.start,
+              kinds,
+              true,
+              probeStart - span.start,
+            )
+          : null
       if (fastChunk) {
         metrics.chunksCreated++
         metrics.bytesAllocated += fastChunk.byteLength
@@ -2859,6 +3111,8 @@ function repairEdit(
       // 1b) Fast-newline CoW path (Enter inside a clean interior text leaf or after spacing/empty_line
       //     within a non-paragraph, non-document container — zero lexing, zero parsing, zero collector!)
       if (
+        !unsafeHere &&
+        !inParagraph &&
         !batchEdits &&
         !proseDraft &&
         prev.dialectConfig.pairing !== 'osu' &&
@@ -2988,7 +3242,7 @@ function repairEdit(
           ? scanIsolatedEdit(
               subOld, subNew, pairing, dialect, subAtStart, subAtEnd, true,
               subPrevChar, subNextChar, inDocument, allowOrphans, inListContainer,
-              prev, subStart,
+              prev, subStart, ancestorKindIds,
             )
           : null
         const crossingGuardOk = pairing === 'osu' ||
@@ -3001,6 +3255,7 @@ function repairEdit(
             const subRoot = parseIntoCollector(subScanned.tokens, prev.dialectConfig, inDocument, subCol, subState)
             const subStackOk =
               !(subScanned.verifyNoDemotedOsu && hasDemotedOsuTag(subScanned.tokens)) &&
+              !(inParagraph && collectorRootBreaksParagraph(subCol, subRoot)) &&
               subState.endAutoClosed === null && (
                 subState.stackDepthAtEnd === 0 ||
                 (inListContainer && subState.stackDepthAtEnd === 1 && subState.topOpenTagId === VNEXT_TAG_STAR)
@@ -3072,6 +3327,7 @@ function repairEdit(
               const body = spliceBranchByOffset(
                 container.body, bodyStart, span.start, span.end, mergedRep, prev.syntax.config.branchFactor, metrics,
               )
+              if (inParagraph && body.utf16Width === 0) return null
               return new VNextContainerNode({
                 occurrenceId: container.occurrenceId,
                 kindId: container.kindId,
@@ -3120,7 +3376,7 @@ function repairEdit(
     const scanned = openBox
       ? scanIsolatedEdit(oldSliceText.slice(chunk.leading(0)), newSliceText.slice(chunk.leading(0)), pairing, dialect, true, true, false, -1, -1, false, false, false)
       : (listNextOk
-          ? scanIsolatedEdit(oldSliceText, newSliceText, pairing, dialect, atStart, atEnd, true, prevChar, nextChar, inDocument, allowOrphans, inListContainer, prev, span.start)
+          ? scanIsolatedEdit(oldSliceText, newSliceText, pairing, dialect, atStart, atEnd, true, prevChar, nextChar, inDocument, allowOrphans, inListContainer, prev, span.start, ancestorKindIds)
           : null)
     let converged: ReturnType<typeof reparseInlineFragment> | undefined
     if (!batchEdits && !scanned && chunk && inDocument && pairing === 'quasar') {
@@ -3220,6 +3476,7 @@ function repairEdit(
     const fragRoot = converged?.root ?? convergedPreParsed?.root ??
       parseIntoCollector(openBox ? newSliceText : (scanned?.tokens ?? convergedQuasarBuf!), prev.dialectConfig, inDocument, col, parseStateOut)
     if (scanned?.verifyNoDemotedOsu && hasDemotedOsuTag(scanned.tokens)) return null
+    if (inParagraph && collectorRootBreaksParagraph(col, fragRoot)) return null
     const outgoingAutoClosedOk =
       convergedPreParsed !== null ||
       (parseStateOut.endAutoClosed === null && convergedOldAutoClosed === null) ||
@@ -3276,6 +3533,7 @@ function repairEdit(
     const body = spliceBranchByOffset(
       container.body, bodyStart, spliceSpanStart, spliceSpanEnd, replacement, prev.syntax.config.branchFactor, metrics,
     )
+    if (inParagraph && body.utf16Width === 0) return null
     return new VNextContainerNode({
       occurrenceId: container.occurrenceId,
       kindId: container.kindId,
@@ -3401,11 +3659,11 @@ function tryRepairInlineWrap(
 }
 
 // Bound speculative work before the ordinary batch fallback, including the
-// proof for edits on one huge leaf. Do not widen to arbitrary "non-brackets":
-// $, line breaks, whitespace-only list prefixes, literal tags and link bodies
-// have source-dependent parser/export semantics.
-const BATCH_PROSE_LEAF = /^[\p{L}\p{M}\p{N}\p{So} ]+$/u
-const MAX_BATCH_PROSE_EDITS = 16
+// proof for edits on one huge leaf. Exclude syntax-bearing characters
+// (`[ ] \n \r $ : / @ # * < > \`) while permitting ordinary prose punctuation
+// so multi-cursor & find-and-replace stay incremental in O(K log N).
+const BATCH_PROSE_LEAF = /^[\p{L}\p{M}\p{N}\p{So} ,.!?;'"()\-_+=]+$/u
+const MAX_BATCH_PROSE_EDITS = 128
 const MAX_BATCH_PROSE_LEAF = 4096
 
 function tryRepairProseBatch(
@@ -3480,12 +3738,7 @@ export function applyBatchEditsToRevision(
   if (descendingEdits.length === 1) return applyEditToRevision(prev, descendingEdits[0], overrideBranchId)
 
   const repaired = tryRepairInlineWrap(prev, descendingEdits, originalEdits, overrideBranchId)
-  if (repaired) {
-    // Preserve the batch callers' flat-source reads (notably Canvas edit).
-    // Only source is materialized; the cold token/syntax work stays local.
-    const text = repaired.source.slice(0, repaired.source.utf16Length)
-    return { ...repaired, source: VNextSourceSnapshot.fromString(text) }
-  }
+  if (repaired) return repaired
 
   const prose = tryRepairProseBatch(prev, descendingEdits, originalEdits, overrideBranchId)
   if (prose) return prose
@@ -3586,10 +3839,16 @@ export function moveTopLevelItem(prev: VNextDocumentRevision, fromIdx: number, t
 }
 
 /**
- * Compaction: merges adjacent underfilled SyntaxChunks (sum <= chunkCapacity) and
- * demotes tiny containers (<= chunkCapacity / 2) while preserving 100% of OccurrenceIds!
+ * In-place revision-ID-preserving syntax compaction: merges adjacent underfilled
+ * SyntaxChunks (sum <= chunkCapacity) and demotes tiny containers (<= chunkCapacity / 2)
+ * while preserving 100% of OccurrenceIds, `source`, `tokenIndex`, and `revisionId`.
  */
-export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevision {
+export function compactSyntaxSnapshot(prev: VNextDocumentRevision): {
+  readonly syntax: VNextSyntaxSnapshot
+  readonly chunksCreated: number
+  readonly branchesCreated: number
+  readonly changed: boolean
+} {
   const flat = flattenTopLevel(prev.syntax.root.body)
   const cap = prev.syntax.config.chunkCapacity
   const kinds = prev.syntax.kinds
@@ -3614,6 +3873,10 @@ export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevis
     }
   }
 
+  if (chunksCreated === 0 && compacted.length === flat.length) {
+    return { syntax: prev.syntax, chunksCreated: 0, branchesCreated: 0, changed: false }
+  }
+
   const metrics = { branchesCreated: 0 }
   const nextBody = buildVNextBranchTree(compacted, prev.syntax.config.branchFactor, metrics)
   const nextRoot = new VNextContainerNode({
@@ -3627,11 +3890,31 @@ export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevis
     isLandmark: false,
     body: nextBody,
   })
+  return {
+    syntax: new VNextSyntaxSnapshot({
+      revisionId: prev.id,
+      root: nextRoot,
+      kinds,
+      config: prev.syntax.config,
+      nextOccurrenceId: prev.syntax.nextOccurrenceId,
+    }),
+    chunksCreated,
+    branchesCreated: metrics.branchesCreated,
+    changed: true,
+  }
+}
+
+/**
+ * Compaction: merges adjacent underfilled SyntaxChunks (sum <= chunkCapacity) and
+ * demotes tiny containers (<= chunkCapacity / 2) while preserving 100% of OccurrenceIds!
+ */
+export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevision {
+  const res = compactSyntaxSnapshot(prev)
   const revId = revisionIdAllocator.allocate()
   const syntax = new VNextSyntaxSnapshot({
     revisionId: revId,
-    root: nextRoot,
-    kinds,
+    root: res.syntax.root,
+    kinds: prev.syntax.kinds,
     config: prev.syntax.config,
     nextOccurrenceId: prev.syntax.nextOccurrenceId,
   })
@@ -3650,8 +3933,8 @@ export function compactRevision(prev: VNextDocumentRevision): VNextDocumentRevis
       replacedChunkIds: [],
       insertedChunkIds: [],
       movedOccurrences: [],
-      chunksCreated,
-      branchesCreated: metrics.branchesCreated,
+      chunksCreated: res.chunksCreated,
+      branchesCreated: res.branchesCreated,
       bytesAllocated: 0,
     },
     dialectConfig: prev.dialectConfig,

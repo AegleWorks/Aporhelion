@@ -608,11 +608,15 @@ export function acquireScratchTokenBuffer(source: string, minCap: number): VNext
   return new VNextTokenBuffer(source, minCap)
 }
 
+/** Drop pooled scratch token buffers above ~2.6 MB so opening one giant doc does not pin RAM forever. */
+const MAX_POOLED_TOKEN_CAP = 131_072
+
 export function releaseScratchTokenBuffer(buf: VNextTokenBuffer): void {
   if (buf === pooledTokenBuf) {
     buf.source = ''
     buf.count = 0
     if (buf.customTags.length > 0) buf.customTags.length = 0
+    if (buf.starts.length > MAX_POOLED_TOKEN_CAP) pooledTokenBuf = null
     pooledTokenBufInUse = false
   }
 }

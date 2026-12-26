@@ -45,6 +45,7 @@ import { VNextDedicatedQueries } from './SemanticOverlays'
 import { VNextTokenIndex, VNextTokenPage, type TokenMonoid } from './TokenIndex'
 import { compressUtf8String, decompressUtf8String, lz4CompressBlock, lz4DecompressBlock } from './fastLz4'
 import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { toTokenResolver } from '../Tokens'
 
 const MAGIC = 0x51565842 // 'QVXB'
 const FORMAT_VERSION_V1 = 1
@@ -59,6 +60,28 @@ const DEFAULT_VIEWPORT_HTML_SPAN = 32_000
 /** Only embed pre-rendered viewport HTML for large documents >= 32 KB (smaller docs render in <0.5 ms). */
 const VIEWPORT_HTML_MIN_CHARS = 32_768
 
+const BLOCK_FLAG_LZ4 = 1
+const VP_FLAG_FOLIO = 1 << 1
+const VP_FLAG_OCC_IDS = 1 << 2
+const VP_FLAG_BLOB_IMAGES = 1 << 3
+const VP_FLAG_NO_BOX_TITLE_BR = 1 << 4
+const VP_MODE_VALID_MASK =
+  BLOCK_FLAG_LZ4 | VP_FLAG_FOLIO | VP_FLAG_OCC_IDS | VP_FLAG_BLOB_IMAGES | VP_FLAG_NO_BOX_TITLE_BR
+
+export interface SerializeVNextViewportOptions {
+  /** UTF-16 end offset for the pre-rendered initial viewport prefix (defaults to 32,000). */
+  readonly end?: number
+  readonly folioMode?: boolean
+  readonly emitOccurrenceIds?: boolean
+  readonly allowBlobImages?: boolean
+  readonly boxTitleLineBreaks?: boolean
+}
+
+export interface SerializeVNextOptions {
+  /** Override pre-rendered initial viewport HTML profile so reopening hits cache on first paint. */
+  readonly viewport?: SerializeVNextViewportOptions
+}
+
 interface CachedTokenPagesWire {
   readonly source: VNextSourceSnapshot
   readonly wire: Uint8Array
@@ -68,6 +91,10 @@ interface CachedViewportHtml {
   readonly source: VNextSourceSnapshot
   readonly theme: DialectConfig['dialect']
   readonly end: number
+  readonly folioMode: boolean
+  readonly emitOccurrenceIds: boolean
+  readonly allowBlobImages: boolean
+  readonly boxTitleLineBreaks: boolean
   readonly rawByteLen: number
   readonly compressed: boolean
   readonly wire: Uint8Array
@@ -97,12 +124,12 @@ export function tryGetCachedViewportHtml(
   if (theme !== cached.theme) return null
   if (
     options.emitNodeIds !== true ||
-    options.emitOccurrenceIds === true ||
-    options.folioMode === true ||
-    options.allowBlobImages === true ||
-    options.boxTitleLineBreaks === false ||
+    Boolean(options.emitOccurrenceIds) !== cached.emitOccurrenceIds ||
+    Boolean(options.folioMode) !== cached.folioMode ||
+    Boolean(options.allowBlobImages) !== cached.allowBlobImages ||
+    (options.boxTitleLineBreaks !== false) !== cached.boxTitleLineBreaks ||
     options.onlyOccurrenceId !== undefined ||
-    options.tokens !== undefined ||
+    (options.tokens !== undefined && toTokenResolver(options.tokens) !== undefined) ||
     options.mediaProxy !== undefined ||
     options.entityLinkResolver !== undefined ||
     options.mentionResolver !== undefined ||
@@ -468,8 +495,6 @@ const CHUNK_FLAG_HAS_LT = 1 << 2
 const CHUNK_FLAG_WIDE_KINDS = 1 << 3
 const CHUNK_FLAG_HAS_AUX = 1 << 4
 const CHUNK_FLAG_IMPLICIT_ROOTS = 1 << 5
-
-const BLOCK_FLAG_LZ4 = 1
 
 function encodeCompactChunkPayload(item: VNextSyntaxChunk): Uint8Array {
   const cachedLazy = item.peekLazyBytes()
@@ -1419,7 +1444,10 @@ function readSnapshotV1(
 
 // ─── Public Serialize / Deserialize (QVXB v2 + Legacy v1) ────────────────────
 
-export function serializeVNextRevision(rev: VNextDocumentRevision): Uint8Array {
+export function serializeVNextRevision(
+  rev: VNextDocumentRevision,
+  options?: SerializeVNextOptions,
+): Uint8Array {
   const sourceText = rev.source.slice(0, rev.source.utf16Length)
   const sourceRaw = SHARED_ENCODER.encode(sourceText)
   const sourceComp = sourceRaw.byteLength >= 48 ? lz4CompressBlock(sourceRaw, sourceRaw.byteLength - 8) : null
@@ -1435,24 +1463,37 @@ export function serializeVNextRevision(rev: VNextDocumentRevision): Uint8Array {
     ? (cachedTokenWire ?? encodeTokenPagesV2(rev.tokenIndex))
     : null
 
-  // Pre-render & LZ4-compress initial viewport HTML for >= 4 KB documents so reopen first-paint
+  // Pre-render & LZ4-compress initial viewport HTML for >= 32 KB documents so reopen first-paint
   // hydrates 0 syntax chunks and finishes renderHtml() in ~0.15 ms!
   let viewportEntry: CachedViewportHtml | null = null
   if (sourceText.length >= VIEWPORT_HTML_MIN_CHARS) {
     const existingVp = VIEWPORT_HTML_CACHE.get(rev.syntax.root)
-    const vpEnd = Math.min(DEFAULT_VIEWPORT_HTML_SPAN, sourceText.length)
+    const vpCfg = options?.viewport
+    const requestedEnd = vpCfg?.end !== undefined ? Math.max(0, Math.min(vpCfg.end, sourceText.length)) : Math.min(DEFAULT_VIEWPORT_HTML_SPAN, sourceText.length)
+    const vpFolio = Boolean(vpCfg?.folioMode)
+    const vpOccIds = Boolean(vpCfg?.emitOccurrenceIds)
+    const vpBlobImages = Boolean(vpCfg?.allowBlobImages)
+    const vpBoxTitleBr = vpCfg?.boxTitleLineBreaks !== false
     if (
       existingVp &&
       existingVp.source === rev.source &&
       existingVp.theme === rev.dialectConfig.dialect &&
-      existingVp.end === vpEnd
+      existingVp.end === requestedEnd &&
+      existingVp.folioMode === vpFolio &&
+      existingVp.emitOccurrenceIds === vpOccIds &&
+      existingVp.allowBlobImages === vpBlobImages &&
+      existingVp.boxTitleLineBreaks === vpBoxTitleBr
     ) {
       viewportEntry = existingVp
-    } else {
+    } else if (requestedEnd > 0) {
       const vpHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
         theme: rev.dialectConfig.dialect,
         emitNodeIds: true,
-        windowRange: { start: 0, end: vpEnd },
+        folioMode: vpFolio,
+        emitOccurrenceIds: vpOccIds,
+        allowBlobImages: vpBlobImages,
+        boxTitleLineBreaks: vpBoxTitleBr,
+        windowRange: { start: 0, end: requestedEnd },
         revision: rev,
         dedicatedQueries: rev.dialectConfig.pairing === 'osu' ? new VNextDedicatedQueries() : undefined,
       })
@@ -1460,7 +1501,11 @@ export function serializeVNextRevision(rev: VNextDocumentRevision): Uint8Array {
       viewportEntry = {
         source: rev.source,
         theme: rev.dialectConfig.dialect,
-        end: vpEnd,
+        end: requestedEnd,
+        folioMode: vpFolio,
+        emitOccurrenceIds: vpOccIds,
+        allowBlobImages: vpBlobImages,
+        boxTitleLineBreaks: vpBoxTitleBr,
         rawByteLen: packed.rawByteLen,
         compressed: packed.compressed,
         wire: packed.data,
@@ -1514,7 +1559,13 @@ export function serializeVNextRevision(rev: VNextDocumentRevision): Uint8Array {
     if (vpThemeCode === 255) payloadWriter.vstr(viewportEntry.theme)
     payloadWriter.varint(viewportEntry.end)
     payloadWriter.varint(viewportEntry.rawByteLen)
-    payloadWriter.u8(viewportEntry.compressed ? BLOCK_FLAG_LZ4 : 0)
+    const vpMode =
+      (viewportEntry.compressed ? BLOCK_FLAG_LZ4 : 0) |
+      (viewportEntry.folioMode ? VP_FLAG_FOLIO : 0) |
+      (viewportEntry.emitOccurrenceIds ? VP_FLAG_OCC_IDS : 0) |
+      (viewportEntry.allowBlobImages ? VP_FLAG_BLOB_IMAGES : 0) |
+      (!viewportEntry.boxTitleLineBreaks ? VP_FLAG_NO_BOX_TITLE_BR : 0)
+    payloadWriter.u8(vpMode)
     payloadWriter.vbytes(viewportEntry.wire)
   }
 
@@ -1625,11 +1676,12 @@ function deserializeVNextRevisionV2(
     const vpEnd = r.varint()
     const vpRawLen = r.varint()
     const vpMode = r.u8()
-    if (vpMode !== 0 && vpMode !== BLOCK_FLAG_LZ4) {
+    if ((vpMode & ~VP_MODE_VALID_MASK) !== 0) {
       throw new PersistenceCorruptionError(`unknown viewport HTML mode ${vpMode}`)
     }
+    const vpCompressed = (vpMode & BLOCK_FLAG_LZ4) !== 0
     const vpWire = r.vbytes()
-    if (vpMode === 0 && vpWire.byteLength !== vpRawLen) {
+    if (!vpCompressed && vpWire.byteLength !== vpRawLen) {
       throw new PersistenceCorruptionError(`viewport HTML length mismatch: ${vpWire.byteLength} != ${vpRawLen}`)
     }
     if (vpEnd > sourceUtf16Len) {
@@ -1638,8 +1690,12 @@ function deserializeVNextRevisionV2(
     cachedViewport = {
       theme: vpTheme,
       end: vpEnd,
+      folioMode: (vpMode & VP_FLAG_FOLIO) !== 0,
+      emitOccurrenceIds: (vpMode & VP_FLAG_OCC_IDS) !== 0,
+      allowBlobImages: (vpMode & VP_FLAG_BLOB_IMAGES) !== 0,
+      boxTitleLineBreaks: (vpMode & VP_FLAG_NO_BOX_TITLE_BR) === 0,
       rawByteLen: vpRawLen,
-      compressed: vpMode === BLOCK_FLAG_LZ4,
+      compressed: vpCompressed,
       wire: vpWire,
       html: null,
     }

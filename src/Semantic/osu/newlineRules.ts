@@ -6,7 +6,6 @@
  * functions: nothing here renders or exports anything.
  */
 
-import type { VNextVisualNode } from '../../VNext/VNextVisualNode'
 import type { BBCodeDialect } from '../../BBCode/tagKinds'
 
 /**
@@ -178,21 +177,6 @@ export const WIDTHLESS_CLOSE: ReadonlySet<string> = new Set(['paragraph', 'group
  * path). See `eatenByClosingTag`.
  */
 export const CROSSABLE_DIV_KINDS: ReadonlySet<string> = new Set(['notice', 'center', 'left', 'right'])
-
-/**
- * Descend through widthless-open wrappers (`paragraph`, `group`) to the
- * FIRST real child, the mirror of how `eatenAfterClosingTag` descends
- * through `WIDTHLESS_CLOSE` to the LAST one. Used only to find a
- * `discarded_box_close` that root normalization left as a paragraph's
- * first child instead of a direct root-level sibling (see Parser.ts).
- */
-export function firstNonWidthlessOpenChild(node: VNextVisualNode): VNextVisualNode {
-  let cur = node
-  while (WIDTHLESS_OPEN.has(cur.kind) && cur.children.length > 0) {
-    cur = cur.children[0]
-  }
-  return cur
-}
 
 export function newlineRule(kind: string): NewlineRule | null {
   const rule = NEWLINE_RULES[kind]
