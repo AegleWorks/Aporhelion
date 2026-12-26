@@ -1386,9 +1386,11 @@ export function renderVNextDocumentHtml(
         return isOsu
           ? [`<div${idAttr} class="well">`, '</div>']
           : [`<div class="${isLyne ? 'lyne-notice notice' : 'notice'}"${idAttr}>`, '</div>']
-      case 'center': return [isOsu ? `<div class="bbcode__align-centre"${idAttr}>` : `<div style="text-align:center;"${idAttr}>`, '</div>']
-      case 'left': return [isOsu ? `<div class="bbcode__align-left"${idAttr}>` : `<div style="text-align:left;"${idAttr}>`, '</div>']
-      case 'right': return [isOsu ? `<div class="bbcode__align-right"${idAttr}>` : `<div style="text-align:right;"${idAttr}>`, '</div>']
+      // `data-text-align` repeats the style for lyne.css: a `:has()` that reads
+      // `style` makes Chrome restyle the page on every inline style write.
+      case 'center': return [isOsu ? `<div class="bbcode__align-centre"${idAttr}>` : `<div style="text-align:center;" data-text-align="center"${idAttr}>`, '</div>']
+      case 'left': return [isOsu ? `<div class="bbcode__align-left"${idAttr}>` : `<div style="text-align:left;" data-text-align="left"${idAttr}>`, '</div>']
+      case 'right': return [isOsu ? `<div class="bbcode__align-right"${idAttr}>` : `<div style="text-align:right;" data-text-align="right"${idAttr}>`, '</div>']
       case 'heading': {
         if (isOsu) {
           const rawWithEq = (storedAttr ?? extractSourceAttrText(source, start, leading)) ?? ''
@@ -1559,7 +1561,8 @@ export function renderVNextDocumentHtml(
       }
       case 'pane': {
         const { align } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
-        return [`<div class="bbcode-pane" data-align="${align}" style="text-align:${align === 'centre' ? 'center' : align};overflow-wrap:anywhere"${idAttr}>`, '</div>']
+        const textAlign = align === 'centre' ? 'center' : align
+        return [`<div class="bbcode-pane" data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere" data-text-align="${textAlign}"${idAttr}>`, '</div>']
       }
       case 'font': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
@@ -1662,8 +1665,9 @@ export function renderVNextDocumentHtml(
           if (!STYLE_ALLOWED_PROPS.has(prop) || /expression\s*\(|javascript:|url\s*\(/i.test(val)) continue
           safeParts.push(`${prop}:${val}`)
         }
+        const textAlign = safeParts.map((part) => /^text-align:(center|left|right)/.exec(part)?.[1]).filter(Boolean).pop()
         return safeParts.length > 0
-          ? [`<span style="${escapeHtml(safeParts.join(';'))}">`, '</span>']
+          ? [`<span style="${escapeHtml(safeParts.join(';'))}"${textAlign ? ` data-text-align="${textAlign}"` : ''}>`, '</span>']
           : ['<span>', '</span>']
       }
       case 'wnotice': {

@@ -365,8 +365,7 @@
 .bbcode-preview.theme-lyne details[style*="text-align:center"] summary,
 .bbcode-preview-lyne details[style*="text-align: center"] summary,
 .bbcode-preview.theme-lyne details[style*="text-align: center"] summary,
-.bbcode-preview-lyne details > summary:has([style*="text-align:center"]),
-.bbcode-preview-lyne details > summary:has([style*="text-align: center"]),
+.bbcode-preview-lyne details > summary:has([data-text-align="center"]),
 .bbcode-preview-lyne details > summary:has(.center) {
   justify-content: center !important;
   text-align: center !important;
@@ -379,7 +378,7 @@
 .bbcode-preview.theme-lyne [style*="text-align: right"] details summary,
 .bbcode-preview-lyne details[style*="text-align:right"] summary,
 .bbcode-preview.theme-lyne details[style*="text-align:right"] summary,
-.bbcode-preview-lyne details > summary:has([style*="text-align:right"]) {
+.bbcode-preview-lyne details > summary:has([data-text-align="right"]) {
   justify-content: flex-end !important;
   text-align: right !important;
 }
@@ -605,16 +604,14 @@
 /* Table header alignments */
 .bb-table .bb-th.bb-th-left,
 .bb-table .bb-th:has(.bb-left),
-.bb-table .bb-th:has([style*="text-align:left"]),
-.bb-table .bb-th:has([style*="text-align: left"]),
+.bb-table .bb-th:has([data-text-align="left"]),
 .bb-left .bb-table .bb-th {
   text-align: left !important;
 }
 
 .bb-table .bb-th.bb-th-left .bb-table-badge,
 .bb-table .bb-th:has(.bb-left) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align:left"]) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align: left"]) .bb-table-badge,
+.bb-table .bb-th:has([data-text-align="left"]) .bb-table-badge,
 .bb-left .bb-table .bb-th .bb-table-badge {
   margin-right: auto !important;
   margin-left: 0 !important;
@@ -623,8 +620,7 @@
 .bb-table .bb-th.bb-th-centered,
 .bb-table .bb-th.bb-th-center,
 .bb-table .bb-th:has(.bb-centre),
-.bb-table .bb-th:has([style*="text-align:center"]),
-.bb-table .bb-th:has([style*="text-align: center"]),
+.bb-table .bb-th:has([data-text-align="center"]),
 .bb-centre .bb-table .bb-th {
   text-align: center !important;
 }
@@ -632,24 +628,21 @@
 .bb-table .bb-th.bb-th-centered .bb-table-badge,
 .bb-table .bb-th.bb-th-center .bb-table-badge,
 .bb-table .bb-th:has(.bb-centre) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align:center"]) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align: center"]) .bb-table-badge,
+.bb-table .bb-th:has([data-text-align="center"]) .bb-table-badge,
 .bb-centre .bb-table .bb-th .bb-table-badge {
   margin: 0 auto !important;
 }
 
 .bb-table .bb-th.bb-th-right,
 .bb-table .bb-th:has(.bb-right),
-.bb-table .bb-th:has([style*="text-align:right"]),
-.bb-table .bb-th:has([style*="text-align: right"]),
+.bb-table .bb-th:has([data-text-align="right"]),
 .bb-right .bb-table .bb-th {
   text-align: right !important;
 }
 
 .bb-table .bb-th.bb-th-right .bb-table-badge,
 .bb-table .bb-th:has(.bb-right) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align:right"]) .bb-table-badge,
-.bb-table .bb-th:has([style*="text-align: right"]) .bb-table-badge,
+.bb-table .bb-th:has([data-text-align="right"]) .bb-table-badge,
 .bb-right .bb-table .bb-th .bb-table-badge {
   margin-left: auto !important;
   margin-right: 0 !important;
