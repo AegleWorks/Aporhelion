@@ -17,6 +17,7 @@ import {
   VNEXT_EXT_HAS_OSU_UNWRAP,
   VNEXT_EXT_HAS_RICH_TITLE,
   VNEXT_EXT_HAS_SYNTHETIC,
+  VNEXT_EXT_HAS_UNBALANCED,
   VNEXT_FLAG_HAS_DOLLAR,
   VNEXT_FLAG_HAS_FONT_SIZE,
   VNEXT_FLAG_HAS_HEADING,
@@ -29,11 +30,21 @@ import { availableOsuCompositionWidth } from '../Composition/compositionSpec'
 import { VNextSourceSnapshot } from './SourceSnapshot'
 import { makeChunkNodeView, makeContainerNodeView } from './VNextCommands'
 import { compileVNextCompositionFromSource } from './VNextComposition'
+import { createDocumentRevision } from './DocumentRevision'
+import { splitBoxAccent } from './VNextBoxAccent'
+import { discardedTagRule } from '../Semantic/osu/newlineRules'
 
 export interface VNextExportOptions {
   readonly target?: 'miliastry' | 'osu' | 'lyne'
   readonly tokens?: TokenSource
   readonly resolveTokens?: boolean
+  /**
+   * How the tree was paired; `'quasar'` by default. Quasar forgives a tag left
+   * open or closed out of order, and osu! prints it, so an export to osu! writes
+   * the pairs the tree has. An osu!-paired tree already is osu!'s reading: its
+   * strays stay as they were typed.
+   */
+  readonly pairing?: 'quasar' | 'osu'
 }
 
 export type VNextExportTarget = NonNullable<VNextExportOptions['target']>
@@ -92,7 +103,8 @@ const OSU_REWRITE_EXT_MASK =
   VNEXT_EXT_HAS_IMAGEMAP |
   VNEXT_EXT_HAS_RICH_TITLE |
   VNEXT_EXT_HAS_DEPRECATED |
-  VNEXT_EXT_HAS_DIAG_ATTR
+  VNEXT_EXT_HAS_DIAG_ATTR |
+  VNEXT_EXT_HAS_UNBALANCED
 
 const OSU_REWRITE_FLAG_MASK =
   VNEXT_FLAG_HAS_HEADING |
@@ -270,6 +282,36 @@ function canonicalizeOsuOpenClose(openRaw: string, closeRaw: string): [string, s
     }
   }
   return [nextOpen, nextClose]
+}
+
+/** osu! tags that take no value: `[b=x]` is not a tag there, and prints as typed. */
+const OSU_BARE_TAGS: ReadonlySet<string> = new Set([
+  'b', 'i', 'u', 's', 'c', 'code', 'spoiler', 'centre', 'left', 'right', 'notice', 'img', 'imagemap',
+])
+
+const NEWLINE_LEAF_RE = /^\r?\n$/
+/** What leaves the next text on a line of its own: a newline or the end of a block. */
+const OSU_LINE_END_RE = /(?:\n|\[\/(?:box|spoilerbox|notice|quote|list|centre|left|right|code|heading|imagemap)\])$/
+/** A value osu! would not read as the editor does, which no flag of the tree reports. */
+const UNREAD_VALUE_RE = /\[(?:(?:b|i|u|s|c|code|spoiler|centre|left|right|notice|imagemap)=|quote=(?!"[^"\]]*"\])|box=[^\]\n]*:#[0-9a-f]{3,6}\])/i
+const LAST_CLOSER_RE = /\[\/[a-z]+\]$/
+const TAG_NAME_RE = /^\[([a-z]+)/
+
+/**
+ * The pair osu! needs for a tag Quasar understood: closed, with no value on a
+ * tag that takes none, and the author of a quote between quotation marks.
+ */
+function repairOsuPair(open: string, close: string): [string, string] {
+  const name = TAG_NAME_RE.exec(open)?.[1]
+  if (name === undefined || !OSU_KNOWN_LOWER_TAGS.has(name)) return [open, close]
+  let nextOpen = open
+  if (OSU_BARE_TAGS.has(name)) {
+    nextOpen = `[${name}]`
+  } else if (name === 'quote' && open !== '[quote]') {
+    const author = extractRawAttr(undefined, open)
+    nextOpen = author ? `[quote="${author}"]` : '[quote]'
+  }
+  return [nextOpen, close || `[/${name}]`]
 }
 
 /** `text` in `color`, or as it is when no outer `[color]` is waiting to be applied. */
@@ -484,6 +526,7 @@ function formatElementForTarget(
   inner: string,
   target: VNextExportTarget,
   tokenResolver?: TokenResolverFn,
+  repairPairs = false,
 ): string {
   const resolvedAttr = tokenResolver && attr ? expandTokenRefs(attr, tokenResolver) : attr
   const resolvedOpen = tokenResolver && openRaw ? expandTokenRefs(openRaw, tokenResolver) : openRaw
@@ -509,11 +552,12 @@ function formatElementForTarget(
     if (kind === 'imagemap' && inner !== '') {
       const head = inner.startsWith('\n') ? '' : '\n'
       const tail = inner.endsWith('\n') ? '' : '\n'
-      const [canonOpen, canonClose] = canonicalizeOsuOpenClose(resolvedOpen || '[imagemap]', closeRaw || '[/imagemap]')
+      const [canonOpen, canonClose] = canonicalizeOsuOpenClose(repairPairs ? '[imagemap]' : resolvedOpen || '[imagemap]', closeRaw || '[/imagemap]')
       return `${canonOpen}${head}${inner}${tail}${canonClose}`
     }
     if (resolvedOpen || closeRaw) {
-      const [canonOpen, canonClose] = canonicalizeOsuOpenClose(resolvedOpen, closeRaw)
+      const canon = canonicalizeOsuOpenClose(resolvedOpen, closeRaw)
+      const [canonOpen, canonClose] = repairPairs ? repairOsuPair(canon[0], canon[1]) : canon
       return `${canonOpen}${inner}${canonClose}`
     }
   } else if (target === 'lyne') {
@@ -547,6 +591,7 @@ function serializeVNextSnapshotToBBCode(
   sourceSnapshot: SourceSnapshot,
   target: VNextExportTarget = 'miliastry',
   tokenResolver?: TokenResolverFn,
+  repairPairs = false,
 ): string {
   const source = sourceForExport(sourceSnapshot)
   const parts: string[] = []
@@ -587,10 +632,16 @@ function serializeVNextSnapshotToBBCode(
     attr: string,
     openRaw: string,
   ): string | undefined => {
-    if (target !== 'osu' || titleSubtree === undefined || (kind !== 'box' && kind !== 'spoilerbox')) return undefined
+    if (target !== 'osu' || (kind !== 'box' && kind !== 'spoilerbox')) return undefined
+    const accented = repairPairs ? splitBoxAccent(richTitleSource(attr || undefined, openRaw), tokenResolver) : null
+    if (accented) {
+      const colored = createDocumentRevision(`[color=${accented.color}]${accented.title}[/color]`)
+      return `=${serializeVNextSnapshotToBBCode(colored.syntax, colored.source, target, tokenResolver, true)}`
+    }
+    if (titleSubtree === undefined) return undefined
     const title = richTitleSource(attr || undefined, openRaw)
     if (title.length !== titleSubtree.utf16Width) return undefined
-    return `=${serializeVNextSnapshotToBBCode(titleSubtree, VNextSourceSnapshot.fromString(title), target, tokenResolver)}`
+    return `=${serializeVNextSnapshotToBBCode(titleSubtree, VNextSourceSnapshot.fromString(title), target, tokenResolver, repairPairs)}`
   }
 
   /**
@@ -760,6 +811,45 @@ function serializeVNextSnapshotToBBCode(
     }
   }
 
+  // A crossed closer is left out: its tag was already closed where the tree ends
+  // it. The newlines osu! would have swallowed around it go with it.
+  let owedNewlines = 0
+  let keepsFirstNewline = false
+  let bodyStart = 0
+
+  const dropCrossedCloser = (text: string): void => {
+    const rule = discardedTagRule(text, 'miliastry')
+    if (rule === null) return
+    if (rule.beforeClose !== 'none') {
+      let dropped = 0
+      while (parts.length > bodyStart && NEWLINE_LEAF_RE.test(parts[parts.length - 1])) {
+        parts.pop()
+        dropped++
+      }
+      // The block before it swallows its own share of them, and must still find it.
+      const block = dropped > 0 && parts.length > 0 ? LAST_CLOSER_RE.exec(parts[parts.length - 1]) : null
+      const share = block ? discardedTagRule(block[0], 'miliastry')?.afterClose ?? 0 : 0
+      for (let i = Math.min(share, dropped); i > 0; i--) parts.push('\n')
+    }
+    owedNewlines = rule.afterClose
+    // It ends the line it stands on, so that line's own newline stays.
+    const before = parts.length > 0 ? parts[parts.length - 1] : ''
+    keepsFirstNewline = before !== '' && !OSU_LINE_END_RE.test(before)
+  }
+
+  /** Whether a dropped closer had already swallowed this leaf. */
+  const swallowsLeaf = (kind: string, text: string): boolean => {
+    if (owedNewlines === 0) return false
+    if ((kind !== 'spacing' && kind !== 'empty_line') || !NEWLINE_LEAF_RE.test(text)) {
+      owedNewlines = 0
+      return false
+    }
+    owedNewlines--
+    const kept = keepsFirstNewline
+    keepsFirstNewline = false
+    return !kept
+  }
+
   const emitChunk = (chunk: VNextSyntaxChunk, baseOff: Utf16Offset) => {
     const cols = readChunkColumnsInternal(chunk)
     const cStart = cols.startDelta
@@ -794,6 +884,22 @@ function serializeVNextSnapshotToBBCode(
         }
         if (target === 'osu' && OSU_UNWRAP_KINDS.has(kind)) {
           return
+        }
+        if (repairPairs) {
+          if (kind === 'discarded_tag' || kind === 'discarded_box_close') {
+            dropCrossedCloser(source.slice(s, s + w))
+            return
+          }
+          if (swallowsLeaf(kind, source.slice(s, s + w))) return
+          const lead = cLead[slot]
+          if (lead > 0 && kind !== 'text') {
+            const tail = s + w - cTrail[slot]
+            parts.push(formatElementForTarget(
+              kind, attr, source.slice(s, s + lead), source.slice(tail, s + w), source.slice(s + lead, tail),
+              target, tokenResolver, true,
+            ))
+            return
+          }
         }
         const raw = source.slice(s, s + w)
         const text = tokenResolver && kind === 'text' ? expandTokenRefs(raw, tokenResolver) : raw
@@ -848,12 +954,17 @@ function serializeVNextSnapshotToBBCode(
 
       const emitWrapped = () => {
         const before = parts.length
+        const outerStart = bodyStart
+        bodyStart = before
+        owedNewlines = 0
         emitChildren()
+        bodyStart = outerStart
+        owedNewlines = 0
         const inner = parts.splice(before).join('')
         const titleAttr = osuBoxTitleAttr(kind, cTitle?.get(slot), attr, openRaw)
         parts.push(titleAttr !== undefined
           ? `[box${titleAttr}]${inner}[/box]`
-          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
+          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver, repairPairs))
       }
 
       const emitNode = () => emitStyleScoped(
@@ -930,12 +1041,17 @@ function serializeVNextSnapshotToBBCode(
 
       const emitWrapped = () => {
         const before = parts.length
+        const outerStart = bodyStart
+        bodyStart = before
+        owedNewlines = 0
         emitBody()
+        bodyStart = outerStart
+        owedNewlines = 0
         const inner = parts.splice(before).join('')
         const titleAttr = osuBoxTitleAttr(kind, item.titleSubtree, attr, openRaw)
         parts.push(titleAttr !== undefined
           ? `[box${titleAttr}]${inner}[/box]`
-          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver))
+          : formatElementForTarget(kind, attr, openRaw, closeRaw, inner, target, tokenResolver, repairPairs))
       }
 
       const emitNode = () => emitStyleScoped(
@@ -1018,15 +1134,17 @@ export function exportVNextBBCode(
   const root = snapshot.root
   const needsTokens = tokenResolver !== undefined && (root.flagsMask & VNEXT_FLAG_HAS_DOLLAR) !== 0
   if (target === 'osu') {
+    const repairPairs = options?.pairing !== 'osu'
     if (
       !needsTokens &&
       snapshot.utf16Width === source.utf16Length &&
       (root.extFlagsMask & OSU_REWRITE_EXT_MASK) === 0 &&
       (root.flagsMask & OSU_REWRITE_FLAG_MASK) === 0
     ) {
-      return readSourcePassThrough(source)
+      const text = readSourcePassThrough(source)
+      if (!repairPairs || !UNREAD_VALUE_RE.test(text)) return text
     }
-    return serializeVNextSnapshotToBBCode(snapshot, source, target, tokenResolver)
+    return serializeVNextSnapshotToBBCode(snapshot, source, target, tokenResolver, repairPairs)
   }
   if (target === 'lyne' || needsTokens) {
     return serializeVNextSnapshotToBBCode(snapshot, source, target, tokenResolver)
