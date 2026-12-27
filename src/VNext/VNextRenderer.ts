@@ -432,6 +432,22 @@ for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   BUILTIN_AFTER_CLOSE[i] = r ? r.afterClose : (BLOCK_NEWLINE_EATER_KINDS.has(k) ? 1 : 0)
 }
 
+/**
+ * Whether rendered HTML has a `<div>` that is not inside another element: a
+ * block in a box title, which stretches the title to the full width
+ * (`data-block-title` in `osu.css`).
+ */
+function hasTopLevelDiv(html: string): boolean {
+  if (html.indexOf('<div') === -1) return false
+  let depth = 0
+  for (const [, close, name] of html.matchAll(/<(\/?)([a-z][a-z0-9]*)(?:"[^"]*"|'[^']*'|[^'">])*>/gi)) {
+    if (close) depth--
+    else if (depth === 0 && name === 'div') return true
+    else if (!/^(?:br|img|hr|input|source|area|wbr)$/i.test(name!)) depth++
+  }
+  return false
+}
+
 function escapeHtml(str: string): string {
   const len = str.length
   let i = 0
@@ -1575,8 +1591,9 @@ export function renderVNextDocumentHtml(
           : (rawTitleHtml.indexOf('\n') !== -1 || rawTitleHtml.indexOf('\r') !== -1 ? rawTitleHtml.replace(/\r\n?|\n/g, '<br>') : rawTitleHtml)
         const bodyNodeAttr = options.emitNodeIds === true && !folioMode ? ` data-node-id="${occId}:body"` : ''
         if (isOsu) {
+          const blockTitleAttr = hasTopLevelDiv(titleHtml) ? ' data-block-title="1"' : ''
           return [
-            `<div${idAttr} class="js-spoilerbox bbcode-spoilerbox"${bareTitleAttr}><a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#"><span class="bbcode-spoilerbox__link-icon"></span><span class="bbcode-spoilerbox__link-text">${titleHtml}</span></a><div${bodyNodeAttr} class="js-spoilerbox__body bbcode-spoilerbox__body">`,
+            `<div${idAttr} class="js-spoilerbox bbcode-spoilerbox"${bareTitleAttr}><a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#"${blockTitleAttr}><span class="bbcode-spoilerbox__link-icon"></span><span class="bbcode-spoilerbox__link-text">${titleHtml}</span></a><div${bodyNodeAttr} class="js-spoilerbox__body bbcode-spoilerbox__body">`,
             '</div></div>',
           ]
         }

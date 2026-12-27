@@ -22,6 +22,20 @@ describe('Quasar vNext — native bidirectional BBCode ↔ HTML node mapping', (
     backend.dispose()
   })
 
+  it('marks an osu! box whose title holds a block, and no other', () => {
+    const marked = (source: string) => {
+      const backend = VNextSyntaxBackend.open(source)
+      const html = backend.renderHtml({ theme: 'osu' })
+      backend.dispose()
+      return html.includes('data-block-title="1"')
+    }
+    expect(marked('[box=My Ca[notice]note[/notice]ja]x[/box]')).toBe(true)
+    expect(marked('[box=Plain]x[/box]')).toBe(false)
+    expect(marked('[box=[b]Bold[/b]]x[/box]')).toBe(false)
+    // The rule this replaced asked for a direct child of the title.
+    expect(marked('[box=[b]a[notice]note[/notice][/b]]x[/box]')).toBe(false)
+  })
+
   it('keeps sibling ids when editing a box title and reparses changed structure', () => {
     const source = '[box=Title]Body[/box]\n[heading]Next[/heading]'
     const backend = VNextSyntaxBackend.open(source)

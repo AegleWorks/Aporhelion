@@ -612,16 +612,18 @@
  * con el texto antes y después en líneas propias, que es como se ve en osu.
  * Con el `inline-flex` de `width: max-content` el bloque se encogía al ancho
  * de su texto. Sólo cuando el título lleva un bloque: los demás títulos
- * siguen siendo la caja flexible de arriba. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:has(> .bbcode-spoilerbox__link-text > div) {
+ * siguen siendo la caja flexible de arriba.
+ * `data-block-title` lo escribe el renderer. Con `:has()` cada nodo insertado en
+ * la app recalculaba el estilo de casi todo el documento. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link[data-block-title] {
   display: block;
   width: auto;
 }
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:has(> .bbcode-spoilerbox__link-text > div) > .bbcode-spoilerbox__link-icon {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link[data-block-title] > .bbcode-spoilerbox__link-icon {
   display: inline-block;
   vertical-align: top;
 }
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:has(> .bbcode-spoilerbox__link-text > div) > .bbcode-spoilerbox__link-text {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link[data-block-title] > .bbcode-spoilerbox__link-text {
   display: inline;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:hover { color: var(--osu-link-hi); border-bottom: none; }
