@@ -45,10 +45,10 @@ const FIXTURES: Record<Flavor, readonly string[]> = {
   ],
 }
 
-const OPTS: Record<Flavor, { revision: Parameters<typeof createDocumentRevision>[1]; render: { theme: 'miliastry' | 'osu' } }> = {
+const OPTS: Record<Flavor, { revision: Parameters<typeof createDocumentRevision>[1]; render: { theme: 'osu' } }> = {
   miliastry: {
     revision: { dialect: 'miliastry', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1 },
-    render: { theme: 'miliastry' },
+    render: { theme: 'osu' },
   },
   osu: {
     revision: { dialect: 'osu', pairing: 'osu', strictMode: false, tagRegistryVersion: 1 },

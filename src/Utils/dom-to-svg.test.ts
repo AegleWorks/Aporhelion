@@ -153,6 +153,29 @@ describe('domToSVGResult — maxHeight cut', () => {
     expect(opened.sort()).toEqual(['d-far', 'd-near'])
   })
 
+  it("opens osu!'s spoilerboxes the same way, and closes them after", () => {
+    root.innerHTML = `
+      <div class="js-spoilerbox s-near" data-top="60"><div data-top="100"></div></div>
+      <div class="js-spoilerbox js-spoilerbox--open s-open" data-top="200"></div>
+      <div class="js-spoilerbox s-far" data-top="6000"></div>
+    `
+    layoutFromDataTop(root)
+    const opened: string[] = []
+    const original = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      for (const box of root.querySelectorAll('.js-spoilerbox--open')) {
+        const name = box.className.match(/\bs-(?:near|open|far)\b/)![0]
+        if (!opened.includes(name)) opened.push(name)
+      }
+      return original(el, pseudo)
+    })
+
+    domToSVGResult(root, { maxHeight: 600 })
+
+    expect(opened.sort()).toEqual(['s-near', 's-open'])
+    expect([...root.querySelectorAll('.js-spoilerbox--open')].map((el) => el.className)).toEqual(['js-spoilerbox js-spoilerbox--open s-open'])
+  })
+
   it('resolves no computed style for elements below the cut', () => {
     const styled: string[] = []
     const original = window.getComputedStyle.bind(window)

@@ -44,7 +44,7 @@ import {
 import { VNextDedicatedQueries } from './SemanticOverlays'
 import { VNextTokenIndex, VNextTokenPage, type TokenMonoid } from './TokenIndex'
 import { compressUtf8String, decompressUtf8String, lz4CompressBlock, lz4DecompressBlock } from './fastLz4'
-import { renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
+import { renderVNextDocumentHtml, vNextLookOf, type VNextRenderOptions } from './VNextRenderer'
 import { toTokenResolver } from '../Tokens'
 
 const MAGIC = 0x51565842 // 'QVXB'
@@ -1477,7 +1477,7 @@ export function serializeVNextRevision(
     if (
       existingVp &&
       existingVp.source === rev.source &&
-      existingVp.theme === rev.dialectConfig.dialect &&
+      existingVp.theme === vNextLookOf(rev.dialectConfig.dialect) &&
       existingVp.end === requestedEnd &&
       existingVp.folioMode === vpFolio &&
       existingVp.emitOccurrenceIds === vpOccIds &&
@@ -1487,7 +1487,7 @@ export function serializeVNextRevision(
       viewportEntry = existingVp
     } else if (requestedEnd > 0) {
       const vpHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
-        theme: rev.dialectConfig.dialect,
+        theme: vNextLookOf(rev.dialectConfig.dialect),
         emitNodeIds: true,
         folioMode: vpFolio,
         emitOccurrenceIds: vpOccIds,
@@ -1500,7 +1500,7 @@ export function serializeVNextRevision(
       const packed = compressUtf8String(vpHtml)
       viewportEntry = {
         source: rev.source,
-        theme: rev.dialectConfig.dialect,
+        theme: vNextLookOf(rev.dialectConfig.dialect),
         end: requestedEnd,
         folioMode: vpFolio,
         emitOccurrenceIds: vpOccIds,

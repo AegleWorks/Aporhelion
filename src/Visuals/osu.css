@@ -25,13 +25,13 @@
   overflow-wrap: break-word;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) a {
-  color: #7EB8E0;
+  color: var(--osu-link);
   text-decoration: none;
   transition: border-color 0.15s, color 0.15s;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) a:hover {
-  color: #94C8EA;
-  border-bottom: 1px solid rgba(126,184,224,0.7);
+  color: var(--osu-link-hi);
+  border-bottom: 1px solid var(--osu-link-hi);
 }
 /*
  * A blank line is as tall as a line of the block that holds it, whatever [size]
@@ -88,14 +88,15 @@
 
 /* ─── Headings ───────────────────────────────────────── */
 
+/* `[heading]` no es blanco en osu: es `l1`. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) h2 {
-  font-size: 23.1px;
+  font-size: 1.5em;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--osu-l1);
   margin: 10px 0 0 0;
   padding: 0;
-  line-height: 1;
-  letter-spacing: -0.02em;
+  line-height: 1.1;
+  letter-spacing: normal;
 }
 
 /* ─── Blockquotes ────────────────────────────────────── */
@@ -105,7 +106,8 @@
   margin: 0 0 20px 0;
   border: none;
   position: relative;
-  color: #ffffff;
+  /* La cita no lleva acento: el texto Y la barra son `c2`. */
+  color: var(--osu-c2);
   font-style: normal;
   background: none;
 }
@@ -120,7 +122,7 @@
   width: 2px;
   height: 100%;
   border-radius: 10000px;
-  background-color: var(--osu-accent);
+  background-color: var(--osu-c2);
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) blockquote h4 {
   font-size: inherit;
@@ -144,8 +146,9 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) pre {
   padding: 10px;
   margin: 0 0 10px 0;
-  background: var(--osu-code-bg);
-  border: 1px solid var(--osu-code-border);
+  /* `b5` y sin borde. */
+  background: var(--osu-b5);
+  border: none;
   border-radius: 8px;
   /* osu! wraps a long line instead of scrolling it (osu-web `bbcode.less`:
    * `pre { white-space: pre-wrap }` under a `.bbcode` with
@@ -166,28 +169,19 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) code.inline {
   font-family: 'JetBrains Mono', monospace;
   font-size: 13px;
-  padding: 1px 5px;
-  background: rgba(255,255,255,0.06);
-  border: 1px solid rgba(255,255,255,0.1);
+  padding: 1px 4px;
+  background: var(--osu-b5);
+  border: none;
   border-radius: 4px;
   color: inherit;
-}
-
-/* ─── Notice ─────────────────────────────────────────── */
-
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .notice {
-  padding: 19px;
-  background: rgba(0, 0, 0, 0.3);
-  border: 2px solid rgba(255, 231, 250, 0.202);
-  border-radius: 4px;
-  color: #ffffff;
 }
 
 /* ─── Spoiler ────────────────────────────────────────── */
 
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .spoiler {
-  background: #111111;
-  color: #111111;
+  /* Negro puro sobre negro puro, no un gris. */
+  background: #000;
+  color: #000;
   cursor: pointer;
   padding: 0 4px;
   border-radius: 3px;
@@ -202,32 +196,6 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .spoiler::selection {
   color: #ffffff;
   background: #555555;
-}
-
-/* ─── Box / Spoilerbox ───────────────────────────────── */
-
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) details {
-  padding: 0;
-  background: none;
-  border: none;
-  border-radius: 0;
-}
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) details summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: var(--osu-accent);
-  font-size: 13px;
-  user-select: none;
-}
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) details[open] {
-  padding-bottom: 0;
-}
-/* El cuerpo de la caja sangra como el de osu (`.bbcode-spoilerbox__body`:
- * 10px arriba, 20px a la izquierda). Sin él el texto tenía 20px más de ancho
- * y partía las líneas una palabra más tarde que osu (medido con app.css). */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-box-body {
-  margin-top: 10px;
-  padding-left: 20px;
 }
 
 /* ─── Lists ──────────────────────────────────────────── */
@@ -252,12 +220,14 @@
 }
 
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) ul {
-  margin: 0;
+  /* osu-web: `.bbcode ul, .bbcode ol { margin-bottom: 10px }` (0,1,1) le gana a
+   * `.bbcode__list-title { margin: 0 }` (0,1,0), así que las tituladas también. */
+  margin: 0 0 10px;
   padding-left: var(--bb-list-indent, 20px);
   list-style: disc var(--bb-list-position, outside);
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) ol {
-  margin: 0;
+  margin: 0 0 10px;
   padding-left: var(--bb-list-indent, 20px);
   list-style: decimal var(--bb-list-position, outside);
 }
@@ -266,15 +236,11 @@
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode__list-title {
   list-style: none;
-  margin: 0;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) li {
   margin: 0;
   line-height: 1.5;
   display: list-item;
-}
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) li::marker {
-  color: var(--osu-accent);
 }
 
 /* ─── Media ──────────────────────────────────────────── */
@@ -305,38 +271,6 @@
   display: inline-block;
   width: 100%;
   max-width: 420px;
-}
-
-/* ─── Image Map ──────────────────────────────────────── */
-
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-imagemap,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .imagemap-container {
-  display: inline-block;
-  position: relative;
-  max-width: 100%;
-  overflow: hidden;
-}
-
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-imap-area,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .imagemap-area {
-  position: absolute;
-  display: block;
-  border-radius: 6px;
-  border: 1.5px dashed rgba(255, 173, 210, 0.7);
-  background: rgba(255, 173, 210, 0.18);
-  transition: all 180ms cubic-bezier(0.4, 0, 0.2, 1);
-  text-decoration: none;
-  cursor: pointer;
-  box-sizing: border-box;
-}
-
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-imap-area:hover,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .imagemap-area:hover {
-  border-style: solid;
-  border-color: rgba(255, 173, 210, 1);
-  background: rgba(255, 173, 210, 0.38);
-  transform: scale(1.02);
-  z-index: 10;
 }
 
 /* ─── Decorative / Fun Styles ────────────────────────── */
@@ -395,12 +329,12 @@
   padding: 0;
 }
 
-/* ─── Vocabulario de clases del dialecto osu ──────────────────────────────
+/* ─── Las clases de osu! ──────────────────────────────────────────────────
  *
- * Con `dialect: 'osu'` el renderer emite los nombres de clase reales de osu!
- * (`well`, `js-spoilerbox`, `imagemap__link`, …) en vez de los de Miliastry
- * (`notice`, `imagemap-container`, …). Sobre osu.ppy.sh eso basta: su propia
- * hoja los pinta. Fuera de ahí —el preview de la app, el HTML autónomo de
+ * El renderer emite los nombres de clase reales de osu! (`well`,
+ * `js-spoilerbox`, `imagemap__link`, …), en su dialecto y en el de Miliastry:
+ * es un solo look (`vNextLookOf`). Sobre osu.ppy.sh eso basta: su propia hoja
+ * los pinta. Fuera de ahí —el preview de la app, el HTML autónomo de
  * `scripts/osu-inject.ts`— no hay nadie, y estas reglas son ese nadie.
  *
  * ── Un solo parámetro, como osu ──────────────────────────────────────
@@ -421,10 +355,6 @@
  * mezclaban morados de osu sobre un fondo rosa nuestro, que se veía «casi
  * bien» y por eso no saltaba. Un host puede fijar `--base-hue` para forzar
  * otro.
- *
- * Las reglas de arriba (`.notice`, `.imagemap-container`, `.imagemap-area`)
- * siguen vivas: son los nombres que emiten los dialectos miliastry y lyne.
- * Esta sección añade, no reemplaza.
  */
 
 /* Qué sigue al tono y qué no: EL CONTENIDO SIGUE, LAS SEÑALES NO.
@@ -463,84 +393,9 @@
   --osu-l1: hsl(var(--osu-hue), 40%, 80%);
   --osu-l3: hsl(var(--osu-hue), 40%, 70%);
 
-  /* El acento del cuerpo en el look de MILIASTRY: filo de las citas,
-   * marcador de lista, título de `details`. Era el literal `#D194B3`, que es
-   * exactamente hsl(330,40%,70%) — o sea `l3`. osu usa otros roles en esos
-   * mismos elementos; ver el bloque `[data-dialect="osu"]` más abajo. */
-  --osu-accent:      var(--osu-l3);
-  /* Superficie del bloque de código y su filo, look de Miliastry. Eran
-   * `#1C1719` —hsl(336,10%,10%), que es `b6`— y `#43383A`. Este último
-   * estaba en el tono 349, fuera de la familia; al derivarlo se corrige. */
-  --osu-code-bg:     var(--osu-b6);
-  --osu-code-border: hsl(var(--osu-hue),  9%, 24%);
   /* Adorno `.flower`: era `#F0A0C0`, hsl(336,73%,78%). Es de Miliastry, osu
    * no tiene nada parecido. */
   --osu-bloom:       hsl(var(--osu-hue), 73%, 78%);
-}
-
-/* Los enlaces de osu son del mismo morado que los perfiles, no azules. El
- * azul de la sección base es el look de Miliastry, así que sólo se pisa
- * cuando el preview declara el dialecto osu. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] a { color: var(--osu-link); }
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] a:hover { color: var(--osu-link-hi); border-bottom-color: var(--osu-link-hi); }
-
-/* ── Roles de osu para el cuerpo del documento ────────────────────────────
- * Fuente: `resources/css/bbcode.less` de osu-web, cruzada con la escalera
- * medida en su página. Estos elementos tienen en Miliastry el acento rosa
- * (`--osu-accent`), que es el look de la casa; bajo el dialecto osu mandan
- * los roles de osu, igual que ya pasa arriba con los enlaces.
- */
-
-/* La cita no lleva acento: el texto Y la barra son `c2`. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] blockquote {
-  color: var(--osu-c2);
-}
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] blockquote::before {
-  background-color: var(--osu-c2);
-}
-
-/* El bloque de código es `b5` y NO lleva borde. El nuestro usaba `b6` con un
- * filo, que es más oscuro y más marcado que el de osu. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] pre {
-  background: var(--osu-b5);
-  border: none;
-}
-
-/* El código en línea también es `b5`, plano: ni veladura blanca ni filo. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] code.inline {
-  background: var(--osu-b5);
-  border: none;
-  padding: 1px 4px;
-}
-
-/* `[heading]` no es blanco en osu, es `l1`, y mide 1.5em con line-height 1.1
- * (sin el `letter-spacing: -0.02em` del look de Miliastry). */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] h2 {
-  color: var(--osu-l1);
-  font-size: 1.5em;
-  line-height: 1.1;
-  letter-spacing: normal;
-}
-/* In real osu-web CSS, `.bbcode ul, .bbcode ol { margin-bottom: 10px }` (0,1,1)
- * beats `.bbcode__list-title { margin: 0 }` (0,1,0), so titled lists keep the
- * 10px bottom margin. Keep the same specificity outcome under `[data-dialect="osu"]`. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ul,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ul.bbcode__list-title,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] ol.bbcode__list-title {
-  margin: 0 0 10px 0;
-}
-
-/* osu no le da color al marcador de lista: hereda el del texto. El rosa es
- * cosa nuestra. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] li::marker {
-  color: inherit;
-}
-
-/* El spoiler de osu es negro puro sobre negro puro, no un gris. */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne)[data-dialect="osu"] .spoiler {
-  background: #000;
-  color: #000;
 }
 
 /* Notice — osu lo llama `well`.
@@ -565,22 +420,14 @@
 }
 
 /* Spoilerbox — estructura div > a(icono + texto) + div(cuerpo) */
-/* osu no le pone caja propia al contenedor: el `margin: 8px 0` que trae
- * `features/BBCode/styles.css` para el look de Miliastry sumaba 16px por
- * caja (19 en una userpage real). Se declara a cero en vez de confiar en
- * la especificidad, que aquí sólo ganaba en `display`. */
+/* osu no le pone caja propia al contenedor. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox { display: block; margin: 0; padding: 0; }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link {
   display: inline-flex;
   /* Lo de osu tal cual (su `.bbcode-spoilerbox__link`): sin `gap`, sin
    * `align-items` —`stretch`, así que el icono se queda ARRIBA, junto a la
    * primera línea del título— y con `flex-wrap`, `width: max-content` y
-   * `max-width: 100%`. `features/BBCode/styles.css` trae para el look de
-   * Miliastry un `gap: 8px`, un `align-items: center` y, dentro de `[centre]`,
-   * un `justify-content: center`, y se colaban aquí: el título entero salía
-   * corrido 8px, y en un título con un bloque dentro (`[box=Mi Ca[notice]…`)
-   * la flecha quedaba centrada a media altura. Medido contra el `app.css` de
-   * osu en Chromium. */
+   * `max-width: 100%`. Medido contra el `app.css` de osu en Chromium. */
   gap: 0;
   align-items: stretch;
   justify-content: normal;
@@ -594,8 +441,6 @@
   font-weight: 700;
   text-decoration: none;
   cursor: pointer;
-  /* osu lo deja al 100%; `features/BBCode/styles.css` lo baja a 0.85em para el
-   * look de Miliastry. Bajo este dialecto manda el de osu. */
   font-size: 1em;
   line-height: inherit;
   /* Un `inline-flex` se alinea sobre la línea base del texto, así que el
@@ -626,12 +471,14 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link[data-block-title] > .bbcode-spoilerbox__link-text {
   display: inline;
 }
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:hover { color: var(--osu-link-hi); border-bottom: none; }
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link:hover { color: var(--osu-link-hi); border-bottom: none; text-decoration: underline; }
+/* `flex: 1`, como osu: un título largo parte línea al lado de la flecha, no debajo. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link-text { flex: 1; }
 
 /* El icono de osu es un glifo de Font Awesome 5, que no distribuimos. Este es
  * un triángulo CSS equivalente: apunta a la derecha cerrado y rota al abrir.
- * osu cambia de glifo en vez de rotar; el efecto leído es el mismo. Hereda
- * `currentColor`, así que sigue al tono sin declarar nada. */
+ * osu cambia de glifo en vez de rotar; el efecto leído es el mismo. Va en `c1`,
+ * no en el color del título, que puede ser del autor. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-spoilerbox__link-icon {
   display: block;
   position: relative;
@@ -646,7 +493,7 @@
   left: 5px;
   width: 0;
   height: 0;
-  border-left: 5px solid currentColor;
+  border-left: 5px solid var(--osu-text);
   border-top: 4px solid transparent;
   border-bottom: 4px solid transparent;
   transform: translateY(-50%);

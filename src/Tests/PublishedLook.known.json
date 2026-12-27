@@ -1,0 +1,19 @@
+[
+  "osu-cases/attrs-unexpected.bbcode",
+  "osu-cases/box-title-closes-ancestor.bbcode",
+  "osu-cases/box-title-opener-late-closer.bbcode",
+  "osu-cases/box-title-opener-order.bbcode",
+  "osu-cases/box-title-opener-sealed.bbcode",
+  "osu-cases/box-title-opener-surplus.bbcode",
+  "osu-cases/box-title-surplus-closer.bbcode",
+  "osu-cases/bracket-newline.bbcode",
+  "osu-cases/c-edges.bbcode",
+  "osu-cases/heading-block-content.bbcode",
+  "osu-cases/image-empty.bbcode",
+  "osu-cases/imagemap-inline.bbcode",
+  "osu-cases/list-quote-orphan-closer.bbcode",
+  "osu-cases/list-title-inline-wrapper.bbcode",
+  "osu-cases/single-line-over-imagemap.bbcode",
+  "osu-cases/url-closure.bbcode",
+  "osu-cases/url-nested-anchor.bbcode"
+]

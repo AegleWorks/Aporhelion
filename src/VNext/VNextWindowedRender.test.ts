@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { applyEditToRevision, createDocumentRevision } from './DocumentRevision'
 import { tryPatchVNextFastProse } from './VNextBlockPatcher'
-import { renderVNextDocumentHtml } from './VNextRenderer'
+import { vNextLookOf, renderVNextDocumentHtml } from './VNextRenderer'
 import { walkTopLevel } from './SyntaxCursor'
 
 /**
@@ -25,7 +25,7 @@ const open = (source: string, mode: Mode): Revision =>
   createDocumentRevision(source, { ...mode, strictMode: false, tagRegistryVersion: 1 })
 
 const optionsFor = (mode: Mode, folioMode = true) =>
-  ({ theme: mode.dialect, folioMode, emitOccurrenceIds: true, emitNodeIds: true }) as const
+  ({ theme: vNextLookOf(mode.dialect), folioMode, emitOccurrenceIds: true, emitNodeIds: true }) as const
 
 function render(rev: Revision, mode: Mode, folioMode: boolean, windowRange?: { start: number; end: number }): string {
   return renderVNextDocumentHtml(rev.syntax, rev.source, { ...optionsFor(mode, folioMode), revision: rev, windowRange })

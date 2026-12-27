@@ -13,7 +13,7 @@ const BASE_OPTS = {
 }
 
 const RENDER_OPTS = {
-  theme: 'miliastry' as const,
+  theme: 'osu' as const,
   folioMode: true,
   emitOccurrenceIds: true,
   emitNodeIds: true,
@@ -65,7 +65,7 @@ describe('tryPatchVNextFastProse multi-revision surgical parity', () => {
     const boxes = container.querySelectorAll('details, .js-spoilerbox')
     const secondBox = boxes[1] as HTMLElement
     expect(secondBox).toBeTruthy()
-    secondBox.setAttribute('open', '')
+    secondBox.classList.add('js-spoilerbox--open')
     const firstElBefore = container.firstElementChild
     const lastElBefore = container.lastElementChild
 
@@ -80,9 +80,9 @@ describe('tryPatchVNextFastProse multi-revision surgical parity', () => {
     expect(patched).toBe(true)
     expect(container.firstElementChild).toBe(firstElBefore)
     expect(container.lastElementChild).toBe(lastElBefore)
-    expect(secondBox.hasAttribute('open')).toBe(true)
+    expect(secondBox.classList.contains('js-spoilerbox--open')).toBe(true)
 
-    secondBox.removeAttribute('open')
+    secondBox.classList.remove('js-spoilerbox--open')
     expect(container.innerHTML).toBe(fullHtml(rev1))
   })
 

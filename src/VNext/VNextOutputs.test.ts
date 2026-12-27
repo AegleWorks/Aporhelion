@@ -32,7 +32,7 @@ function makeRev(source: string, dialect: 'osu' | 'miliastry' | 'lyne' = 'lyne')
 }
 
 describe('VNextOutputs (SVG, Markdown, Raster & Visuals)', () => {
-  it.each(['osu', 'miliastry', 'lyne'] as const)('lays out three centered text panes in the %s preview theme', (theme) => {
+  it.each(['osu', 'lyne'] as const)('lays out three centered text panes in the %s preview theme', (theme) => {
     const source = [
       '[composition width=680]',
       '[pane=centre]', '[b]Setup[/b]', '[url=https://example.com]Laptop[/url]', '[/pane]',

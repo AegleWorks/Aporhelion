@@ -1427,6 +1427,9 @@ export function tryPatchVNextFastProse(
     return false
   }
   if (!targetEl || renderOccId === null) return false
+  // osu! draws the text before the first `[*]` as a list of its own, so that
+  // `[list]` is two elements: the one with its id is not all there is to replace.
+  if (targetEl.previousElementSibling?.classList.contains('bbcode__list-title')) return false
 
   const subtreeHtml = renderVNextDocumentHtml(rev.syntax, rev.source, {
     ...renderOptions,

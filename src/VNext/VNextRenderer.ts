@@ -20,6 +20,7 @@ import { NEWLINE_RULES, WIDTHLESS_CLOSE, WIDTHLESS_OPEN } from '../Semantic/osu/
 import { isBlockKind } from '../Syntax/blockKinds'
 import type { NodeKind } from '../Types/core'
 import { VNextNewlineCarry } from './VNextNewlineCarry'
+import { splitBoxAccent } from './VNextBoxAccent'
 import {
   CODE_LEAF_PREFIX,
   SWALLOWED_NEWLINE_ATTR,
@@ -82,7 +83,6 @@ const MEDIA_PROXY_EXT_MASK =
   VNEXT_EXT_HAS_AUDIO |
   VNEXT_EXT_HAS_IMAGEMAP |
   VNEXT_EXT_HAS_OSU_CARD
-const BOX_TITLE_ACCENT_RE = /:(#[0-9A-Fa-f]{6}|#[0-9A-Fa-f]{3}|\$[a-zA-Z0-9_-]+)$/
 const STYLE_ALLOWED_PROPS = new Set([
   'display', 'opacity', 'color', 'background', 'background-color', 'padding', 'margin',
   'border', 'border-radius', 'font-weight', 'font-size', 'text-align', 'gap',
@@ -692,7 +692,7 @@ function renderImagemapHtml(
       const href = osuPurifiedHref(areaUrl)
       areas += url === '#'
         ? `<span class="imagemap__link"${attr} style="${pos}"${title}></span>`
-        : `<a class="imagemap__link"${attr}${href ? ` href="${escapeHtml(href)}"` : ''} style="${pos}"${title}></a>`
+        : `<a class="imagemap__link"${attr}${href ? ` href="${escapeHtml(href)}" target="_blank" rel="noopener"` : ''} style="${pos}"${title}></a>`
     } else {
       areas += `<a href="${escapeHtml(areaUrl)}" target="_blank" rel="noopener" class="imagemap-area bbcode-imap-area"${attr} style="position:absolute;left:${x}%;top:${y}%;width:${w}%;height:${h}%;" title="${escapeHtml(label || 'Link')}"></a>`
     }
@@ -785,8 +785,8 @@ export interface VNextRenderOptions extends VNextExternalResolvers {
   readonly allowBlobImages?: boolean
   /** Render author-entered newlines in box titles as visible breaks. */
   readonly boxTitleLineBreaks?: boolean
-  /** Visual theme for markup classes ('osu' | 'lyne' | 'miliastry'). Default: 'osu'. */
-  readonly theme?: 'osu' | 'lyne' | 'miliastry'
+  /** Whose markup the page is written in; see {@link vNextLookOf}. Default: 'osu'. */
+  readonly theme?: VNextLook
   /** Optional revision + dedicatedQueries to enable OsuSemanticOverlay (OsuTitleClaims). */
   readonly revision?: VNextDocumentRevision
   readonly dedicatedQueries?: VNextDedicatedQueries
@@ -803,6 +803,16 @@ export interface VNextRenderOptions extends VNextExternalResolvers {
 }
 
 /** Static HTML rendering for a standalone BBCode string. */
+/** Whose page the HTML looks like. */
+export type VNextLook = 'osu' | 'lyne'
+
+/**
+ * The look a dialect is shown with. Miliastry's dialect adds tags to osu!'s and
+ * is published there, so it has no look of its own: what the editor shows is
+ * what osu! will print (`Tests/PublishedLook.test.ts`).
+ */
+export const vNextLookOf = (dialect: DialectConfig['dialect']): VNextLook => (dialect === 'lyne' ? 'lyne' : 'osu')
+
 export function renderVNextSourceHtml(
   source: string,
   options: VNextRenderOptions & Partial<DialectConfig> = {},
@@ -812,7 +822,7 @@ export function renderVNextSourceHtml(
     pairing = 'quasar',
     strictMode = false,
     tagRegistryVersion = options.pluginRegistry?.version ?? 1,
-    theme = dialect,
+    theme = vNextLookOf(dialect),
   } = options
   const revision = createDocumentRevision(source, { dialect, pairing, strictMode, tagRegistryVersion })
   const dedicatedQueries =
@@ -862,7 +872,9 @@ export function renderVNextDocumentHtml(
   const inlineNodeAttr = (id: OccurrenceId) => (emitNodeIds ? ` data-node-id="${id}"` : '')
   const theme = options.theme ?? 'osu'
   const isLyne = theme === 'lyne'
-  const isOsu = theme === 'osu'
+  const isOsu = !isLyne
+  // `[box=Title:#hex]` is not osu!'s: a page in its own dialect prints it as typed.
+  const readsBoxAccent = isLyne || options.revision?.dialectConfig.dialect !== 'osu'
   const tokenResolver = options.tokens ? toTokenResolver(options.tokens) : null
   const plugins = options.pluginRegistry
   const hasOsuTitleClaims = Boolean(
@@ -877,12 +889,13 @@ export function renderVNextDocumentHtml(
     !options.timestampResolver &&
     !options.entityLinkResolver
   const baseRenderKey =
-    ((isOsu ? 0 : isLyne ? 1 : 2) << 3) |
+    (isLyne ? 8 : 0) |
     (emitIds ? 4 : 0) |
     (emitNodeIds ? 2 : 0) |
     (folioMode ? 1 : 0) |
     (options.allowBlobImages === true ? 1024 : 0) |
-    (options.boxTitleLineBreaks === false ? 2048 : 0)
+    (options.boxTitleLineBreaks === false ? 2048 : 0) |
+    (readsBoxAccent ? 0 : 4096)
   const activeClaimedTags = new Map<OccurrenceId, string>()
   const carry = new VNextNewlineCarry()
   let suppressAutolinkDepth = 0
@@ -1441,12 +1454,12 @@ export function renderVNextDocumentHtml(
           const header = raw ? `<div style="margin-bottom:8px"><strong>${escapeHtml(raw)} wrote:</strong></div>` : ''
           return [`<blockquote${idAttr}>${header}`, '</blockquote>']
         }
-        return [`<blockquote class="${isLyne ? 'lyne-quote' : 'bbcode-quote'}"${idAttr}>`, '</blockquote>']
+        return [`<blockquote class="lyne-quote"${idAttr}>`, '</blockquote>']
       }
       case 'notice':
         return isOsu
           ? [`<div${idAttr} class="well">`, '</div>']
-          : [`<div class="${isLyne ? 'lyne-notice notice' : 'notice'}"${idAttr}>`, '</div>']
+          : [`<div class="lyne-notice notice"${idAttr}>`, '</div>']
       // `data-text-align` repeats the style for lyne.css: a `:has()` that reads
       // `style` makes Chrome restyle the page on every inline style write.
       case 'center': return [isOsu ? `<div class="bbcode__align-centre"${idAttr}>` : `<div style="text-align:center;" data-text-align="center"${idAttr}>`, '</div>']
@@ -1458,7 +1471,7 @@ export function renderVNextDocumentHtml(
           const bareAttr = rawWithEq.startsWith('=') && rawWithEq.length > 1 ? '' : ' data-bare-level="1"'
           return [`<h2${idAttr}${bareAttr}>`, '</h2>']
         }
-        return [`<h2 class="${isLyne ? 'lyne-heading' : 'bbcode-heading'}"${idAttr}>`, '</h2>']
+        return [`<h2 class="lyne-heading"${idAttr}>`, '</h2>']
       }
       case 'list': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
@@ -1479,7 +1492,7 @@ export function renderVNextDocumentHtml(
       case 'font_size': {
         const raw = unquoteAttribute(readAttrValue(source, start, leading, storedAttr))
         const resolved = tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw
-        const clamped = isLyne ? resolved : clampFontSizeForRender(resolved, isOsu ? 'osu' : 'miliastry')
+        const clamped = isLyne ? resolved : clampFontSizeForRender(resolved, 'osu')
         const safe = sanitizeFontSize(clamped)
         return safe ? [`<span${inlineIdAttr} style="font-size:${safe}%;">`, '</span>'] : [`<span${inlineIdAttr}>`, '</span>']
       }
@@ -1509,9 +1522,7 @@ export function renderVNextDocumentHtml(
             '</a>',
           ]
         }
-        const url = isLyne
-          ? `/u/${encodeURIComponent(val || innerText)}`
-          : `https://osu.ppy.sh/users/${escapeHtml(val || innerText)}`
+        const url = `/u/${encodeURIComponent(val || innerText)}`
         return [`<strong${entity}><a${inlineIdAttr} href="${url}" target="_blank" rel="noopener">`, '</a></strong>']
       }
       case 'box':
@@ -1537,20 +1548,12 @@ export function renderVNextDocumentHtml(
         let displayTitle = hasExplicitEq ? (isOsu ? rawAttr : unquoteAttribute(rawAttr)) : (rawAttr || defaultLabel)
         let boxAccentColor: string | null = null
         let titleAttrForSubtree = rawAttr
-        if (!isOsu && hasExplicitEq) {
-          const accentMatch = BOX_TITLE_ACCENT_RE.exec(displayTitle)
-          if (accentMatch) {
-            const candidate = accentMatch[1]
-            const resolvedAccent = tokenResolver ? (resolveTokenValue(candidate, tokenResolver) ?? candidate) : candidate
-            const safeAccent = sanitizeColor(resolvedAccent)
-            if (safeAccent) {
-              boxAccentColor = safeAccent
-              displayTitle = displayTitle.slice(0, accentMatch.index)
-              if (titleSubtree) {
-                const rawAccentMatch = BOX_TITLE_ACCENT_RE.exec(rawAttr)
-                if (rawAccentMatch) titleAttrForSubtree = rawAttr.slice(0, rawAccentMatch.index)
-              }
-            }
+        if (readsBoxAccent && hasExplicitEq) {
+          const accented = splitBoxAccent(displayTitle, tokenResolver)
+          if (accented) {
+            boxAccentColor = accented.color
+            displayTitle = accented.title
+            if (titleSubtree) titleAttrForSubtree = splitBoxAccent(rawAttr, tokenResolver)?.title ?? rawAttr
           }
         }
         const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
@@ -1591,26 +1594,18 @@ export function renderVNextDocumentHtml(
           : (rawTitleHtml.indexOf('\n') !== -1 || rawTitleHtml.indexOf('\r') !== -1 ? rawTitleHtml.replace(/\r\n?|\n/g, '<br>') : rawTitleHtml)
         const bodyNodeAttr = options.emitNodeIds === true && !folioMode ? ` data-node-id="${occId}:body"` : ''
         if (isOsu) {
+          const paintedTitle = boxAccentColor ? `<span style="color:${boxAccentColor};">${titleHtml}</span>` : titleHtml
           const blockTitleAttr = hasTopLevelDiv(titleHtml) ? ' data-block-title="1"' : ''
           return [
-            `<div${idAttr} class="js-spoilerbox bbcode-spoilerbox"${bareTitleAttr}><a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#"${blockTitleAttr}><span class="bbcode-spoilerbox__link-icon"></span><span class="bbcode-spoilerbox__link-text">${titleHtml}</span></a><div${bodyNodeAttr} class="js-spoilerbox__body bbcode-spoilerbox__body">`,
+            `<div${idAttr} class="js-spoilerbox bbcode-spoilerbox"${bareTitleAttr}><a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#"${blockTitleAttr}><span class="bbcode-spoilerbox__link-icon"></span><span class="bbcode-spoilerbox__link-text">${paintedTitle}</span></a><div${bodyNodeAttr} class="js-spoilerbox__body bbcode-spoilerbox__body">`,
             '</div></div>',
           ]
         }
-        if (isLyne) {
-          const lyneStyle = boxAccentColor
-            ? ` style="--box-accent:${boxAccentColor};--box-border:initial;--box-bg:initial;"`
-            : ''
-          return [
-            `<details class="lyne-box"${idAttr}${lyneStyle}><summary>${titleHtml}</summary><div${bodyNodeAttr} class="lyne-box__body">`,
-            '</div></details>',
-          ]
-        }
-        const milStyle = boxAccentColor
-          ? `--box-accent:${boxAccentColor};--box-border:initial;--box-bg:initial;`
-          : '--box-accent:initial;--box-border:initial;--box-bg:initial;'
+        const lyneStyle = boxAccentColor
+          ? ` style="--box-accent:${boxAccentColor};--box-border:initial;--box-bg:initial;"`
+          : ''
         return [
-          `<details${idAttr} class="${kind === 'boxw' ? 'box boxw' : 'box'}"${bareTitleAttr} style="${milStyle}"><summary><span class="bb-box-heading">${titleHtml}</span></summary><div${bodyNodeAttr} class="bbcode-box-body">`,
+          `<details class="lyne-box"${idAttr}${lyneStyle}><summary>${titleHtml}</summary><div${bodyNodeAttr} class="lyne-box__body">`,
           '</div></details>',
         ]
       }

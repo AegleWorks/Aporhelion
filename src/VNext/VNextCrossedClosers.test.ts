@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createDocumentRevision } from './DocumentRevision'
-import { renderVNextDocumentHtml } from './VNextRenderer'
+import { vNextLookOf, renderVNextDocumentHtml } from './VNextRenderer'
 
 /**
  * A closer that crosses its opener draws nothing, but osu! still swallows the
@@ -16,7 +16,7 @@ type Mode = (typeof MODES)[number] | { dialect: 'osu'; pairing: 'osu' }
 
 function render(source: string, mode: Mode): string {
   const rev = createDocumentRevision(source, { ...mode, strictMode: false, tagRegistryVersion: 1 })
-  return renderVNextDocumentHtml(rev.syntax, rev.source, { theme: mode.dialect, revision: rev })
+  return renderVNextDocumentHtml(rev.syntax, rev.source, { theme: vNextLookOf(mode.dialect), revision: rev })
 }
 
 /** What is drawn between two texts: `|` ends a line, `_` is a blank one, `/` a block edge. */

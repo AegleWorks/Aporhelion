@@ -73,7 +73,7 @@ export {
 } from './BBCode/tagKinds'
 
 // ── Visuals ──
-export { bindBoxDrawer, toggleBoxWithDrawer, toggleSpoilerboxWithDrawer, BOX_TOGGLE_EVENT } from './Visuals/BoxDrawer'
+export { bindBoxDrawer, closedBoxesIn, forceOpenBoxes, setBoxesOpen, toggleBoxWithDrawer, toggleSpoilerboxWithDrawer, BOX_TOGGLE_EVENT } from './Visuals/BoxDrawer'
 export type { BoxDrawerOptions, BoxToggleDetail } from './Visuals/BoxDrawer'
 
 // ── Raster tags (osu!-native cards exported as images) ──
@@ -326,8 +326,10 @@ export {
   planVNextProgressiveSlices,
   renderVNextDocumentHtml,
   renderVNextSourceHtml,
+  vNextLookOf,
   isOsuImagemapBody,
   parseImagemapFields,
+  type VNextLook,
   type VNextRenderOptions,
   type VNextTopLevelUnit,
 } from './VNext/VNextRenderer'

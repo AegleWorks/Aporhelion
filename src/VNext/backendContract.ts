@@ -104,7 +104,7 @@ export interface DocumentSyntaxBackend {
   findByOccurrenceId(occId: OccurrenceId): BackendNodeView | null
 
   // ── Projections (render, export, diagnostics) ──
-  renderHtml(options?: { readonly theme?: 'osu' | 'lyne' | 'miliastry'; readonly emitOccurrenceIds?: boolean; readonly emitNodeIds?: boolean }): string
+  renderHtml(options?: { readonly theme?: 'osu' | 'lyne'; readonly emitOccurrenceIds?: boolean; readonly emitNodeIds?: boolean }): string
   exportBBCode(): { readonly text: string; readonly passedThrough: boolean }
   diagnostics(): readonly BackendDiagnostic[]
   /** Crossed and unclosed tags with an opener overlapping the half-open range. */

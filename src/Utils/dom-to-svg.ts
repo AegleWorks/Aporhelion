@@ -12,6 +12,8 @@
 //
 // ============================================================
 
+import { closedBoxesIn, setBoxesOpen } from '../Visuals/BoxDrawer'
+
 export interface DomToSVGOptions {
   backgroundColor?: string
   includeBackground?: boolean
@@ -161,27 +163,27 @@ export function domToSVGResult(
   highlightedElements.forEach(el => el.classList.remove('cursor-highlight'))
 
   // FIX: Force all spoilerboxes and boxes to be OPEN before taking rootRect so their content is measured.
-  // Otherwise, closed <details> elements will return garbage coordinates for their hidden children,
+  // Otherwise, closed boxes will return garbage coordinates for their hidden children,
   // causing overlapping text in the SVG output, AND the rootRect height will be too small.
   //
   // Only the ones that START inside the cut: with `maxHeight` everything below it
-  // is discarded anyway, and opening a `<details>` invalidates layout, so opening
+  // is discarded anyway, and opening a box invalidates layout, so opening
   // every box of a very large document re-laid it out twice (here and on restore)
-  // to draw its first 600px. A `<details>` can only grow DOWNWARD, so one that
+  // to draw its first 600px. A box can only grow DOWNWARD, so one that
   // starts below the cut cannot move into it. Hidden children measure as zero,
   // which counts as "inside" and keeps nested boxes of an opened parent working.
   // All rects are read BEFORE the first write, so this is one layout, not N.
-  const allClosedDetails = Array.from(root.querySelectorAll('details:not([open])'))
-  let closedDetails = allClosedDetails
+  const allClosedBoxes = closedBoxesIn(root)
+  let closedBoxes = allClosedBoxes
   if (maxHeight) {
     const top = root.getBoundingClientRect().top
-    closedDetails = allClosedDetails.filter((el) => {
+    closedBoxes = allClosedBoxes.filter((el) => {
       const r = el.getBoundingClientRect()
       // An empty rect is a box inside a closed parent, not one below the cut.
       return (r.width === 0 && r.height === 0) || r.top - top <= maxHeight
     })
   }
-  closedDetails.forEach(el => el.setAttribute('open', ''))
+  setBoxesOpen(closedBoxes, true)
 
   const rootRect = root.getBoundingClientRect()
   const unscaledH = maxHeight ? Math.min(rootRect.height, maxHeight) : rootRect.height
@@ -191,7 +193,7 @@ export function domToSVGResult(
   if (W < 4 || H < 4) {
     // RESTORE on error
     highlightedElements.forEach(el => el.classList.add('cursor-highlight'))
-    closedDetails.forEach(el => el.removeAttribute('open'))
+    setBoxesOpen(closedBoxes, false)
     restoreContainment()
     throw new Error(
       "Preview element has no visible dimensions. Make sure it is rendered and visible.",
@@ -250,7 +252,7 @@ export function domToSVGResult(
   } finally {
     // RESTORE: Put the highlight and closed states back so the user doesn't see it blink
     highlightedElements.forEach(el => el.classList.add('cursor-highlight'))
-    closedDetails.forEach(el => el.removeAttribute('open'))
+    setBoxesOpen(closedBoxes, false)
     restoreContainment()
   }
 }

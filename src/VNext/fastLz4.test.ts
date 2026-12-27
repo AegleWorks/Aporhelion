@@ -12,7 +12,7 @@ import {
 } from './VNextPersistence'
 import { VNextSyntaxBackend } from './VNextSyntaxBackend'
 import { assertRevisionInvariants } from './invariants'
-import { planVNextProgressiveSlices } from './VNextRenderer'
+import { vNextLookOf, planVNextProgressiveSlices } from './VNextRenderer'
 import { toTokenResolver } from '../Tokens/TokenResolver'
 
 describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
@@ -167,12 +167,12 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
 
         const vpRange = { start: 0, end: Math.min(32_000, src.length) }
         const fastHtml = reopened.renderHtml({
-          theme: 'miliastry',
+          theme: 'osu',
           emitNodeIds: true,
           windowRange: vpRange,
         })
         const expectedHtml = opened.renderHtml({
-          theme: 'miliastry',
+          theme: 'osu',
           emitNodeIds: true,
           windowRange: vpRange,
         })
@@ -188,15 +188,15 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
           reopened.renderHtml({ theme: 'lyne', emitNodeIds: true, windowRange: vpRange }),
         ).toBe(opened.renderHtml({ theme: 'lyne', emitNodeIds: true, windowRange: vpRange }))
         expect(
-          reopened.renderHtml({ theme: 'miliastry', folioMode: true, emitNodeIds: true, windowRange: vpRange }),
-        ).toBe(opened.renderHtml({ theme: 'miliastry', folioMode: true, emitNodeIds: true, windowRange: vpRange }))
+          reopened.renderHtml({ theme: 'osu', folioMode: true, emitNodeIds: true, windowRange: vpRange }),
+        ).toBe(opened.renderHtml({ theme: 'osu', folioMode: true, emitNodeIds: true, windowRange: vpRange }))
 
         // Re-serializing an untouched reopened archive must round-trip cleanly
         const rearchived = serializeVNextRevision(reopened.store.current)
         const reopenedAgain = VNextSyntaxBackend.reopenArchive(rearchived, src)
         try {
           expect(
-            reopenedAgain.renderHtml({ theme: 'miliastry', emitNodeIds: true, windowRange: vpRange }),
+            reopenedAgain.renderHtml({ theme: 'osu', emitNodeIds: true, windowRange: vpRange }),
           ).toBe(expectedHtml)
         } finally {
           reopenedAgain.dispose()
@@ -206,7 +206,7 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
         const editRes = reopened.applyEdit({ start: 0, end: 0, insertedText: '[b]EDITED[/b]\n' })
         expect(editRes.ok).toBe(true)
         const editedHtml = reopened.renderHtml({
-          theme: 'miliastry',
+          theme: 'osu',
           emitNodeIds: true,
           windowRange: { start: 0, end: Math.min(32_000, reopened.current.utf16Length) },
         })
@@ -246,7 +246,7 @@ describe('fastLz4 + QVXB v2 compact lazy persistence', () => {
         })
         try {
           const opts = {
-            theme: dialect,
+            theme: vNextLookOf(dialect),
             folioMode: true,
             emitOccurrenceIds: true,
             emitNodeIds: true,

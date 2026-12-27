@@ -4,7 +4,7 @@ import { assertRevisionInvariants } from './invariants'
 import { VNextDocumentStore } from './VNextDocumentStore'
 import { VNextSyntaxBackend } from './VNextSyntaxBackend'
 import { deserializeVNextRevision, serializeVNextRevision } from './VNextPersistence'
-import { clearChunkHtmlCache, evictChunkHtmlCacheFor, getChunkHtmlCacheStats, renderVNextDocumentHtml } from './VNextRenderer'
+import { vNextLookOf, clearChunkHtmlCache, evictChunkHtmlCacheFor, getChunkHtmlCacheStats, renderVNextDocumentHtml } from './VNextRenderer'
 import { VNextQueryViewsCache } from './VNextQueryViews'
 import { EditedText } from '../Source/EditedText'
 import type { VNextChildBranch, VNextContainerNode, VNextSyntaxChunk } from './SyntaxSnapshot'
@@ -53,9 +53,9 @@ describe('VNext core fixes & optimizations', () => {
     assertRevisionInvariants(next)
     assertUniformBranchHeight(next.syntax.root.body)
     // Verify tail blocks well past child[1] are still present in syntax & rendered HTML.
-    const rendered = VNextDocumentStore.open(expectedText, config, layout).renderHtml({ theme: 'miliastry' })
+    const rendered = VNextDocumentStore.open(expectedText, config, layout).renderHtml({ theme: 'osu' })
     const storeNext = VNextDocumentStore.fromArchivedRevision(deserializeVNextRevision(serializeVNextRevision(next), expectedText))
-    expect(storeNext.renderHtml({ theme: 'miliastry' })).toBe(rendered)
+    expect(storeNext.renderHtml({ theme: 'osu' })).toBe(rendered)
     expect(rendered).toContain('Item 23')
 
     // Also stress leaf overflow split propagation across multiple edits at the same branch.
@@ -82,7 +82,7 @@ describe('VNext core fixes & optimizations', () => {
 
     const reopened = VNextSyntaxBackend.reopenArchive(archive, src)
     try {
-      reopened.renderHtml({ theme: 'miliastry', emitNodeIds: true })
+      reopened.renderHtml({ theme: 'osu', emitNodeIds: true })
       reopened.diagnostics()
       const entriesBefore = getChunkHtmlCacheStats().entries
       const diagBefore = reopened.store.diagnosticsOverlay.cacheSizes.local
@@ -129,7 +129,7 @@ describe('VNext core fixes & optimizations', () => {
       },
     })
     const expected = opened.renderHtml({
-      theme: 'miliastry',
+      theme: 'osu',
       folioMode: true,
       emitOccurrenceIds: true,
       emitNodeIds: true,
@@ -142,7 +142,7 @@ describe('VNext core fixes & optimizations', () => {
     const reopened = VNextSyntaxBackend.reopenArchive(archive, src)
     try {
       const actual = reopened.renderHtml({
-        theme: 'miliastry',
+        theme: 'osu',
         folioMode: true,
         emitOccurrenceIds: true,
         emitNodeIds: true,
@@ -231,8 +231,8 @@ describe('VNext core fixes & optimizations', () => {
 
       const oracleCodeText = baseDoc.slice(0, codeAt) + '9001' + baseDoc.slice(codeAt + 2)
       const oracleCode = createDocumentRevision(oracleCodeText, cfg)
-      expect(renderVNextDocumentHtml(nextCode.syntax, nextCode.source, { theme: cfg.dialect }))
-        .toBe(renderVNextDocumentHtml(oracleCode.syntax, oracleCode.source, { theme: cfg.dialect }))
+      expect(renderVNextDocumentHtml(nextCode.syntax, nextCode.source, { theme: vNextLookOf(cfg.dialect) }))
+        .toBe(renderVNextDocumentHtml(oracleCode.syntax, oracleCode.source, { theme: vNextLookOf(cfg.dialect) }))
 
       // Edit inside [imagemap] (including digits & URL characters without brackets/newlines)
       const mapText = nextCode.source.slice(0, nextCode.source.utf16Length)
@@ -243,8 +243,8 @@ describe('VNext core fixes & optimizations', () => {
 
       const oracleMapText = mapText.slice(0, mapAt) + '75' + mapText.slice(mapAt + 2)
       const oracleMap = createDocumentRevision(oracleMapText, cfg)
-      expect(renderVNextDocumentHtml(nextMap.syntax, nextMap.source, { theme: cfg.dialect }))
-        .toBe(renderVNextDocumentHtml(oracleMap.syntax, oracleMap.source, { theme: cfg.dialect }))
+      expect(renderVNextDocumentHtml(nextMap.syntax, nextMap.source, { theme: vNextLookOf(cfg.dialect) }))
+        .toBe(renderVNextDocumentHtml(oracleMap.syntax, oracleMap.source, { theme: vNextLookOf(cfg.dialect) }))
 
       // Guardrail: emptying a [code] body must NOT take fast-prose and must match osu! demotion oracle!
       const bodyStart = baseDoc.indexOf('const answer')
@@ -252,8 +252,8 @@ describe('VNext core fixes & optimizations', () => {
       const emptied = applyEditToRevision(rev, { start: bodyStart, end: bodyEnd, insertedText: '' })
       expect(emptied.deltaFromParent?.repairScope).not.toBe('fast-prose')
       const oracleEmpty = createDocumentRevision(baseDoc.slice(0, bodyStart) + baseDoc.slice(bodyEnd), cfg)
-      expect(renderVNextDocumentHtml(emptied.syntax, emptied.source, { theme: cfg.dialect }))
-        .toBe(renderVNextDocumentHtml(oracleEmpty.syntax, oracleEmpty.source, { theme: cfg.dialect }))
+      expect(renderVNextDocumentHtml(emptied.syntax, emptied.source, { theme: vNextLookOf(cfg.dialect) }))
+        .toBe(renderVNextDocumentHtml(oracleEmpty.syntax, oracleEmpty.source, { theme: vNextLookOf(cfg.dialect) }))
     }
   })
 
@@ -304,8 +304,8 @@ describe('VNext core fixes & optimizations', () => {
     assertRevisionInvariants(next)
 
     const oracle = createDocumentRevision(next.source.slice(0, next.source.utf16Length), cfg)
-    expect(renderVNextDocumentHtml(next.syntax, next.source, { theme: 'miliastry' }))
-      .toBe(renderVNextDocumentHtml(oracle.syntax, oracle.source, { theme: 'miliastry' }))
+    expect(renderVNextDocumentHtml(next.syntax, next.source, { theme: 'osu' }))
+      .toBe(renderVNextDocumentHtml(oracle.syntax, oracle.source, { theme: 'osu' }))
   })
 
   it('Frontier 3: caches large VNextContainerNode HTML in LRU cache with exact parity and keepRange eviction', () => {
@@ -328,22 +328,22 @@ describe('VNext core fixes & optimizations', () => {
     collect(rev.syntax.root.body)
     expect(containers.length).toBeGreaterThanOrEqual(2)
 
-    const coldHtml = renderVNextDocumentHtml(rev.syntax, rev.source, { theme: 'miliastry', emitNodeIds: true })
+    const coldHtml = renderVNextDocumentHtml(rev.syntax, rev.source, { theme: 'osu', emitNodeIds: true })
     const statsAfterCold = getChunkHtmlCacheStats()
     expect(statsAfterCold.entries).toBeGreaterThan(0)
 
     // Edit inside the SECOND container; FIRST container keeps identical reference and hits Container HTML cache!
     const editAt = doc.lastIndexOf('sample content')
     const rev2 = applyEditToRevision(rev, { start: editAt, end: editAt + 6, insertedText: 'edited' })
-    const cachedHtml = renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'miliastry', emitNodeIds: true })
+    const cachedHtml = renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'osu', emitNodeIds: true })
 
     clearChunkHtmlCache()
-    const freshHtml = renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'miliastry', emitNodeIds: true })
+    const freshHtml = renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'osu', emitNodeIds: true })
     expect(cachedHtml).toBe(freshHtml)
     expect(coldHtml).not.toBe(freshHtml)
 
     // keepRange eviction keeps first container's cached entries while evicting second container
-    renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'miliastry', emitNodeIds: true })
+    renderVNextDocumentHtml(rev2.syntax, rev2.source, { theme: 'osu', emitNodeIds: true })
     const beforeEvict = getChunkHtmlCacheStats().entries
     evictChunkHtmlCacheFor(rev2.syntax, { start: 0, end: 100 })
     const afterEvict = getChunkHtmlCacheStats().entries
@@ -392,12 +392,12 @@ describe('VNext core fixes & optimizations', () => {
     const blocks = Array.from({ length: 180 }, (_, i) => `[b]A${i}[/b] [i]B${i}[/i] [u]C${i}[/u]`).join('\n')
     const store = VNextDocumentStore.open(blocks, cfg, layout)
     try {
-      const beforeHtml = store.renderHtml({ theme: 'miliastry', emitNodeIds: true })
+      const beforeHtml = store.renderHtml({ theme: 'osu', emitNodeIds: true })
       const beforeId = store.current.id
       const compacted = store.compactIfFragmented(true)
       expect(store.current.id).toBe(beforeId)
       assertRevisionInvariants(store.current)
-      expect(store.renderHtml({ theme: 'miliastry', emitNodeIds: true })).toBe(beforeHtml)
+      expect(store.renderHtml({ theme: 'osu', emitNodeIds: true })).toBe(beforeHtml)
       expect(typeof compacted).toBe('boolean')
     } finally {
       store.dispose()
@@ -479,7 +479,7 @@ describe('VNext core fixes & optimizations', () => {
           // Differential oracle: incremental render must match cold full parse bit-for-bit
           const oracle = VNextDocumentStore.open(text, mode, layout)
           try {
-            expect(store.renderHtml({ theme: mode.dialect })).toBe(oracle.renderHtml({ theme: mode.dialect }))
+            expect(store.renderHtml({ theme: vNextLookOf(mode.dialect) })).toBe(oracle.renderHtml({ theme: vNextLookOf(mode.dialect) }))
           } finally {
             oracle.dispose()
           }

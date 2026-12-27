@@ -92,20 +92,18 @@ describe('VNextSearch — chunk-cached zero-flatten search & tag-aware replace',
   })
 
   it('renders nested box accent colors and promoted container gradients properly', () => {
-    // 1. Nested box with explicit accent vs plain inner box reset
+    // 1. The colour of a box's title stays on that title
     const nestedSrc = '[box=Outer:#ff4040][box=Inner]Body[/box][/box]'
     const nestedRev = createDocumentRevision(nestedSrc)
-    const html = renderVNextDocumentHtml(nestedRev.syntax, nestedRev.source, { theme: 'miliastry' })
-    expect(html).toContain('--box-accent:#ff4040;')
-    expect(html).toContain('>Outer<')
-    expect(html).toContain('--box-accent:initial;')
-    expect(html).toContain('>Inner<')
+    const html = renderVNextDocumentHtml(nestedRev.syntax, nestedRev.source, { theme: 'osu' })
+    expect(html).toContain('link-text"><span style="color:#ff4040;">Outer</span></span>')
+    expect(html).toContain('link-text">Inner</span>')
 
     // 2. Promoted container [gradient] wrapping many boxes must still paint inner boxes and titles
     const bigBody = '[box=Tile]Sample text inside box[/box]\n'.repeat(120)
     const gradSrc = `[gradient=#ff0000,#0000ff]${bigBody}[/gradient]`
     const gradRev = createDocumentRevision(gradSrc)
-    const gradHtml = renderVNextDocumentHtml(gradRev.syntax, gradRev.source, { theme: 'miliastry' })
+    const gradHtml = renderVNextDocumentHtml(gradRev.syntax, gradRev.source, { theme: 'osu' })
     expect(gradHtml).toContain('bbcode-effect--gradient')
     expect(gradHtml).toContain('style="color:#')
   })

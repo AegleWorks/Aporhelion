@@ -48,6 +48,27 @@ const MIN_DURATION_MS = 120
 /** Clase de estado abierto del spoilerbox de osu, puesta en el contenedor. */
 const OSU_OPEN_CLASS = 'js-spoilerbox--open'
 
+/** Every box drawn shut, in either markup. */
+const CLOSED_BOX = 'details:not([open]), .js-spoilerbox:not(.js-spoilerbox--open)'
+
+export const closedBoxesIn = (root: ParentNode): HTMLElement[] =>
+  Array.from(root.querySelectorAll<HTMLElement>(CLOSED_BOX))
+
+/** Sets boxes open or shut at once, with no animation. */
+export function setBoxesOpen(boxes: Iterable<HTMLElement>, open: boolean): void {
+  for (const box of boxes) {
+    if (box.tagName !== 'DETAILS') box.classList.toggle(OSU_OPEN_CLASS, open)
+    else if (open) box.setAttribute('open', '')
+    else box.removeAttribute('open')
+  }
+}
+
+/** A page's HTML with every box open: for a cover or a sample, where a shut box hides the point. */
+export const forceOpenBoxes = (html: string): string =>
+  html
+    .replace(/<details\b(?![^>]*\bopen\b)/gi, '<details open')
+    .replace(/class="js-spoilerbox bbcode-spoilerbox"/g, `class="js-spoilerbox bbcode-spoilerbox ${OSU_OPEN_CLASS}"`)
+
 /** easeOutCubic — fast to start, settles softly, no overshoot. */
 const DEFAULT_EASING = 'cubic-bezier(0.33, 1, 0.68, 1)'
 
