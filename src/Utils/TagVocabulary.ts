@@ -139,3 +139,58 @@ export function attributeVocabularyFor(tag: string): AttributeVocabulary | null 
 export function allAttributeVocabularies(): readonly AttributeVocabulary[] {
   return VOCABULARIES
 }
+
+/**
+ * What happens to a Miliastry-only tag when published to osu!.
+ *
+ * - `'expands'`: rewritten into native osu! BBCode by the exporter.
+ * - `'image'`: rendered as an SVG image (`[centre][img]…[/img][/centre]`) by
+ *   the export window, with a readable text fallback from the base exporter.
+ * - `'lost'`: osu! has no equivalent; the tag wrapper is dropped and its text
+ *   is kept.
+ */
+export type OsuPublishOutcome = 'expands' | 'image' | 'lost'
+
+/**
+ * Declared osu! publishing outcome for every tag Miliastry accepts that osu!
+ * does not (`getBBCodeTagNames('miliastry')` minus `getBBCodeTagNames('osu')`).
+ *
+ * Single source of truth shared by diagnostics, export analysis, the publish
+ * check, and the tag catalogue. Pinned by `Tests/TagPublishOutcomes.test.ts`.
+ */
+export const MILIASTRY_TAG_OSU_OUTCOMES: Readonly<Record<string, OsuPublishOutcome>> = Object.freeze({
+  // Expands to native osu! BBCode
+  gradient: 'expands',
+  grow: 'expands',
+  sinewave: 'expands',
+  rainbow: 'expands',
+  paint: 'expands',
+  composition: 'expands',
+  pane: 'expands',
+
+  // Becomes an image via the export window (readable text fallback in base exporter)
+  profilecard: 'image',
+  'profile-card': 'image',
+  beatmap: 'image',
+  progress: 'image',
+  divider: 'image',
+  score: 'image',
+
+  // Lost on osu! publishing (unwrapped; inner text is preserved)
+  font: 'lost',
+  zalgo: 'lost',
+  aesthetic: 'lost',
+  sparkle: 'lost',
+  bubble: 'lost',
+  flower: 'lost',
+  svg: 'lost',
+  group: 'lost',
+})
+
+/**
+ * The declared osu! publishing outcome for a Miliastry extra tag or node kind,
+ * or `null` for native osu! tags and Lyne-only tags.
+ */
+export function osuPublishOutcomeFor(tagOrKind: string): OsuPublishOutcome | null {
+  return MILIASTRY_TAG_OSU_OUTCOMES[tagOrKind.toLowerCase()] ?? null
+}

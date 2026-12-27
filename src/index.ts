@@ -147,8 +147,9 @@ export {
   attributeVocabularyFor, allAttributeVocabularies,
   EFFECT_TYPES, ANIM_TYPES, CONTAINER_TYPES,
   SEPARATOR_VARIANTS, TABLE_FLAGS, IMG_MODIFIERS,
+  MILIASTRY_TAG_OSU_OUTCOMES, osuPublishOutcomeFor,
 } from './Utils/TagVocabulary'
-export type { AttributeVocabulary, VocabularySyntax } from './Utils/TagVocabulary'
+export type { AttributeVocabulary, VocabularySyntax, OsuPublishOutcome } from './Utils/TagVocabulary'
 export { maxFontSizeFor, clampFontSizeValue } from './Utils/FontSizeLimits'
 
 export type { RemapAction } from './Restyle/applyRemapActions'

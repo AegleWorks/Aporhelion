@@ -33,6 +33,7 @@ import { compileVNextCompositionFromSource } from './VNextComposition'
 import { createDocumentRevision } from './DocumentRevision'
 import { splitBoxAccent } from './VNextBoxAccent'
 import { discardedTagRule } from '../Semantic/osu/newlineRules'
+import { groupNumber, splitMods } from '../Visitors/osuCards'
 
 export interface VNextExportOptions {
   readonly target?: 'miliastry' | 'osu' | 'lyne'
@@ -518,6 +519,146 @@ function itemNeedsSizeSplit(
   return item.children.some((c) => itemNeedsSizeSplit(snapshot, c))
 }
 
+const OSU_CARD_FALLBACK_KINDS: ReadonlySet<string> = new Set([
+  'divider',
+  'progress',
+  'profilecard',
+  'beatmap',
+  'score',
+])
+
+function parseCardKeyValues(raw: string): Record<string, string> {
+  const map: Record<string, string> = {}
+  const parts = raw.split(/[|\n;]/)
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const kvMatches = [...trimmed.matchAll(/([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s|\n;\]]+))/g)]
+    if (kvMatches.length >= 2) {
+      for (const m of kvMatches) {
+        map[m[1].toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? '').trim()
+      }
+      continue
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq > 0) {
+      const k = trimmed.slice(0, eq).trim().toLowerCase()
+      if (/^[a-z0-9_-]+$/.test(k)) {
+        map[k] = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, '')
+      }
+    }
+  }
+  return map
+}
+
+function openTagSpec(openRaw: string): string {
+  if (!openRaw.startsWith('[')) return ''
+  const end = openRaw.endsWith(']') ? openRaw.length - 1 : openRaw.length
+  const head = openRaw.slice(1, end)
+  const sep = head.search(/[\s=]/)
+  return sep < 0 ? '' : head.slice(sep).trim()
+}
+
+/**
+ * Readable osu! BBCode fallback for rasterizable cards/dividers when exported
+ * directly without image rasterization, so nothing vanishes silently.
+ */
+function formatOsuCardFallback(
+  kind: string,
+  attr: string,
+  openRaw: string,
+  inner: string,
+  tokenResolver?: TokenResolverFn,
+): string | null {
+  if (!OSU_CARD_FALLBACK_KINDS.has(kind)) return null
+  const rawSpec = openTagSpec(openRaw) || attr
+  const resolvedSpec = tokenResolver && rawSpec ? expandTokenRefs(rawSpec, tokenResolver) : rawSpec
+  const innerTrim = inner.trim()
+
+  if (kind === 'divider') {
+    let label = ''
+    if (resolvedSpec.startsWith('=')) {
+      label = stripAttrQuotes(resolvedSpec.slice(1))
+    } else if (resolvedSpec) {
+      const kv = parseCardKeyValues(resolvedSpec)
+      label = kv.label ?? stripAttrQuotes(resolvedSpec)
+    }
+    return label ? `─── [b]${label}[/b] ───` : '───────────────'
+  }
+
+  const attrBody = resolvedSpec.startsWith('=') ? resolvedSpec.slice(1).trim() : resolvedSpec
+  const openKv = parseCardKeyValues(attrBody)
+  const innerIsKv = Object.keys(openKv).length === 0 && innerTrim.includes('=')
+  const kv = innerIsKv ? parseCardKeyValues(innerTrim) : openKv
+  const proseBody = innerIsKv ? '' : innerTrim
+
+  if (kind === 'progress') {
+    const positional = /^(-?\d+(?:\.\d+)?)(?=\s|$)/.exec(attrBody)?.[1]
+    const num = Number(kv.value ?? positional ?? '50')
+    const clamped = Number.isFinite(num) ? Math.max(0, Math.min(100, num)) : 50
+    const pct = `${Math.round(clamped * 10) / 10}%`
+    const label = kv.label || proseBody || (kv.level ? `Level ${kv.level}` : 'Progress')
+    return kv.level && (kv.label || proseBody)
+      ? `Level ${kv.level} · ${label} — ${pct}`
+      : `${label} — ${pct}`
+  }
+
+  if (kind === 'profilecard') {
+    const user = kv.username ?? kv.user ?? ''
+    const country = kv.country ?? ''
+    const rank = kv.rank ? `#${groupNumber(kv.rank.replace(/^#/, ''))}` : ''
+    const pp = kv.pp ? `${groupNumber(kv.pp)}pp` : ''
+    const acc = kv.acc ? (kv.acc.endsWith('%') ? kv.acc : `${kv.acc}%`) : ''
+    const who = [
+      user ? `[b]${user}[/b]` : '',
+      country ? `(${/^[a-z]{2}$/i.test(country) ? country.toUpperCase() : country})` : '',
+    ].filter(Boolean).join(' ')
+    const stats = [rank, pp, acc].filter(Boolean).join(' · ')
+    const header = [who, stats].filter(Boolean).join(' · ')
+    if (header && proseBody) return `${header}\n${proseBody}`
+    return header || proseBody || '[b]Player[/b]'
+  }
+
+  if (kind === 'beatmap') {
+    const artist = kv.artist ?? ''
+    const title = kv.title ?? ''
+    const diff = kv.diff ?? ''
+    const sr = kv.sr ?? kv.stars ?? ''
+    const status = kv.status ?? ''
+    const mapper = kv.creator ?? kv.mapper ?? ''
+    const name = artist && title ? `${artist} - ${title}` : (title || artist)
+    const head = [name ? `[b]${name}[/b]` : '', diff ? `[${diff}]` : ''].filter(Boolean).join(' ')
+    const srNum = parseFloat(sr)
+    const meta = [
+      sr ? `★ ${Number.isFinite(srNum) ? srNum.toFixed(2) : sr}` : '',
+      status,
+      mapper ? `mapped by ${mapper}` : '',
+    ].filter(Boolean).join(' · ')
+    const line = [head, meta ? `(${meta})` : ''].filter(Boolean).join(' ')
+    if (line && proseBody) return `${line}\n${proseBody}`
+    return line || proseBody || '[b]Beatmap[/b]'
+  }
+
+  // score
+  const grade = (kv.grade ?? kv.rank ?? 'S').toUpperCase()
+  const artist = kv.artist ?? ''
+  const title = kv.beatmap ?? kv.map ?? kv.title ?? ''
+  const diff = kv.diff ?? ''
+  const mods = splitMods(kv.mods ?? '')
+  const acc = kv.acc ? (kv.acc.endsWith('%') ? kv.acc : `${kv.acc}%`) : ''
+  const combo = kv.combo ?? ''
+  const pp = kv.pp ? `${groupNumber(kv.pp)}pp` : ''
+  const name = artist && title ? `${artist} - ${title}` : (title || artist)
+  const main = [
+    `[b][${grade}][/b]`,
+    name,
+    diff ? `[${diff}]` : '',
+    mods.length ? `+${mods.join('')}` : '',
+  ].filter(Boolean).join(' ')
+  const stats = [acc, combo, pp].filter(Boolean).join(' · ')
+  return [main, stats].filter(Boolean).join(' · ') || proseBody || '[b]Score[/b]'
+}
+
 function formatElementForTarget(
   kind: string,
   attr: string,
@@ -533,7 +674,8 @@ function formatElementForTarget(
 
   if (target === 'osu') {
     if (OSU_UNWRAP_KINDS.has(kind)) {
-      return inner
+      const fallback = formatOsuCardFallback(kind, resolvedAttr, resolvedOpen, inner, tokenResolver)
+      return fallback ?? inner
     }
     if (kind === 'heading') {
       return `[heading]${inner}[/heading]`
@@ -883,6 +1025,10 @@ function serializeVNextSnapshotToBBCode(
           return
         }
         if (target === 'osu' && OSU_UNWRAP_KINDS.has(kind)) {
+          const lead = cLead[slot]
+          const openRaw = lead > 0 ? source.slice(s, s + lead) : source.slice(s, s + w)
+          const fallback = formatOsuCardFallback(kind, attr, openRaw, '', tokenResolver)
+          if (fallback) parts.push(fallback)
           return
         }
         if (repairPairs) {

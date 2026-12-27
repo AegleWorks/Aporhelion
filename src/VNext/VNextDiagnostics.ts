@@ -14,6 +14,7 @@ import { osuCssColor, sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr
 import { OSU_USERPAGE_WIDTH, parseCompositionSpec } from '../Composition/compositionSpec'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
 import { clampFontSizeValue, maxFontSizeFor } from '../Utils/FontSizeLimits'
+import { osuPublishOutcomeFor } from '../Utils/TagVocabulary'
 import { isVNextCollapsibleColorSequence } from './VNextGradientDetect'
 import type { ChunkId, OccurrenceId, Utf16Offset, Utf16Span } from './contracts'
 import { hasParsedTokens, type VNextDocumentRevision } from './DocumentRevision'
@@ -34,6 +35,7 @@ import {
   VNEXT_EXT_HAS_FONT,
   VNEXT_EXT_HAS_IMAGEMAP,
   VNEXT_EXT_HAS_LITERAL_BRACKET,
+  VNEXT_EXT_HAS_OSU_UNWRAP,
   VNEXT_EXT_HAS_QUOTE,
   VNEXT_EXT_HAS_ROOT_COLOR,
   VNEXT_EXT_HAS_UNBALANCED,
@@ -150,6 +152,7 @@ const STRUCT_BIT: Readonly<Record<string, number>> = {
   inline_code: 1 << 5,
   font_size: 1 << 6,
   color: 1 << 7,
+  composition: 1 << 8,
 }
 
 const OSU_NON_NESTING_STRUCT_MASK = STRUCT_BIT.notice | STRUCT_BIT.inline_code | STRUCT_BIT.font_size
@@ -190,6 +193,8 @@ const STRUCT_BIT_BY_KIND = new Uint16Array(BUILTIN_KIND_COUNT)
 const BLOCK_TARGET_MASK_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
 const INLINE_BIT_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
 const EMPTY_CHECK_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
+// 0 = native or expands (silent), 1 = lost on osu!, 2 = becomes an image on osu!
+const OSU_OUTCOME_BY_KIND = new Uint8Array(BUILTIN_KIND_COUNT)
 for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   const k = VNEXT_BUILTIN_KIND_NAMES[i]
   FMT_BIT_BY_KIND[i] = FMT_BIT[k] ?? 0
@@ -201,6 +206,9 @@ for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   BLOCK_TARGET_MASK_BY_KIND[i] = bm
   INLINE_BIT_BY_KIND[i] = INLINE_BIT_FOR_KIND[k] ?? 0
   if (EMPTY_CHECK_KINDS.has(k)) EMPTY_CHECK_BY_KIND[i] = 1
+  const outcome = osuPublishOutcomeFor(k)
+  if (outcome === 'lost') OSU_OUTCOME_BY_KIND[i] = 1
+  else if (outcome === 'image') OSU_OUTCOME_BY_KIND[i] = 2
 }
 const DEPRECATED_TAG_RE = /^\[(strike|colour|center)(?:=|\])/i
 const LITERAL_OPEN_RE = /^\[([a-z][a-z0-9_-]*)(?:=[^\]]*)?\]$/i
@@ -588,12 +596,16 @@ export class VNextDiagnosticsOverlay {
   }
 
   analyze(rev: VNextDocumentRevision, options: DiagnosticsOverlayOptions = {}): DiagnosticsRunResult {
+    const dialect = rev.dialectConfig.dialect
+    const dirtyExt = dialect === 'miliastry'
+      ? (DIAG_DIRTY_EXT | VNEXT_EXT_HAS_OSU_UNWRAP)
+      : DIAG_DIRTY_EXT
     const canPruneClean = hasParsedTokens(rev)
     const rootClean = canPruneClean &&
       (rev.syntax.root.flagsMask & DIAG_DIRTY_FLAGS) === 0 &&
-      (rev.syntax.root.extFlagsMask & DIAG_DIRTY_EXT) === 0
+      (rev.syntax.root.extFlagsMask & dirtyExt) === 0
 
-    // O(1) fast-exit when the entire document is provably free of all 17 local/contextual/balance rules!
+    // O(1) fast-exit when the entire document is provably free of all local/contextual/balance rules!
     if (rootClean) {
       const outClean: VNextDiagnostic[] = []
       let gCount = 0
@@ -619,7 +631,6 @@ export class VNextDiagnosticsOverlay {
       }
     }
 
-    const dialect = rev.dialectConfig.dialect
     const isOsuTarget = dialect === 'osu' || dialect === 'miliastry'
     const pluginVer = options.pluginRegistry?.version ?? rev.dialectConfig.tagRegistryVersion
     const pass = ++this.scan
@@ -814,6 +825,57 @@ export class VNextDiagnosticsOverlay {
       }
       if (kind === 'font' && dialect === 'osu') {
         target.push({ code: 'UNSUPPORTED_TAG_IN_DIALECT', tier: 'local', severity: 'warning', message: `[font] is not supported in osu!`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+      }
+      // 5c. Miliastry extra tag osu! publishing outcome (never for Lyne, never for expanding tags)
+      if (dialect === 'miliastry') {
+        const outcomeCode = kid < BUILTIN_KIND_COUNT
+          ? OSU_OUTCOME_BY_KIND[kid]
+          : (() => {
+              const o = osuPublishOutcomeFor(kind)
+              return o === 'lost' ? 1 : o === 'image' ? 2 : 0
+            })()
+        if (outcomeCode === 1 || outcomeCode === 2) {
+          const spanLen = leading > 0 ? leading : width
+          const openHead = spanLen > 2 ? source.slice(absStart, absStart + Math.min(spanLen, 32)) : ''
+          const tagLabel = (/^\[([a-z0-9_-]+)/i.exec(openHead)?.[1] ?? displayTagForKind(kind)).toLowerCase()
+          if (outcomeCode === 1) {
+            target.push({
+              code: 'osu-tag-lost',
+              tier: 'local',
+              severity: 'info',
+              message: `[${tagLabel}] is lost when published to osu!`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + spanLen,
+              nodeKind: kind,
+            })
+          } else {
+            target.push({
+              code: 'osu-tag-becomes-image',
+              tier: 'local',
+              severity: 'info',
+              message: `[${tagLabel}] becomes an image when published to osu!`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + spanLen,
+              nodeKind: kind,
+            })
+          }
+        } else if (kind === 'composition' && leading > 0) {
+          const spec = parseCompositionSpec(extractSourceTagSpec(source, absStart, leading))
+          if (spec.mode === 'svg') {
+            target.push({
+              code: 'osu-tag-becomes-image',
+              tier: 'local',
+              severity: 'info',
+              message: '[composition] becomes an image when published to osu!',
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + leading,
+              nodeKind: 'composition',
+            })
+          }
+        }
       }
       // 6. unknown-tag (respecting VNextPluginRegistry)
       if (kind === 'custom' && leading > 0) {
@@ -1222,7 +1284,7 @@ export class VNextDiagnosticsOverlay {
       }
       // 12. nested-structure & osu non-nesting tags ([size], [notice], [c])
       const sBit = STRUCT_BIT[kind]
-      if (sBit && (ctx.activeStructureMask & sBit) !== 0) {
+      if (sBit && sBit !== STRUCT_BIT.composition && (ctx.activeStructureMask & sBit) !== 0) {
         if (sBit === STRUCT_BIT.color) {
           // Miliastry's osu! exporter splits outer [color] around inner [color]; only raw osu! breaks.
           if (dialect === 'osu') {
@@ -1318,6 +1380,20 @@ export class VNextDiagnosticsOverlay {
             },
           })
         }
+      }
+      // 16b. standalone [pane] outside [composition] is lost when published to osu!
+      if (dialect === 'miliastry' && kind === 'pane' && (ctx.activeStructureMask & STRUCT_BIT.composition) === 0) {
+        const spanLen = leading > 0 ? leading : width
+        target.push({
+          code: 'osu-tag-lost',
+          tier: 'contextual',
+          severity: 'info',
+          message: '[pane] is lost when published to osu!',
+          occurrenceId: occId,
+          relStart,
+          relEnd: relStart + spanLen,
+          nodeKind: 'pane',
+        })
       }
     }
 
@@ -1599,11 +1675,12 @@ export class VNextDiagnosticsOverlay {
           const isBlockInInline = isOsuTarget && (inInline & blockTargetMask) !== 0
           if (
             (fBit !== 0 && (fmtMask & fBit) !== 0) ||
-            (sBit !== 0 && (structMask & sBit) !== 0) ||
+            (sBit !== 0 && sBit !== STRUCT_BIT.composition && (structMask & sBit) !== 0) ||
             isBlockInInline ||
             depth > 16 ||
             (qDepth >= 3 && kName === 'quote') ||
-            (isOsuTarget && kName === 'composition')
+            (isOsuTarget && kName === 'composition') ||
+            (dialect === 'miliastry' && kName === 'pane' && (structMask & STRUCT_BIT.composition) === 0)
           ) {
             const occId = (occContig || cOccIds === null ? occMin + slot : cOccIds[slot]) as OccurrenceId
             runContextualNode(
@@ -1661,7 +1738,7 @@ export class VNextDiagnosticsOverlay {
         ctx.activeStructureMask === 0 &&
         ctx.inlineMask === 0 &&
         (item.flagsMask & DIAG_DIRTY_FLAGS) === 0 &&
-        (item.extFlagsMask & DIAG_DIRTY_EXT) === 0
+        (item.extFlagsMask & dirtyExt) === 0
       ) {
         return
       }
