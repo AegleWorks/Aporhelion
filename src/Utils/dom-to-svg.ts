@@ -489,16 +489,12 @@ function getVisualLines(textNode: Text, maxHeight?: number, rootTop?: number): V
 const SKIP_TAGS = new Set(["script", "style", "noscript", "head", "meta", "title"])
 
 /**
- * Overlays de EDICIÓN del imagemap que no deben salir en el vector exportado:
- * las áreas clicables (rectángulos invisibles de la región) y su tooltip de
- * hover. NO incluye el contenedor (`.imagemap-container`): ese guarda la
- * imagen real, que sí forma parte del contenido.
- *
- * El HTMLRenderer genera las áreas como `imagemap-area bbcode-imap-area`;
- * `bb-imagemap-area` es la clase legacy que también se salta por si algún
- * render anterior la dejó en el DOM.
+ * Imagemap interactive area overlays that must not enter the exported vector:
+ * clickable regions and their hover tooltip. Excludes the wrapper (`.imagemap`
+ * or `.imagemap-container`), which holds the real `<img>`.
  */
 const IMAGEMAP_OVERLAY_CLASSES = new Set([
+  "imagemap__link",
   "imagemap-area",
   "bbcode-imap-area",
   "bb-imagemap-area",

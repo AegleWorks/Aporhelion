@@ -67,6 +67,7 @@ export interface VNextReconcileOptions {
 
 const ZWSP_RE = /\u200B/g
 const OPEN_DETAILS_RE = /(<details\b[^>]*?) open=""/g
+const OPEN_SPOILERBOX_RE = /\s*\bjs-spoilerbox--open\b/g
 
 // ─── Minimal UTF-16 Text Delta ───────────────────────────────────────────────
 
@@ -180,9 +181,21 @@ function serializeDomNode(node: Node): string {
     case 'p':
     case 'div': {
       if (el.classList.contains('bb-empty-line')) return '\n'
+      if (el.classList.contains('js-spoilerbox')) {
+        const titleEl =
+          el.querySelector(':scope > .js-spoilerbox__link > .bbcode-spoilerbox__link-text') ??
+          el.querySelector(':scope > .js-spoilerbox__link')
+        const bodyEl = el.querySelector(':scope > .bbcode-spoilerbox__body')
+        const title = titleEl ? (titleEl.textContent ?? '').replace(ZWSP_RE, '').trim() : ''
+        const body = bodyEl ? serializeChildNodes(bodyEl) : ''
+        return title ? `[box=${title}]${body}[/box]` : `[box]${body}[/box]`
+      }
       if (el.classList.contains('bb-notice') || el.classList.contains('well') || el.classList.contains('notice')) {
         return `[notice]${inner}[/notice]`
       }
+      if (el.classList.contains('bbcode__align-centre')) return `[centre]${inner}[/centre]`
+      if (el.classList.contains('bbcode__align-right')) return `[right]${inner}[/right]`
+      if (el.classList.contains('bbcode__align-left')) return `[left]${inner}[/left]`
       const align = el.style?.textAlign
       if (align === 'center') return `[centre]${inner}[/centre]`
       if (align === 'right') return `[right]${inner}[/right]`
@@ -209,11 +222,11 @@ export function serializeDomToBBCode(root: Node): string {
 // ─── DOM Helpers ─────────────────────────────────────────────────────────────
 
 function normalizedOuterHtml(el: Element): string {
-  return el.outerHTML.replace(ZWSP_RE, '').replace(OPEN_DETAILS_RE, '$1')
+  return el.outerHTML.replace(ZWSP_RE, '').replace(OPEN_DETAILS_RE, '$1').replace(OPEN_SPOILERBOX_RE, '')
 }
 
 function normalizedInnerHtml(el: Element): string {
-  return el.innerHTML.replace(ZWSP_RE, '').replace(OPEN_DETAILS_RE, '$1')
+  return el.innerHTML.replace(ZWSP_RE, '').replace(OPEN_DETAILS_RE, '$1').replace(OPEN_SPOILERBOX_RE, '')
 }
 
 function collectDomTextStrings(root: Node): string[] {

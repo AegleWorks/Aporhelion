@@ -99,9 +99,10 @@ describe('VNextSurgicalReconciler cursor-native DOM -> VNextEditPlan', () => {
       const canvas = new VNextCanvasDocument(container, { host })
       canvas.show({ repaint: true })
 
-      // Opening a <details> box is view state, NOT a document edit
-      const details = container.querySelector('details')
-      if (details) details.setAttribute('open', '')
+      // Opening a spoilerbox is view state, NOT a document edit
+      const box = container.querySelector('.js-spoilerbox')
+      expect(box).not.toBeNull()
+      box!.classList.add('js-spoilerbox--open')
       expect(canvas.reconcile().route).toBe('unchanged')
 
       // Mutate only the text node inside the second block ("world" -> "osu!")
@@ -283,6 +284,23 @@ describe('VNextCanvasDocument incremental patching, read-only guard, discard & h
     } finally {
       container.remove()
     }
+  })
+
+  it('serializes osu! spoilerboxes, wells, and alignment classes back to BBCode', () => {
+    const host = document.createElement('div')
+    host.innerHTML =
+      '<div class="js-spoilerbox bbcode-spoilerbox js-spoilerbox--open">' +
+      '<a class="js-spoilerbox__link bbcode-spoilerbox__link" href="#">' +
+      '<span class="bbcode-spoilerbox__link-icon"></span>' +
+      '<span class="bbcode-spoilerbox__link-text">Title</span></a>' +
+      '<div class="js-spoilerbox__body bbcode-spoilerbox__body">Inside</div></div>' +
+      '<div class="well">Heads up</div>' +
+      '<div class="bbcode__align-centre">Mid</div>' +
+      '<div class="bbcode__align-right">End</div>' +
+      '<div class="bbcode__align-left">Start</div>'
+    expect(serializeDomToBBCode(host)).toBe(
+      '[box=Title]Inside[/box][notice]Heads up[/notice][centre]Mid[/centre][right]End[/right][left]Start[/left]',
+    )
   })
 })
 

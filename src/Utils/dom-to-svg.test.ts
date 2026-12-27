@@ -83,6 +83,24 @@ describe('dom-to-svg · imagemap overlays', () => {
     expect(result.svg).toContain('map.png')
     expect(result.svg).toContain('<image')
   })
+
+  it('skips osu! imagemap__link overlays while exporting the imagemap__image', () => {
+    restore()
+    document.body.innerHTML = `
+      <div class="imagemap" style="position:relative;display:inline-block;width:200px;height:100px;">
+        <img class="imagemap__image" src="https://example.com/osu-map.png" alt="" style="width:200px;height:100px;">
+        <a class="imagemap__link" href="https://example.com/area1" style="position:absolute;left:10%;top:10%;width:30%;height:30%;background:#ff66aa;"></a>
+      </div>
+    `
+    restore = mockLayout(document.body.firstElementChild as HTMLElement)
+    const result = domToSVGResult(document.body.firstElementChild as HTMLElement, {
+      backgroundColor: '#1c1719',
+      scale: 1,
+    })
+    expect(result.svg).toContain('osu-map.png')
+    expect(result.svg).not.toContain('area1')
+    expect(result.svg).not.toContain('imagemap__link')
+  })
 })
 
 

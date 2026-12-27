@@ -1,26 +1,28 @@
 /**
  * DocumentEngine — BoxDrawer
  *
- * Drawer-style open/close animation for the `<details>` elements that
- * HTMLRenderer emits for `[box]` and `[spoilerbox]`. The box grows downwards
- * and progressively uncovers its content, which stays anchored under the
- * summary instead of popping in all at once.
+ * Drawer-style open/close animation for both box markups that HTMLRenderer
+ * emits for `[box]` and `[spoilerbox]`: osu!'s `.js-spoilerbox` container
+ * (used by osu! and Miliastry pages) and `<details>` (used by Lyne's look).
+ * The box grows downwards and progressively uncovers its content, which stays
+ * anchored under the title instead of popping in all at once.
  *
  * This lives in Quasar rather than in a consumer because Quasar is what emits
- * the `<details>` in the first place — the same reason `morphHTML` lives here.
+ * both markups in the first place — the same reason `morphHTML` lives here.
  * Any host that renders Quasar output gets the behaviour by binding it once.
  *
- * Why not CSS: while a `<details>` is closed its content is not rendered, so
- * there is no height to interpolate between. `::details-content` combined with
- * `interpolate-size: allow-keywords` would solve it, but it is Chromium-only in
- * practice and hosts running on WebKit would silently lose the animation.
- * Measuring the real height and driving it with the Web Animations API works on
- * every engine.
+ * Why not CSS: while a box is closed its body is not rendered (`display: none`
+ * on `.js-spoilerbox__body`, or unrendered `<details>` content), so there is no
+ * height to interpolate between. `::details-content` combined with
+ * `interpolate-size: allow-keywords` would only help `<details>` and is
+ * Chromium-only in practice. Measuring the real height and driving it with the
+ * Web Animations API works for both markups on every engine.
  *
- * Heights are measured, not computed from summary + padding + borders, because
- * that arithmetic breaks as soon as a theme puts margins on the summary or the
- * boxes are nested. Toggling `open` and reading the rect yields the exact
- * height the element will settle at, whatever the stylesheet does.
+ * Heights are measured, not computed from header + padding + borders, because
+ * that arithmetic breaks as soon as a theme puts margins on the title or the
+ * boxes are nested. Toggling open state (`js-spoilerbox--open` or `open`) and
+ * reading the rect yields the exact height the element will settle at, whatever
+ * the stylesheet does.
  */
 
 export interface BoxDrawerOptions {
