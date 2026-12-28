@@ -709,11 +709,33 @@ function findElementByAttrAtOffset(
     return findAttrInSubtree(container, attr, key)
   }
 
+  const firstIdInChunk = (chunk: Element, fromEnd: boolean): number | null => {
+    let cur = fromEnd ? chunk.lastElementChild : chunk.firstElementChild
+    for (let steps = 0; cur && steps < 8; steps++) {
+      const rawId = cur.getAttribute('data-node-id')
+      if (rawId) {
+        const occ = Number(rawId)
+        if (Number.isInteger(occ) && occ >= 0) return occ
+      }
+      cur = fromEnd ? cur.previousElementSibling : cur.nextElementSibling
+    }
+    return null
+  }
+
   const resolveSpan = (idx: number): { el: Element; start: number; end: number } | null => {
     for (let d = 0; d <= 3; d++) {
       const i = d === 0 ? idx : (idx + d < len ? idx + d : idx - d)
       if (i < 0 || i >= len) continue
       const el = kids[i]
+      if (el.hasAttribute('data-bb-chunk')) {
+        const startOcc = firstIdInChunk(el, false)
+        const endOcc = firstIdInChunk(el, true)
+        if (startOcc === null || endOcc === null) continue
+        const startCur = findByOccurrenceId(snapshot, startOcc as OccurrenceId).cursor
+        const endCur = startOcc === endOcc ? startCur : findByOccurrenceId(snapshot, endOcc as OccurrenceId).cursor
+        if (startCur && endCur) return { el, start: startCur.utf16Start, end: endCur.utf16End }
+        continue
+      }
       const rawId = el.getAttribute('data-node-id')
       if (!rawId) continue
       const occ = Number(rawId)
@@ -800,7 +822,20 @@ function trySpliceTopLevelRange(
 
   const beforeEl = findElementByAttrAtOffset(container, prevRev.syntax, 'data-node-id', String(beforeOcc), prevBefore.utf16Start)
   const afterEl = findElementByAttrAtOffset(container, prevRev.syntax, 'data-node-id', String(afterOcc), prevAfter.utf16Start)
-  if (!beforeEl || !afterEl || beforeEl.parentElement !== container || afterEl.parentElement !== container) {
+  const beforeParent = beforeEl?.parentElement ?? null
+  const afterParent = afterEl?.parentElement ?? null
+  if (!beforeEl || !afterEl || !beforeParent || !afterParent) return false
+  const sameParent = beforeParent === afterParent
+  const crossChunk =
+    !sameParent &&
+    beforeParent.hasAttribute('data-bb-chunk') &&
+    afterParent.hasAttribute('data-bb-chunk') &&
+    beforeParent.parentElement === container &&
+    afterParent.parentElement === container &&
+    Boolean(beforeParent.compareDocumentPosition(afterParent) & Node.DOCUMENT_POSITION_FOLLOWING)
+  if (sameParent) {
+    if (beforeParent !== container && !beforeParent.hasAttribute('data-bb-chunk')) return false
+  } else if (!crossChunk) {
     return false
   }
 
@@ -821,14 +856,38 @@ function trySpliceTopLevelRange(
   const tpl = container.ownerDocument.createElement('template')
   tpl.innerHTML = sliceHtml
 
-  // Remove old nodes strictly between beforeEl and afterEl, then insert new ones
-  let node = beforeEl.nextSibling
-  while (node && node !== afterEl) {
-    const next = node.nextSibling
-    container.removeChild(node)
-    node = next
+  if (sameParent) {
+    // Remove old nodes strictly between beforeEl and afterEl, then insert new ones
+    let node = beforeEl.nextSibling
+    while (node && node !== afterEl) {
+      const next = node.nextSibling
+      beforeParent.removeChild(node)
+      node = next
+    }
+    beforeParent.insertBefore(tpl.content, afterEl)
+  } else {
+    // Remove trailing nodes after beforeEl in beforeParent, any intermediate chunks,
+    // and leading nodes before afterEl in afterParent, then insert new nodes before afterEl.
+    let tail = beforeEl.nextSibling
+    while (tail) {
+      const next = tail.nextSibling
+      beforeParent.removeChild(tail)
+      tail = next
+    }
+    let chunk = beforeParent.nextSibling
+    while (chunk && chunk !== afterParent) {
+      const next = chunk.nextSibling
+      container.removeChild(chunk)
+      chunk = next
+    }
+    let head = afterParent.firstChild
+    while (head && head !== afterEl) {
+      const next = head.nextSibling
+      afterParent.removeChild(head)
+      head = next
+    }
+    afterParent.insertBefore(tpl.content, afterEl)
   }
-  container.insertBefore(tpl.content, afterEl)
   topLevelElementCache.delete(container)
   return true
 }

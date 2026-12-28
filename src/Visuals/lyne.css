@@ -1445,6 +1445,8 @@ audio.bb-audio {
   box-shadow: 0 0 8px rgba(46, 230, 226, 0.25) !important;
 }
 
+.theme-lyne .bb-hover-target:not(.bb-empty-line),
+.bbcode-preview-lyne .bb-hover-target:not(.bb-empty-line),
 .theme-lyne[data-hover-highlight="on"] [data-bbid]:hover:not(:has([data-bbid]:hover, [data-node-id]:hover)),
 .bbcode-preview-lyne[data-hover-highlight="on"] [data-bbid]:hover:not(:has([data-bbid]:hover, [data-node-id]:hover)),
 .theme-lyne[data-hover-highlight="on"] [data-node-id]:hover:not(:has([data-bbid]:hover, [data-node-id]:hover)),
@@ -1469,6 +1471,8 @@ audio.bb-audio {
   box-shadow: 0 0 8px rgba(46, 230, 226, 0.3) !important;
 }
 
+.theme-lyne .bb-empty-line.bb-hover-target,
+.bbcode-preview-lyne .bb-empty-line.bb-hover-target,
 .theme-lyne[data-hover-highlight="on"] .bb-empty-line:hover,
 .bbcode-preview-lyne[data-hover-highlight="on"] .bb-empty-line:hover {
   outline: 1px dashed rgba(46, 230, 226, 0.55) !important;
