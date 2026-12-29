@@ -3,7 +3,7 @@ import { parseSvgWidth } from '../Composition/compositionSpec'
 import { createDocumentRevision } from '../VNext/DocumentRevision'
 import { VNextDiagnosticsOverlay } from '../VNext/VNextDiagnostics'
 import { exportVNextBBCode } from '../VNext/VNextExporter'
-import { collectVNextRasterNodes, describeVNextRasterNode, spliceVNextRasterImages, vNextRasterImageBBCode, vNextRasterWidth, type VNextImageLink } from '../VNext/VNextOutputs'
+import { collectVNextRasterNodes, describeVNextRasterNode, spliceVNextRasterImages, vNextRasterAlign, vNextRasterImageBBCode, vNextRasterWidth, type VNextImageLink } from '../VNext/VNextOutputs'
 import { isOsuImagemapBody } from '../VNext/VNextRenderer'
 import { renderVNextDocumentHtml } from '../VNext/VNextRenderer'
 
@@ -66,6 +66,22 @@ describe('[svg]', () => {
     const rev = revisionOf('[svg][b]Hello[/b][/svg]')
     expect(exportVNextBBCode(rev.syntax, rev.source, { target: 'osu' })).toContain('[b]Hello[/b]')
     expect(exportVNextBBCode(rev.syntax, rev.source)).toBe('[svg][b]Hello[/b][/svg]')
+  })
+
+  it('is aligned like the nearest block around it', () => {
+    expect(render('[centre][svg]a[/svg][/centre]')).not.toContain('text-align:left')
+    const aligns = (source: string) => {
+      const rev = revisionOf(source)
+      return collectVNextRasterNodes(rev).map((node) => vNextRasterAlign(rev, node))
+    }
+    expect(aligns('[svg]a[/svg]')).toEqual(['left'])
+    expect(aligns('[centre]\n[svg]a[/svg]\n[/centre]\n[svg]b[/svg]')).toEqual(['center', 'left'])
+    expect(aligns('[centre][box=t][svg]a[/svg][/box][/centre]')).toEqual(['center'])
+    expect(aligns('[centre][right][svg]a[/svg][/right][left][svg]b[/svg][/left][/centre]')).toEqual(['right', 'left'])
+    expect(aligns('[centre][composition][pane][svg]a[/svg][/pane][pane align=centre][svg]b[/svg][/pane][/composition][/centre]'))
+      .toEqual(['left', 'center'])
+    // Its panes say how they are aligned.
+    expect(aligns('[centre][composition=svg][pane]a[/pane][/composition][/centre]')).toEqual(['left'])
   })
 
   it('says the width it is published at, and none for a card', () => {

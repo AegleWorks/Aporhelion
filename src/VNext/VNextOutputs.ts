@@ -8,7 +8,7 @@
  * Zero `RedNode`, `GreenNode`, `HTMLRenderer`, or `Visitor` dependency.
  */
 
-import { availableOsuCompositionWidth, parseCompositionSpec, parseSvgWidth, type CompositionAncestor } from '../Composition/compositionSpec'
+import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, parseSvgWidth, type CompositionAncestor } from '../Composition/compositionSpec'
 import { extractSourceTagSpec } from './SyntaxCursor'
 import { osuPurifiedHref } from '../Osu/osuUrl'
 import { newlineRule } from '../Semantic/osu/newlineRules'
@@ -344,6 +344,25 @@ export function vNextRasterWidth(rev: VNextDocumentRevision, node: VNextNodeView
   const room = availableOsuCompositionWidth(ancestors)
   const spec = extractSourceTagSpec(rev.source, node.utf16Start, node.leading)
   return node.kindName === 'svg' ? parseSvgWidth(spec, room) : parseCompositionSpec(spec, room).width
+}
+
+/**
+ * How the text of an `[svg]` starts out aligned: like the nearest block around
+ * it that says so. The image is drawn on its own, where nothing is left to
+ * inherit from. The panes of a `[composition=svg]` always carry their own.
+ */
+export function vNextRasterAlign(rev: VNextDocumentRevision, node: VNextNodeView): 'left' | 'center' | 'right' {
+  if (node.kindName !== 'svg') return 'left'
+  const around = findVNextAncestorChain(rev.syntax, node.utf16Start)
+    .filter((a) => a.utf16Start < node.utf16Start && a.utf16End >= node.utf16End)
+  for (const { kindName, utf16Start, leading } of around.reverse()) {
+    if (kindName === 'left' || kindName === 'center' || kindName === 'right') return kindName
+    if (kindName === 'pane') {
+      const { align } = parsePaneSpec(extractSourceTagSpec(rev.source, utf16Start, leading))
+      return align === 'centre' ? 'center' : align
+    }
+  }
+  return 'left'
 }
 
 /** Stable 64-bit FNV-1a cache hash of a raster node (tag + exact source slice). */

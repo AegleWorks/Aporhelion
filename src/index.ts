@@ -602,6 +602,7 @@ export {
   VNEXT_RASTERIZABLE_TAGS,
   isVNextSvgComposition,
   isVNextRasterizable,
+  vNextRasterAlign,
   vNextRasterWidth,
   collectVNextRasterNodes,
   hashVNextRasterNode,

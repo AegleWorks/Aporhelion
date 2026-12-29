@@ -1726,7 +1726,7 @@ export function renderVNextDocumentHtml(
       }
       case 'svg': {
         const width = parseSvgWidth(extractSourceTagSpec(source, start, leading), availableOsuCompositionWidth(compositionAncestors))
-        return [`<div class="bbcode-svg" data-width="${width}" style="width:${width}px;max-width:100%;margin-inline:auto;text-align:left"${idAttr}>`, '</div>']
+        return [`<div class="bbcode-svg" data-width="${width}" style="width:${width}px;max-width:100%;margin-inline:auto"${idAttr}>`, '</div>']
       }
       case 'pane': {
         const { align, frame } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
