@@ -28,15 +28,16 @@ import {
   TITLE_LEAF_PREFIX,
   editableCodeEdges,
 } from '../Visitors/domMarkers'
-import { toTokenResolver, resolveTokenValue } from '../Tokens'
+import { toTokenResolver, resolveTokenValue, type TokenResolverFn } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
 import { evaluateEffect, parseEffectParams, type ColorUnder, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
-import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
+import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, parseSvgWidth, placePanes, type CompositionAncestor, type PaneFrame, type PaneSpec } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
 import { createDocumentRevision, type VNextDocumentRevision } from './DocumentRevision'
 import { VNextDedicatedQueries } from './SemanticOverlays'
 import { extractSourceAttrText, extractSourceTagSpec, findAtOffset, findByOccurrenceId } from './SyntaxCursor'
+import { findVNextAncestorChain, type VNextNodeView } from './VNextCommands'
 import {
   readChunkColumnsInternal,
   VNextChildBranch,
@@ -272,7 +273,7 @@ const MEDIA_CHILD_KINDS: ReadonlySet<string> = new Set([
 
 const OSU_CUT_BLOCK_KINDS: ReadonlySet<string> = new Set([
   'box', 'boxw', 'spoilerbox', 'notice', 'wnotice', 'quote', 'heading', 'code',
-  'list', 'list_item', 'center', 'right', 'left', 'imagemap', 'composition', 'pane',
+  'list', 'list_item', 'center', 'right', 'left', 'imagemap', 'composition', 'pane', 'svg',
 ])
 
 const OSU_REOPEN_INLINE_KINDS: ReadonlySet<string> = new Set([
@@ -534,6 +535,26 @@ function safeHref(rawUrl: string): string | null {
     return escapeHtml(trimmed)
   }
   return null
+}
+
+const PANE_VALIGN_CSS = { top: 'normal', middle: 'center', bottom: 'end' } as const
+
+/**
+ * The CSS of a pane inside an image. The panes of a row share its height, so
+ * two boxes side by side match; `valign` moves what is inside them.
+ */
+function paneFrameCss(frame: PaneFrame, resolver?: TokenResolverFn): string {
+  const bg = frame.bg === null ? null : sanitizeColor(frame.bg, resolver)
+  const border = frame.border
+  let css = ';box-sizing:border-box;align-content:var(--pane-valign,normal)'
+  if (frame.pad > 0) css += `;padding:${frame.pad}px`
+  if (bg) css += `;background-color:${bg}`
+  if (border) css += `;border:${border.width}px solid ${(border.color && sanitizeColor(border.color, resolver)) ?? 'currentColor'}`
+  if (frame.radius > 0) {
+    // With no box to round, the corners are those of the pane's pictures (`osu.css`).
+    css += frame.bg || border ? `;border-radius:${frame.radius}px;overflow:hidden` : `;--pane-radius:${frame.radius}px`
+  }
+  return css
 }
 
 function linkifyOsuUrls(html: string): string {
@@ -949,8 +970,22 @@ export function renderVNextDocumentHtml(
     if (colorP === null && activeSizePaint === null) return null
     return paintEffectHtml(colorP, activeSizePaint, text)
   }
-  const compositionAncestors: string[] = []
+  const compositionAncestors: CompositionAncestor[] = []
   const COMPOSITION_INSET_KINDS = new Set(['notice', 'box', 'spoilerbox', 'quote', 'list'])
+  /** What `kind` does to the room of the compositions inside it; `null` when nothing. */
+  const compositionAncestorOf = (kind: string, start: Utf16Offset, leading: Utf16Length): CompositionAncestor | null => {
+    if (kind === 'svg') {
+      return { svgWidth: parseSvgWidth(extractSourceTagSpec(source, start, leading), availableOsuCompositionWidth(compositionAncestors)) }
+    }
+    return COMPOSITION_INSET_KINDS.has(kind) ? kind : null
+  }
+  /**
+   * What a pane does to the room of what is inside it. In an image it is a page
+   * of its own, so columns within columns share its width, not the image's.
+   */
+  const paneAncestorOf = (slotWidth: number, { pad, border }: PaneFrame): CompositionAncestor =>
+    ({ svgWidth: Math.max(1, slotWidth - 2 * (pad + (border?.width ?? 0))) })
+  const isInsideImage = (): boolean => compositionAncestors.some((a) => typeof a !== 'string')
   let youtubeEmbeds = 0
   let minMutatedOutIdx = Infinity
   let imBlockCutCount = 0
@@ -1438,15 +1473,27 @@ export function renderVNextDocumentHtml(
     renderChildren: (renderChild: RenderCompositionChild) => void,
   ) => {
     const bodyStart = out.length
-    const panes: { spec: PaneSpec; html: string }[] = []
+    const spec = parseCompositionSpec(
+      extractSourceTagSpec(source, start, leading),
+      availableOsuCompositionWidth(compositionAncestors),
+    )
+    const paneSpecs: PaneSpec[] = []
+    renderChildren((kind, childStart, _width, childLeading) => {
+      if (kind === 'pane') paneSpecs.push(parsePaneSpec(extractSourceTagSpec(source, childStart, childLeading)))
+    })
+    const slots = placePanes(spec, paneSpecs)
+    const image = spec.mode === 'svg' || isInsideImage()
+    const panes: string[] = []
     const loose: string[] = []
     let hasLooseContent = false
-    renderChildren((kind, childStart, width, childLeading, render) => {
+    renderChildren((kind, childStart, width, _childLeading, render) => {
+      const paneInImage = image && kind === 'pane'
+      if (paneInImage) compositionAncestors.push(paneAncestorOf(slots[panes.length].width, paneSpecs[panes.length].frame))
       render()
+      if (paneInImage) compositionAncestors.pop()
       const html = out.splice(bodyStart).join('')
       if (kind === 'pane') {
-        const raw = extractSourceTagSpec(source, childStart, childLeading)
-        panes.push({ spec: parsePaneSpec(raw), html })
+        panes.push(html)
       } else {
         loose.push(html)
         hasLooseContent ||= source.slice(childStart, childStart + width).trim() !== ''
@@ -1456,20 +1503,37 @@ export function renderVNextDocumentHtml(
       out.push(loose.join(''))
       return
     }
-    const spec = parseCompositionSpec(
-      extractSourceTagSpec(source, start, leading),
-      availableOsuCompositionWidth(compositionAncestors),
-    )
-    const slots = placePanes(spec, panes.map((pane) => pane.spec))
     const tracks = slots.map(({ width }) => `minmax(0,${Math.min(100, (width / spec.width) * 100).toFixed(6)}%)`).join(' ')
     const gap = `${((spec.gap / spec.width) * 100).toFixed(6)}%`
-    out.push(`<div class="bbcode-composition-grid" style="display:grid;align-items:start;grid-template-columns:${tracks};column-gap:${gap}">`)
-    for (const pane of panes) out.push(pane.html)
+    out.push(`<div class="bbcode-composition-grid" style="display:grid;align-items:${image ? 'stretch' : 'start'};grid-template-columns:${tracks};column-gap:${gap}${image ? `;--pane-valign:${PANE_VALIGN_CSS[spec.valign]}` : ''}">`)
+    out.push(...panes)
     out.push('</div>')
     // The compiler also places loose content after the columns. Keep formatting
     // breaks available to the preview's source mapping without creating grid cells.
     if (loose.length > 0) {
       out.push(hasLooseContent ? loose.join('') : `<div hidden>${loose.join('')}</div>`)
+    }
+  }
+
+  /**
+   * A node rendered on its own is drawn as it is inside the document: a pane
+   * keeps its box and a composition its room, or a live patch would change them.
+   */
+  const enterCompositionContext = (target: OccurrenceId, at: Utf16Offset): void => {
+    const chain = findVNextAncestorChain(snapshot, at)
+    const specOf = (node: VNextNodeView) => extractSourceTagSpec(source, node.utf16Start, node.leading)
+    for (let i = 0; i < chain.length && chain[i].occurrenceId !== target; i++) {
+      const node = chain[i]
+      const ancestor = compositionAncestorOf(node.kindName, node.utf16Start, node.leading)
+      if (ancestor !== null) compositionAncestors.push(ancestor)
+      const pane = chain[i + 1]
+      if (node.kindName !== 'composition' || pane?.kindName !== 'pane') continue
+      const spec = parseCompositionSpec(specOf(node), availableOsuCompositionWidth(compositionAncestors))
+      if (spec.mode !== 'svg' && !isInsideImage()) continue
+      const panes = node.children().filter((child) => child.kindName === 'pane')
+      const paneSpecs = panes.map((child) => parsePaneSpec(specOf(child)))
+      const index = panes.findIndex((child) => child.occurrenceId === pane.occurrenceId)
+      if (index >= 0) compositionAncestors.push(paneAncestorOf(placePanes(spec, paneSpecs)[index].width, paneSpecs[index].frame))
     }
   }
 
@@ -1656,12 +1720,21 @@ export function renderVNextDocumentHtml(
           extractSourceTagSpec(source, start, leading),
           availableOsuCompositionWidth(compositionAncestors),
         )
-        return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%"${idAttr}>`, '</div>']
+        // Published as an image, it goes inside a [centre].
+        const centred = spec.mode === 'svg' ? ';margin-inline:auto' : ''
+        return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%${centred}"${idAttr}>`, '</div>']
+      }
+      case 'svg': {
+        const width = parseSvgWidth(extractSourceTagSpec(source, start, leading), availableOsuCompositionWidth(compositionAncestors))
+        return [`<div class="bbcode-svg" data-width="${width}" style="width:${width}px;max-width:100%;margin-inline:auto;text-align:left"${idAttr}>`, '</div>']
       }
       case 'pane': {
-        const { align } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
+        const { align, frame } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
         const textAlign = align === 'centre' ? 'center' : align
-        return [`<div class="bbcode-pane" data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere" data-text-align="${textAlign}"${idAttr}>`, '</div>']
+        // As text osu! has no boxes, so the preview draws them only where they are published.
+        const image = isInsideImage()
+        const roundsMedia = image && frame.radius > 0 && !frame.bg && !frame.border
+        return [`<div class="bbcode-pane"${roundsMedia ? ' data-round-media' : ''} data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere${image ? paneFrameCss(frame, tokenResolver ?? undefined) : ''}" data-text-align="${textAlign}"${idAttr}>`, '</div>']
       }
       case 'font': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))
@@ -2227,8 +2300,8 @@ export function renderVNextDocumentHtml(
       const mutesColor = activeColorPaint !== null && k === 'color'
       if (mutesColor) colorMuteDepth++
       if (k === 'color') solidColors.push(solidOf(s, l, storedAttr))
-      const tracksInset = COMPOSITION_INSET_KINDS.has(k)
-      if (tracksInset) compositionAncestors.push(k)
+      const ancestor = compositionAncestorOf(k, s, l)
+      if (ancestor !== null) compositionAncestors.push(ancestor)
       let child = slot + 1
       const end = slot + sz
       if (k === 'composition') {
@@ -2243,7 +2316,7 @@ export function renderVNextDocumentHtml(
           child += cSub[child]
         }
       }
-      if (tracksInset) compositionAncestors.pop()
+      if (ancestor !== null) compositionAncestors.pop()
       if (mutesColor) colorMuteDepth--
       if (k === 'color') solidColors.pop()
       if (suppressesAutolink) suppressAutolinkDepth--
@@ -2506,8 +2579,8 @@ export function renderVNextDocumentHtml(
         const mutesColor = activeColorPaint !== null && k === 'color'
         if (mutesColor) colorMuteDepth++
         if (k === 'color') solidColors.push(solidOf(baseOff, item.leading, item.attrText))
-        const tracksInset = COMPOSITION_INSET_KINDS.has(k)
-        if (tracksInset) compositionAncestors.push(k)
+        const ancestor = compositionAncestorOf(k, baseOff, item.leading)
+        if (ancestor !== null) compositionAncestors.push(ancestor)
         if (k === 'composition') {
           renderCompositionBody(baseOff, item.leading, (renderChild) => {
             const visitChildren = (tree: ChunkHtmlTree, at: Utf16Offset): void => {
@@ -2531,7 +2604,7 @@ export function renderVNextDocumentHtml(
         } else {
           visit(item.body, baseOff + item.leading)
         }
-        if (tracksInset) compositionAncestors.pop()
+        if (ancestor !== null) compositionAncestors.pop()
         if (mutesColor) colorMuteDepth--
         if (k === 'color') solidColors.pop()
         if (suppressesAutolink) suppressAutolinkDepth--
@@ -2617,6 +2690,7 @@ export function renderVNextDocumentHtml(
 
   if (options.onlyOccurrenceId !== undefined) {
     const { cursor } = findByOccurrenceId(snapshot, options.onlyOccurrenceId)
+    if (cursor) enterCompositionContext(options.onlyOccurrenceId, cursor.utf16Start)
     if (cursor?.target.kind === 'chunk') {
       renderChunk(cursor.target, cursor.utf16Start - cursor.target.startDelta(cursor.slot), cursor.slot)
     } else if (cursor) visit(cursor.target, cursor.utf16Start)

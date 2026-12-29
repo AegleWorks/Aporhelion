@@ -69,7 +69,6 @@ const OPAQUE_DOM_KINDS = new Set([
   'audio',
   'video',
   'youtube',
-  'svg',
   'separator',
   'hr',
   'discarded_tag',

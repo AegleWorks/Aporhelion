@@ -8,8 +8,9 @@
  * Zero `RedNode`, `GreenNode`, `HTMLRenderer`, or `Visitor` dependency.
  */
 
-import { parseCompositionSpec } from '../Composition/compositionSpec'
+import { availableOsuCompositionWidth, parseCompositionSpec, parseSvgWidth, type CompositionAncestor } from '../Composition/compositionSpec'
 import { extractSourceTagSpec } from './SyntaxCursor'
+import { osuPurifiedHref } from '../Osu/osuUrl'
 import { newlineRule } from '../Semantic/osu/newlineRules'
 import {
   bindBoxDrawer,
@@ -22,7 +23,7 @@ import type { OccurrenceId, SourceSnapshot, Utf16Edit } from './contracts'
 import { VNextSourceSnapshot } from './SourceSnapshot'
 import type { VNextDocumentRevision } from './DocumentRevision'
 import { readElementOccurrenceId } from './VNextCanvasPositions'
-import { getVNextRootView, type VNextNodeView } from './VNextCommands'
+import { findVNextAncestorChain, getVNextRootView, type VNextNodeView } from './VNextCommands'
 import {
   applyEditPlanToRevision,
   createEditPlan,
@@ -276,6 +277,7 @@ export const VNEXT_RASTERIZABLE_TAGS = [
   'progress',
   'divider',
   'score',
+  'svg',
 ] as const
 
 export type VNextRasterizableTag = (typeof VNEXT_RASTERIZABLE_TAGS)[number]
@@ -310,15 +312,38 @@ export function isVNextRasterizable(rev: VNextDocumentRevision, node: VNextNodeV
   return VNEXT_RASTER_SET.has(node.kindName)
 }
 
-/** Collects every rasterizable `VNextNodeView` in document order (zero `RedNode`). */
+/**
+ * Collects every rasterizable `VNextNodeView` in document order (zero `RedNode`).
+ *
+ * The outermost one wins: a card inside an `[svg]` is part of that image, and
+ * splicing both would write one edit inside the other.
+ */
 export function collectVNextRasterNodes(rev: VNextDocumentRevision): VNextNodeView[] {
   const out: VNextNodeView[] = []
   const walk = (node: VNextNodeView): void => {
-    if (isVNextRasterizable(rev, node)) out.push(node)
+    if (isVNextRasterizable(rev, node)) {
+      out.push(node)
+      return
+    }
     for (const child of node.children()) walk(child)
   }
   walk(getVNextRootView(rev.syntax))
   return out
+}
+
+/**
+ * The width, in CSS px, an `[svg]` or `[composition=svg]` is published at: its
+ * own, or the room its containers leave it. `null` for the cards, which have
+ * one fixed look.
+ */
+export function vNextRasterWidth(rev: VNextDocumentRevision, node: VNextNodeView): number | null {
+  if (node.kindName !== 'svg' && !isVNextSvgComposition(rev, node)) return null
+  const ancestors: CompositionAncestor[] = findVNextAncestorChain(rev.syntax, node.utf16Start)
+    .filter((a) => a.utf16Start < node.utf16Start && a.utf16End >= node.utf16End)
+    .map((a) => a.kindName)
+  const room = availableOsuCompositionWidth(ancestors)
+  const spec = extractSourceTagSpec(rev.source, node.utf16Start, node.leading)
+  return node.kindName === 'svg' ? parseSvgWidth(spec, room) : parseCompositionSpec(spec, room).width
 }
 
 /** Stable 64-bit FNV-1a cache hash of a raster node (tag + exact source slice). */
@@ -335,8 +360,53 @@ export function hashVNextRasterNode(rev: VNextDocumentRevision, node: VNextNodeV
   return `raster-${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`
 }
 
-export function vNextRasterImageBBCode(url: string): string {
-  return `[centre][img]${url}[/img][/centre]`
+/** A link of a published image: where it is, in percent of the image, and where it goes. */
+export interface VNextImageLink {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly href: string
+  readonly title?: string
+}
+
+/** An uploaded image and the links it had before it was one. */
+export interface VNextRasterImage {
+  readonly url: string
+  readonly links?: readonly VNextImageLink[]
+}
+
+const IMAGE_LINK_TITLE_MAX = 80
+
+/** Percent with two decimals: half a pixel on an image 5000px tall. */
+const areaPercent = (value: number): number => Math.round(Math.max(0, Math.min(100, value)) * 100) / 100
+
+/** One `[imagemap]` line, or `null` for a link osu! would not take: one bad line voids the whole tag. */
+function imageLinkLine(link: VNextImageLink): string | null {
+  const href = osuPurifiedHref(link.href)
+  if (!href || !/^(?:https?:\/\/|mailto:)[^\s[\]]+$/.test(href)) return null
+  const box = [link.x, link.y, link.width, link.height].map(areaPercent)
+  if (!box.every(Number.isFinite) || box[2] === 0 || box[3] === 0) return null
+  const words = Array.from((link.title ?? '').replace(/[\s[\]]+/g, ' ').trim())
+  const title = words.length > IMAGE_LINK_TITLE_MAX ? `${words.slice(0, IMAGE_LINK_TITLE_MAX - 1).join('').trimEnd()}…` : words.join('')
+  return `${box.join(' ')} ${href}${title ? ` ${title}` : ''}`
+}
+
+/** The BBCode of an uploaded image: an `[imagemap]` when it has links, an `[img]` when it has none. */
+export function vNextRasterImageBBCode(image: string | VNextRasterImage): string {
+  const { url, links = [] } = typeof image === 'string' ? { url: image } : image
+  const lines = links.map(imageLinkLine).filter((line) => line !== null)
+  return lines.length > 0
+    ? `[centre][imagemap]\n${url}\n${lines.join('\n')}\n[/imagemap][/centre]`
+    : `[centre][img]${url}[/img][/centre]`
+}
+
+const LINK_KINDS: ReadonlySet<string> = new Set(['url', 'email', 'profile'])
+
+/** Inside a link the whole image already goes somewhere, and HTML has no link within a link. */
+function isInsideLink(rev: VNextDocumentRevision, node: VNextNodeView): boolean {
+  return findVNextAncestorChain(rev.syntax, node.utf16Start)
+    .some((a) => LINK_KINDS.has(a.kindName) && a.utf16Start < node.utf16Start && a.utf16End >= node.utf16End)
 }
 
 function newlineRunAt(source: SourceSnapshot['reader'], at: number, limit: number): number {
@@ -351,15 +421,17 @@ function newlineRunAt(source: SourceSnapshot['reader'], at: number, limit: numbe
   return count
 }
 
-/** Computes the `[centre][img]url[/img][/centre]` replacement preserving osu!'s newline budget. */
+/** Computes the centred image that replaces `node`, preserving osu!'s newline budget. */
 export function vNextRasterReplacementFor(
   rev: VNextDocumentRevision,
   node: VNextNodeView,
-  url: string,
+  uploaded: string | VNextRasterImage,
 ): string {
   const wrapperBudget = newlineRule(RASTER_WRAPPER_KIND)?.afterClose ?? 0
   const originalBudget = newlineRule(node.kindName)?.afterClose ?? 0
-  const image = vNextRasterImageBBCode(url)
+  const image = vNextRasterImageBBCode(
+    typeof uploaded !== 'string' && isInsideLink(rev, node) ? uploaded.url : uploaded,
+  )
   if (originalBudget >= wrapperBudget) return image
 
   // Both sides stop eating at wrapperBudget. Read only that many newlines at the
@@ -368,37 +440,37 @@ export function vNextRasterReplacementFor(
   return image + '\n'.repeat(Math.max(0, run - originalBudget))
 }
 
-/** Builds a `VNextEditPlan` splicing uploaded image URLs over every matched raster node. */
+/** Builds a `VNextEditPlan` splicing uploaded images over every matched raster node. */
 export function spliceVNextRasterImagesPlan(
   rev: VNextDocumentRevision,
-  urlFor: (hash: string, node: VNextNodeView) => string | undefined,
+  imageFor: (hash: string, node: VNextNodeView) => string | VNextRasterImage | undefined,
 ): VNextEditPlan {
   const nodes = collectVNextRasterNodes(rev)
   const edits: Utf16Edit[] = []
   for (const node of nodes) {
     const hash = hashVNextRasterNode(rev, node)
-    const url = urlFor(hash, node)
-    if (!url) continue
+    const image = imageFor(hash, node)
+    if (!image) continue
     edits.push({
       start: node.utf16Start,
       end: node.utf16End,
-      insertedText: vNextRasterReplacementFor(rev, node, url),
+      insertedText: vNextRasterReplacementFor(rev, node, image),
     })
   }
   return createEditPlan(rev, edits, { label: 'Splice raster images', origin: 'raster' })
 }
 
-/** Splices rasterized image URLs into `rev` atomically, returning the new revision and output. */
+/** Splices uploaded images into `rev` atomically, returning the new revision and output. */
 export function spliceVNextRasterImages(
   rev: VNextDocumentRevision,
-  urlFor: (hash: string, node: VNextNodeView) => string | undefined,
+  imageFor: (hash: string, node: VNextNodeView) => string | VNextRasterImage | undefined,
 ): {
   readonly plan: VNextEditPlan
   readonly revision: VNextDocumentRevision
   readonly output: string
   readonly replacedCount: number
 } {
-  const plan = spliceVNextRasterImagesPlan(rev, urlFor)
+  const plan = spliceVNextRasterImagesPlan(rev, imageFor)
   const nextRev = applyEditPlanToRevision(rev, plan)
   return {
     plan,
@@ -425,6 +497,8 @@ export function describeVNextRasterNode(rev: VNextDocumentRevision, node: VNextN
       return attrs.title ? `Top play “${attrs.title}”` : 'Top play'
     case 'composition':
       return 'Composition'
+    case 'svg':
+      return 'Image section'
     default:
       return node.kindName
   }

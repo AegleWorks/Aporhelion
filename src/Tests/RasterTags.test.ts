@@ -5,8 +5,8 @@ import { exportVNextBBCode } from '../VNext/VNextExporter'
 import { VNEXT_RASTERIZABLE_TAGS, collectVNextRasterNodes, hashVNextRasterNode, describeVNextRasterNode } from '../VNext/VNextOutputs'
 
 describe('raster tags — osu!-native cards', () => {
-  it('exposes five rasterizable tags', () => {
-    expect([...VNEXT_RASTERIZABLE_TAGS]).toEqual(['profilecard', 'beatmap', 'progress', 'divider', 'score'])
+  it('exposes the rasterizable tags', () => {
+    expect([...VNEXT_RASTERIZABLE_TAGS]).toEqual(['profilecard', 'beatmap', 'progress', 'divider', 'score', 'svg'])
   })
 
   it('parses, renders and round-trips each tag', () => {

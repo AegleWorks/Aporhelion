@@ -11,7 +11,7 @@
  */
 
 import { osuCssColor, sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
-import { OSU_USERPAGE_WIDTH, parseCompositionSpec } from '../Composition/compositionSpec'
+import { imageOnlyLayoutAttrs, OSU_USERPAGE_WIDTH, parseCompositionSpec } from '../Composition/compositionSpec'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
 import { clampFontSizeValue, maxFontSizeFor } from '../Utils/FontSizeLimits'
 import { osuPublishOutcomeFor } from '../Utils/TagVocabulary'
@@ -115,6 +115,8 @@ interface RelativeDiagnostic {
   readonly occurrenceId: OccurrenceId
   readonly relStart: number
   readonly relEnd: number
+  /** On a node published as one image: where the node ends. */
+  readonly relImageEnd?: number
   readonly nodeKind?: string
   readonly data?: unknown
   readonly fixes?: readonly import('../Types/diagnostics').DiagnosticFix[]
@@ -140,6 +142,14 @@ const FMT_BIT: Readonly<Record<string, number>> = {
   left: 1 << 5,
   right: 1 << 6,
 }
+
+/**
+ * Findings about what osu! does with a tag. Inside a node published as an
+ * image they do not hold: osu! never reads those tags.
+ */
+const OSU_READS_TAG_CODES: ReadonlySet<string> = new Set([
+  'osu-tag-lost', 'osu-tag-becomes-image', 'osu-unsupported-nesting', 'osu-composition-overflow', 'osu-needs-image',
+])
 
 const ALIGN_FMT_MASK = FMT_BIT.center | FMT_BIT.left | FMT_BIT.right
 
@@ -648,6 +658,8 @@ export class VNextDiagnosticsOverlay {
     let localChunksAnalyzed = 0
     let contextualChunksReused = 0
     let contextualChunksAnalyzed = 0
+    /** Nodes published as one image, tag to tag. */
+    const imageSpans: Utf16Span[] = []
     let localCount = 0
     let contextualCount = 0
     let globalCount = 0
@@ -859,6 +871,7 @@ export class VNextDiagnosticsOverlay {
               occurrenceId: occId,
               relStart,
               relEnd: relStart + spanLen,
+              relImageEnd: relStart + width,
               nodeKind: kind,
             })
           }
@@ -873,7 +886,26 @@ export class VNextDiagnosticsOverlay {
               occurrenceId: occId,
               relStart,
               relEnd: relStart + leading,
+              relImageEnd: relStart + width,
               nodeKind: 'composition',
+            })
+          }
+        }
+        // 5d. Boxes and vertical alignment: an image shows them, osu! text cannot.
+        if ((kind === 'composition' || kind === 'pane') && leading > 0) {
+          const spec = extractSourceTagSpec(source, absStart, leading)
+          const attrs = imageOnlyLayoutAttrs(kind, spec).join(', ')
+          if (attrs !== '' && !(kind === 'composition' && parseCompositionSpec(spec).mode === 'svg')) {
+            target.push({
+              code: 'osu-needs-image',
+              tier: 'local',
+              severity: 'info',
+              message: `Only an [svg] can show this in osu!: ${attrs}`,
+              occurrenceId: occId,
+              relStart,
+              relEnd: relStart + leading,
+              nodeKind: kind,
+              data: { attrs },
             })
           }
         }
@@ -1719,6 +1751,7 @@ export class VNextDiagnosticsOverlay {
       for (let i = 0; i < localList.length; i++) {
         const d = localList[i]
         localCount++
+        if (d.relImageEnd !== undefined) imageSpans.push({ start: baseOff + d.relStart, end: baseOff + d.relImageEnd })
         out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
       }
       for (let i = 0; i < ctxList.length; i++) {
@@ -1777,6 +1810,7 @@ export class VNextDiagnosticsOverlay {
         if (kind !== 'document') runContextualNode(kind, item.occurrenceId, 0, item.utf16Width, item.leading, item.trailing, baseOff, item.attrText, ctx, ctxTmp)
         for (const d of localTmp) {
           localCount++
+          if (d.relImageEnd !== undefined) imageSpans.push({ start: baseOff + d.relStart, end: baseOff + d.relImageEnd })
           out.push({ code: d.code, tier: d.tier, severity: d.severity, message: d.message, occurrenceId: d.occurrenceId, start: baseOff + d.relStart, end: baseOff + d.relEnd, nodeKind: d.nodeKind, data: materializeDiagData(d.data, baseOff), related: d.related })
         }
         for (const d of ctxTmp) {
@@ -1813,6 +1847,35 @@ export class VNextDiagnosticsOverlay {
     rootColorRun.current = flushAbsColorRun(rootColorRun.current)
     if (cacheLocal) this.localCache.finish(pass)
     this.contextualCache.finish(pass)
+
+    if (imageSpans.length > 0) {
+      // Spans come in source order and nest: keep the outermost ones, then
+      // look each finding up among them.
+      const roots: Utf16Span[] = []
+      for (const span of imageSpans.sort((a, b) => a.start - b.start || b.end - a.end)) {
+        if (roots.length === 0 || span.start >= roots[roots.length - 1].end) roots.push(span)
+      }
+      const insideImage = (start: Utf16Offset): boolean => {
+        let lo = 0
+        let hi = roots.length
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1
+          if (roots[mid].start < start) lo = mid + 1
+          else hi = mid
+        }
+        return lo > 0 && start < roots[lo - 1].end
+      }
+      let kept = 0
+      for (const d of out) {
+        if (OSU_READS_TAG_CODES.has(d.code) && insideImage(d.start)) {
+          if (d.tier === 'local') localCount--
+          else contextualCount--
+        } else {
+          out[kept++] = d
+        }
+      }
+      out.length = kept
+    }
 
     const tagBalance = cachedTagBalance ?? { revision: rev, index: newTagBalance!.finish() }
     this.tagBalance = tagBalance

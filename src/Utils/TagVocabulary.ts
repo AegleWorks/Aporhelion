@@ -175,6 +175,7 @@ export const MILIASTRY_TAG_OSU_OUTCOMES: Readonly<Record<string, OsuPublishOutco
   progress: 'image',
   divider: 'image',
   score: 'image',
+  svg: 'image',
 
   // Lost on osu! publishing (unwrapped; inner text is preserved)
   font: 'lost',
@@ -183,7 +184,6 @@ export const MILIASTRY_TAG_OSU_OUTCOMES: Readonly<Record<string, OsuPublishOutco
   sparkle: 'lost',
   bubble: 'lost',
   flower: 'lost',
-  svg: 'lost',
   group: 'lost',
 })
 

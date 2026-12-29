@@ -36,6 +36,7 @@ const TAG_SAMPLES: Readonly<Record<string, { readonly source: string; readonly e
   progress: { source: '[progress=75 label="Rank" level=99][/progress]', expectedText: '75%' },
   divider: { source: '[divider=About me]', expectedText: 'About me' },
   score: { source: '[score grade=SS artist=Camellia title=GHOST pp=727]', expectedText: 'GHOST' },
+  svg: { source: '[svg width=640][b]Hello[/b][/svg]', expectedText: 'Hello' },
 
   // Lost (unwrapped; inner text kept)
   font: { source: '[font=Georgia]Hello[/font]', expectedText: 'Hello' },
@@ -44,7 +45,6 @@ const TAG_SAMPLES: Readonly<Record<string, { readonly source: string; readonly e
   sparkle: { source: '[sparkle]Hello[/sparkle]', expectedText: 'Hello' },
   bubble: { source: '[bubble]Hello[/bubble]', expectedText: 'Hello' },
   flower: { source: '[flower]Hello[/flower]', expectedText: 'Hello' },
-  svg: { source: '[svg]<circle cx="5" cy="5" r="4"/>[/svg]', expectedText: '<circle cx="5" cy="5" r="4"/>' },
   group: { source: '[group]Hello[/group]', expectedText: 'Hello' },
 }
 

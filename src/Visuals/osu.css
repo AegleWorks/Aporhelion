@@ -251,6 +251,16 @@
   /* Bootstrap en osu!: las imágenes sueltas y las enlazadas comparten línea. */
   vertical-align: middle;
 }
+/* `lyne.css` gives every `.bb-img` a margin, whatever the page. Inside an image a
+ * picture has to reach the edges of its pane, and the export must not depend on
+ * which stylesheets the app has loaded. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) img {
+  margin: 0 !important;
+}
+/* `[pane radius=…]` with no background or border of its own rounds its pictures. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-pane[data-round-media] img {
+  border-radius: var(--pane-radius);
+}
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) iframe {
   /* inline-block (no block): el preflight de Tailwind fuerza `iframe{display:block}`
    * y eso rompe el centrado por `text-align:center` de [centre]. Igual que las
