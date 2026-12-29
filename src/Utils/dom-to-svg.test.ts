@@ -332,3 +332,32 @@ describe('dom-to-svg · gradient text', () => {
     expect(svg).toMatch(/x1="0\.00"[^>]*x2="200\.00"/)
   })
 })
+
+describe('dom-to-svg · published size and colours', () => {
+  const draw = (css: string, options: { scale: number; naturalSize?: boolean }): string => {
+    document.body.innerHTML = '<div></div>'
+    const root = document.body.firstElementChild as HTMLElement
+    root.getBoundingClientRect = () => ({ left: 0, top: 0, right: 640, bottom: 92, width: 640, height: 92, x: 0, y: 0, toJSON: () => ({}) })
+    const computed = window.getComputedStyle.bind(window)
+    const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      const style = computed(el, pseudo)
+      return el === root ? new Proxy(style, { get: (t, k) => (k === 'backgroundColor' ? css : Reflect.get(t, k, t)) }) : style
+    })
+    try {
+      return domToSVGResult(root, { includeBackground: false, ...options }).svg
+    } finally {
+      spy.mockRestore()
+      document.body.innerHTML = ''
+    }
+  }
+
+  it('declares the element size and leaves the scale to the viewBox', () => {
+    expect(draw('rgb(0, 0, 0)', { scale: 2, naturalSize: true })).toContain('width="640" height="92" viewBox="0 0 1280 184"')
+    expect(draw('rgb(0, 0, 0)', { scale: 2 })).toContain('width="1280" height="184" viewBox="0 0 1280 184"')
+  })
+
+  it('writes color(srgb …) as hex and opacity', () => {
+    expect(draw('color(srgb 0.164706 0.135294 0.147059)', { scale: 1 })).toContain('fill="#2a2226"')
+    expect(draw('color(srgb 1 0 0 / 0.5)', { scale: 1 })).toContain('fill="#ff0000" fill-opacity="0.500"')
+  })
+})

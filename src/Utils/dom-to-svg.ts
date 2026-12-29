@@ -19,6 +19,12 @@ export interface DomToSVGOptions {
   includeBackground?: boolean
   /** Scale factor applied to all coordinates (default 1) */
   scale?: number
+  /**
+   * Declare the element's own CSS size as the SVG's `width` and `height`, and
+   * leave `scale` to the `viewBox`. osu! shows an `[img]` at its declared
+   * size, so a 2x snapshot without this is published twice as wide.
+   */
+  naturalSize?: boolean
   /** Maximum unscaled height in pixels to scan and render into the SVG (useful for thumbnails). Elements and lines below this cutoff are omitted. */
   maxHeight?: number
   /**
@@ -152,7 +158,7 @@ export function domToSVGResult(
   root: HTMLElement,
   options: DomToSVGOptions = {},
 ): DomToSVGResult {
-  const { backgroundColor = "#0d0d0d", includeBackground = true, scale = 1, maxHeight } = options
+  const { backgroundColor = "#0d0d0d", includeBackground = true, scale = 1, naturalSize = false, maxHeight } = options
 
   // Geometry of blocks that skip layout is an estimate: lift that first.
   const restoreContainment = liftBlockContainment(root, maxHeight)
@@ -205,7 +211,8 @@ export function domToSVGResult(
 
     const fontFamilies = collectFontFamilies(root, maxHeight, rootRect.top)
 
-  const svgOpen = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`
+  const declared = (size: number): string => String(naturalSize ? Number((size / scale).toFixed(2)) : size)
+  const svgOpen = `<svg xmlns="http://www.w3.org/2000/svg" width="${declared(W)}" height="${declared(H)}" viewBox="0 0 ${W} ${H}">`
   state.parts.push(svgOpen)
 
   if (options.fontCSS) {
@@ -343,9 +350,17 @@ function fontMetrics(cs: CSSStyleDeclaration): FontMetrics | null {
   return metrics
 }
 
+/** `color(srgb r g b / a)`: how Chrome computes a colour that went through `hsl()` or `color-mix()`. */
+const SRGB_COLOR_RE = /^color\(srgb\s+(-?[\d.e-]+)\s+(-?[\d.e-]+)\s+(-?[\d.e-]+)(?:\s*\/\s*([\d.e-]+))?\)$/i
+
 function colorToHex(color: string): string {
   if (!color) return "#000000"
   if (color.startsWith("#")) return color
+  const srgb = SRGB_COLOR_RE.exec(color)
+  if (srgb) {
+    const [r, g, b] = [srgb[1], srgb[2], srgb[3]].map((c) => Math.round(Math.min(1, Math.max(0, parseFloat(c))) * 255))
+    return `#${((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1)}`
+  }
   const m = color.match(/rgba?\((\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?),\s*(\d+(?:\.\d+)?)/)
   if (!m) return color
   const r = Math.round(parseFloat(m[1]))
@@ -356,6 +371,8 @@ function colorToHex(color: string): string {
 
 function extractAlpha(color: string): number {
   if (!color) return 1
+  const srgb = SRGB_COLOR_RE.exec(color)
+  if (srgb) return srgb[4] === undefined ? 1 : parseFloat(srgb[4])
   const m = color.match(/rgba\(\d+(?:\.\d+)?,\s*\d+(?:\.\d+)?,\s*\d+(?:\.\d+)?,\s*(\d+(?:\.\d+)?)/)
   if (m) return parseFloat(m[1])
   return 1
@@ -696,9 +713,12 @@ function walkElement(el: Element, state: WalkState, depth: number): void {
     let clipAttr = ""
     if (hasArea && el !== state.root && clipsOverflow(cs.overflowX) && clipsOverflow(cs.overflowY)) {
       const clipId = `clip-${state.layerCount}`
-      const rx = fitRadius((parseFloat(cs.borderRadius) || 0) * scale, w, h)
+      // CSS clips inside the border, whose inner corners are rounder by its width.
+      const [top, right, bottom, left] = [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth, cs.borderLeftWidth]
+        .map((side) => (parseFloat(side) || 0) * scale)
+      const rx = Math.max(0, fitRadius((parseFloat(cs.borderRadius) || 0) * scale, w, h) - Math.max(top, right, bottom, left))
       state.parts.push(
-        `${ind(depth)}<defs><clipPath id="${clipId}"><rect x="${px(x)}" y="${px(y)}" width="${px(w)}" height="${px(h)}" rx="${px(rx)}" /></clipPath></defs>`,
+        `${ind(depth)}<defs><clipPath id="${clipId}"><rect x="${px(x + left)}" y="${px(y + top)}" width="${px(Math.max(0, w - left - right))}" height="${px(Math.max(0, h - top - bottom))}" rx="${px(rx)}" /></clipPath></defs>`,
       )
       clipAttr = ` clip-path="url(#${clipId})"`
     }
