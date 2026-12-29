@@ -46,6 +46,7 @@ import type {
 import type { VNextDocumentStore } from './VNextDocumentStore'
 import {
   applyEditPlanToRevision,
+  composeUtf16EditPasses,
   applyEditPlanToStore,
   applyUtf16EditsToString,
   changedUtf16Region,
@@ -496,10 +497,10 @@ export function queryInlineFormatsAtRange(
 /**
  * Toggles an inline formatting tag (`bold`, `italic`, `underline`, `strikethrough`, `inlineCode`)
  * natively over `VNextSyntaxSnapshot`:
- *  - Selection covering an enclosing format node -> unwraps it.
- *  - Partial sub-selection strictly inside an enclosing format node -> splits the wrapper around it.
- *  - Collapsed caret inside an empty format node -> removes the empty wrapper.
- *  - Otherwise -> wraps the selection (or inserts `[tag][/tag]` at caret).
+ *  - Every chosen letter has it -> takes it off them, and only them.
+ *  - Some do not -> gives it to all of them, in one pair.
+ *  - Collapsed caret inside a format node -> removes its wrapper.
+ *  - Otherwise -> inserts `[tag][/tag]` at the caret.
  */
 export function toggleInlineFormatPlan(
   rev: VNextDocumentRevision,
@@ -508,100 +509,219 @@ export function toggleInlineFormatPlan(
 ): VNextEditPlan {
   const { start, end } = normalizeSpan(rev, span)
   const spec = FORMAT_TO_TAG[format]
+  if (start < end) {
+    return setInlineFormatPlan(rev, { start, end }, format, !isInlineFormatOn(rev, { start, end }, format))
+  }
+
+  // A caret takes off the innermost pair around it, or opens an empty one.
   const probe = start > 0 && start === rev.source.utf16Length ? start - 1 : start
-  const ancestors = findVNextAncestorChain(rev.syntax, probe)
+  const enclosing = findVNextAncestorChain(rev.syntax, probe)
+    .filter((node) => isFormatPair(node, format) && node.utf16Start <= start && end <= node.utf16End)
+    .pop()
+  if (!enclosing) return wrapSelectionPlan(rev, { start, end }, spec.tag)
 
-  // Find innermost enclosing node of the target kind whose span covers [start, end]
-  let enclosing: VNextNodeView | null = null
-  for (let i = ancestors.length - 1; i >= 0; i--) {
-    const a = ancestors[i]
-    if (a.kindName === spec.kind && a.leading > 0 && a.trailing > 0 && a.utf16Start <= start && end <= a.utf16End) {
-      enclosing = a
-      break
+  if (enclosing.innerStart === enclosing.innerEnd) {
+    return createEditPlan(
+      rev,
+      [{ start: enclosing.utf16Start, end: enclosing.utf16End, insertedText: '' }],
+      {
+        selection: { start: enclosing.utf16Start, end: enclosing.utf16Start },
+        label: `Remove empty [${spec.tag}]`,
+        origin: 'format',
+      },
+    )
+  }
+  if (start < enclosing.innerStart || start > enclosing.innerEnd) return wrapSelectionPlan(rev, { start, end }, spec.tag)
+  const at = start - enclosing.leading
+  return createEditPlan(rev, tagsOf(enclosing), {
+    selection: { start: at, end: at },
+    label: `Unwrap [${spec.tag}]`,
+    origin: 'format',
+  })
+}
+
+// ─── One format over chosen text ─────────────────────────────────────────────
+
+function isFormatPair(node: VNextNodeView, format: VNextToggleFormat): boolean {
+  return node.kindName === FORMAT_TO_TAG[format].kind && node.leading > 0 && node.trailing > 0
+}
+
+/** The edits that take both tags of `node` off. */
+function tagsOf(node: VNextNodeView): Utf16Edit[] {
+  return [
+    { start: node.utf16Start, end: node.innerStart, insertedText: '' },
+    { start: node.innerEnd, end: node.utf16End, insertedText: '' },
+  ]
+}
+
+interface FormatReading {
+  /** The pairs that reach `[start, end)` and are in no other, in source order. */
+  readonly outer: VNextNodeView[]
+  /** Every pair of the format in those, themselves included. */
+  readonly all: VNextNodeView[]
+  /** Letters of the range with the format, and without it. Spaces do not count. */
+  readonly on: number
+  readonly off: number
+}
+
+function readFormat(rev: VNextDocumentRevision, start: Utf16Offset, end: Utf16Offset, format: VNextToggleFormat): FormatReading {
+  const outer: VNextNodeView[] = []
+  const all: VNextNodeView[] = []
+  let on = 0
+  let off = 0
+  const visit = (node: VNextNodeView, inside: boolean) => {
+    const reaches = node.utf16Start < end && node.utf16End > start
+    if (!reaches && !inside) return
+    if (isFormatPair(node, format)) {
+      if (!inside) outer.push(node)
+      all.push(node)
+      inside = true
+    }
+    if (node.kindName === 'text') {
+      if (!reaches) return
+      const letters = rev.source.slice(Math.max(start, node.utf16Start), Math.min(end, node.utf16End)).replace(/\s+/g, '').length
+      if (inside) on += letters
+      else off += letters
+      return
+    }
+    for (const child of node.children()) visit(child, inside)
+  }
+  visit(getVNextRootView(rev.syntax), false)
+  return { outer, all, on, off }
+}
+
+/** Whether every letter of `span` already has the format, whatever tags stand between them. */
+export function isInlineFormatOn(rev: VNextDocumentRevision, span: Utf16Span, format: VNextToggleFormat): boolean {
+  const { start, end } = normalizeSpan(rev, span)
+  const { outer, on, off } = readFormat(rev, start, end, format)
+  if (on + off > 0) return off === 0
+  return outer.some((node) => node.utf16Start <= start && end <= node.utf16End)
+}
+
+/** Whether `[start, end)` holds nothing but spaces once the tags in `removed` (in source order) are gone. */
+function isBareWithout(rev: VNextDocumentRevision, start: Utf16Offset, end: Utf16Offset, removed: readonly Utf16Edit[]): boolean {
+  let at = start
+  for (const tag of removed) {
+    if (tag.end <= at) continue
+    if (tag.start >= end) break
+    if (rev.source.slice(at, Math.max(at, tag.start)).trim() !== '') return false
+    at = tag.end
+  }
+  return at >= end || rev.source.slice(at, end).trim() === ''
+}
+
+/** Where a tag pair can go around `[start, end)`: whole, or in pieces when it would cross another tag. */
+function nestedRuns(
+  rev: VNextDocumentRevision,
+  start: Utf16Offset,
+  end: Utf16Offset,
+  gone: ReadonlySet<number>,
+  removed: readonly Utf16Edit[],
+): Utf16Span[] {
+  if (isBareWithout(rev, start, end, removed)) return []
+  const crosses = (node: VNextNodeView) =>
+    node.leading > 0 && !gone.has(node.occurrenceId) &&
+    node.utf16Start < end && node.utf16End > start &&
+    !(node.utf16Start >= start && node.utf16End <= end) &&
+    !(node.innerStart <= start && end <= node.innerEnd)
+  const reached = [...findVNextAncestorChain(rev.syntax, start), ...findVNextAncestorChain(rev.syntax, end - 1)]
+  if (!reached.some(crosses)) return [{ start, end }]
+  const runs: Array<{ start: Utf16Offset; end: Utf16Offset }> = []
+  collectVNextInlineRuns(getVNextRootView(rev.syntax), start, end, runs)
+  return runs.filter((run) => !isBareWithout(rev, run.start, run.end, removed))
+}
+
+/** Where the letters of `span` are after `edits` (in source order): what is written at its ends stays out. */
+function carrySpan({ start, end }: Utf16Span, edits: readonly Utf16Edit[]): { start: Utf16Offset; end: Utf16Offset } {
+  const carry = (offset: Utf16Offset, isStart: boolean) => {
+    let shift = 0
+    for (const edit of edits) {
+      if (edit.start > offset || (edit.start === offset && !isStart)) break
+      shift += edit.insertedText.length - (Math.min(edit.end, offset) - edit.start)
+    }
+    return offset + shift
+  }
+  const from = carry(start, true)
+  return { start: from, end: Math.max(from, carry(end, false)) }
+}
+
+/**
+ * Gives a format to all of `span`, or takes it off all of it, and leaves one
+ * pair where there were several. Text around the span keeps what it had, and a
+ * pair never crosses another tag: it is written in pieces inside it.
+ */
+export function setInlineFormatPlan(
+  rev: VNextDocumentRevision,
+  span: Utf16Span,
+  format: VNextToggleFormat,
+  on: boolean,
+): VNextEditPlan {
+  const { start, end } = normalizeSpan(rev, span)
+  const { tag } = FORMAT_TO_TAG[format]
+  const { outer, all } = readFormat(rev, start, end, format)
+  const gone = new Set<number>(all.map((node) => node.occurrenceId))
+  const removed = all.flatMap(tagsOf).sort((a, b) => a.start - b.start)
+  const kept: Utf16Span[] = []
+  if (on) {
+    kept.push(...nestedRuns(
+      rev,
+      outer.length > 0 ? Math.min(start, outer[0]!.utf16Start) : start,
+      outer.length > 0 ? Math.max(end, outer[outer.length - 1]!.utf16End) : end,
+      gone,
+      removed,
+    ))
+    // Nothing but spaces was chosen: it is still what was asked for.
+    if (kept.length === 0) kept.push({ start, end })
+  } else {
+    for (const node of outer) {
+      if (node.innerStart < start) kept.push(...nestedRuns(rev, node.innerStart, start, gone, removed))
+      if (end < node.innerEnd) kept.push(...nestedRuns(rev, end, node.innerEnd, gone, removed))
     }
   }
-
-  if (enclosing) {
-    // Collapsed caret inside empty wrapper -> delete wrapper
-    if (start === end && enclosing.innerStart === enclosing.innerEnd) {
-      return createEditPlan(
-        rev,
-        [{ start: enclosing.utf16Start, end: enclosing.utf16End, insertedText: '' }],
-        {
-          selection: { start: enclosing.utf16Start, end: enclosing.utf16Start },
-          label: `Remove empty [${spec.tag}]`,
-          origin: 'format',
-        },
-      )
-    }
-
-    // Selection covers entire content (or collapsed caret toggling off) -> unwrap
-    const coversWhole =
-      (start <= enclosing.innerStart && end >= enclosing.innerEnd) ||
-      (start === end && start >= enclosing.innerStart && start <= enclosing.innerEnd)
-
-    if (coversWhole) {
-      const edits: Utf16Edit[] = [
-        { start: enclosing.utf16Start, end: enclosing.innerStart, insertedText: '' },
-        { start: enclosing.innerEnd, end: enclosing.utf16End, insertedText: '' },
-      ]
-      const shift = enclosing.leading
-      const selStart = Math.max(enclosing.utf16Start, start - shift)
-      const selEnd = Math.max(selStart, Math.min(enclosing.innerEnd - shift, end - shift))
-      return createEditPlan(rev, edits, {
-        selection: { start: selStart, end: selEnd },
-        label: `Unwrap [${spec.tag}]`,
-        origin: 'format',
-      })
-    }
-
-    // Partial selection inside the wrapper -> split the wrapper cleanly around [start, end]
-    const openTag = readOpenTagText(rev, enclosing)
-    const closeTag = readCloseTagText(rev, enclosing)
-    const hasLeft = start > enclosing.innerStart
-    const hasRight = end < enclosing.innerEnd
-
-    if (hasLeft && hasRight) {
-      // [b]left MID right[/b] -> [b]left [/b]MID[b] right[/b]
-      const edits: Utf16Edit[] = [
-        { start, end: start, insertedText: closeTag },
-        { start: end, end, insertedText: openTag },
-      ]
-      return createEditPlan(rev, edits, {
-        selection: { start: start + closeTag.length, end: end + closeTag.length },
-        label: `Split [${spec.tag}]`,
-        origin: 'format',
-      })
-    }
-
-    if (hasLeft && !hasRight) {
-      // [b]left RIGHT[/b] -> [b]left [/b]RIGHT
-      const edits: Utf16Edit[] = [
-        { start, end: start, insertedText: closeTag },
-        { start: enclosing.innerEnd, end: enclosing.utf16End, insertedText: '' },
-      ]
-      return createEditPlan(rev, edits, {
-        selection: { start: start + closeTag.length, end: end + closeTag.length },
-        label: `Trim end of [${spec.tag}]`,
-        origin: 'format',
-      })
-    }
-
-    if (!hasLeft && hasRight) {
-      // [b]LEFT right[/b] -> LEFT[b] right[/b]
-      const edits: Utf16Edit[] = [
-        { start: enclosing.utf16Start, end: enclosing.innerStart, insertedText: '' },
-        { start: end, end, insertedText: openTag },
-      ]
-      return createEditPlan(rev, edits, {
-        selection: { start: start - enclosing.leading, end: end - enclosing.leading },
-        label: `Trim start of [${spec.tag}]`,
-        origin: 'format',
-      })
-    }
+  const first = outer[0]
+  const open = first ? readOpenTagText(rev, first) : `[${tag}]`
+  const close = first ? readCloseTagText(rev, first) : `[/${tag}]`
+  const edits: Utf16Edit[] = [...removed]
+  for (const run of kept) {
+    edits.push({ start: run.start, end: run.start, insertedText: open }, { start: run.end, end: run.end, insertedText: close })
   }
+  // Stable: at one point, the end of a run is written before the start of the next.
+  edits.sort((a, b) => a.start - b.start || a.end - b.end)
+  return createEditPlan(rev, edits, {
+    selection: carrySpan({ start, end }, edits),
+    label: on ? `Wrap in [${tag}]` : `Unwrap [${tag}]`,
+    origin: 'format',
+  })
+}
 
-  return wrapSelectionPlan(rev, { start, end }, spec.tag)
+export interface VNextFormatRangesPlan {
+  /** One batch over the revision that was read. */
+  readonly edits: Utf16Edit[]
+  /** Where each span ends, in the order they came. */
+  readonly selections: Array<{ start: Utf16Offset; end: Utf16Offset }>
+}
+
+/** `toggleInlineFormatPlan` over several spans: one answer for all of them, on unless every letter has it. */
+export function toggleInlineFormatRangesPlan(
+  rev: VNextDocumentRevision,
+  spans: readonly Utf16Span[],
+  format: VNextToggleFormat,
+): VNextFormatRangesPlan {
+  const selections = spans.map((span) => ({ ...normalizeSpan(rev, span) }))
+  const on = !selections.every((span) => isInlineFormatOn(rev, span, format))
+  const passes: Array<readonly Utf16Edit[]> = []
+  let current = rev
+  for (let i = 0; i < selections.length; i++) {
+    const plan = setInlineFormatPlan(current, selections[i]!, format, on)
+    for (let k = 0; k < selections.length; k++) {
+      selections[k] = k === i ? { ...plan.selection! } : carrySpan(selections[k]!, plan.edits)
+    }
+    if (plan.edits.length === 0) continue
+    passes.push(plan.edits)
+    if (i < selections.length - 1) current = applyEditPlanToRevision(current, plan)
+  }
+  const source = passes.length > 1 ? rev.source.slice(0, rev.source.utf16Length) : ''
+  return { edits: passes.length > 1 ? composeUtf16EditPasses(source, passes) : [...(passes[0] ?? [])], selections }
 }
 
 /**
