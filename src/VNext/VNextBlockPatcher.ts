@@ -97,48 +97,83 @@ function morphChildrenInPlace(target: Element, nextHtml: string): number {
   return morphNodeList(target, tpl.content)
 }
 
+/** How deep a wrapper is searched for its picture: `<a><img></a>`, a centred link. */
+const MEDIA_KEY_DEPTH = 4
+
+/** The address of the picture or sound an element is, or starts with. */
+function mediaSrc(node: Node): string | null {
+  let el: Element | null = node as Element
+  for (let depth = 0; el !== null && depth < MEDIA_KEY_DEPTH; depth++) {
+    if (el.tagName === 'IMG' || el.tagName === 'AUDIO') return el.getAttribute('src')
+    el = el.firstElementChild
+  }
+  return null
+}
+
+/** Whether `next` is the same piece of the page as `old`, so one can become the other. */
+function samePiece(old: Node, next: Node): boolean {
+  if (old.nodeType !== next.nodeType) return false
+  if (old.nodeType !== 1 /* ELEMENT_NODE */) return true
+  return (old as Element).tagName === (next as Element).tagName && mediaSrc(old) === mediaSrc(next)
+}
+
+function morphNode(targetParent: Node, oldNode: Node, newNode: Node): number {
+  if (oldNode.nodeType === 3 /* TEXT_NODE */ && newNode.nodeType === 3) {
+    if (oldNode.nodeValue === newNode.nodeValue) return 0
+    oldNode.nodeValue = newNode.nodeValue
+    return 1
+  }
+  if (oldNode.nodeType === 1 /* ELEMENT_NODE */ && newNode.nodeType === 1) {
+    const oldEl = oldNode as Element
+    const newEl = newNode as Element
+    if (oldEl.tagName === newEl.tagName) {
+      // An unchanged `src` is never written, so a picture or a playing sound is
+      // not reloaded. Its ids still have to follow the new revision: Folio finds
+      // the caret beside a picture by them, and a stale one sent it to the top.
+      const mutations = syncElementAttributes(oldEl, newEl)
+      return mutations + morphNodeList(oldEl, newEl)
+    }
+  }
+  targetParent.replaceChild(newNode.cloneNode(true), oldNode)
+  return 1
+}
+
+/**
+ * Children are paired from both ends first. Paired by position alone, a line
+ * added between the pictures of a box shifted every one after it: each was
+ * replaced or given its neighbour's `src`, and the page collapsed and grew
+ * back while they loaded again.
+ */
 function morphNodeList(targetParent: Node, sourceParent: Node): number {
   let mutations = 0
   const targetKids = Array.from(targetParent.childNodes)
   const sourceKids = Array.from(sourceParent.childNodes)
-  const commonLen = Math.min(targetKids.length, sourceKids.length)
+  const limit = Math.min(targetKids.length, sourceKids.length)
 
-  for (let i = 0; i < commonLen; i++) {
-    const oldNode = targetKids[i]
-    const newNode = sourceKids[i]
-    if (oldNode.nodeType === 3 /* TEXT_NODE */ && newNode.nodeType === 3) {
-      if (oldNode.nodeValue !== newNode.nodeValue) {
-        oldNode.nodeValue = newNode.nodeValue
-        mutations++
-      }
-      continue
-    }
-    if (oldNode.nodeType === 1 /* ELEMENT_NODE */ && newNode.nodeType === 1) {
-      const oldEl = oldNode as Element
-      const newEl = newNode as Element
-      if (oldEl.tagName === newEl.tagName) {
-        const tag = oldEl.tagName
-        // Preserve active <audio> / <img> elements completely when src matches (zero reload/playback reset!)
-        if ((tag === 'AUDIO' || tag === 'IMG') && oldEl.getAttribute('src') === newEl.getAttribute('src')) {
-          continue
-        }
-        // Sync changed attributes while preserving interactive runtime attributes (e.g. <details open>, .js-spoilerbox--open, cursor-highlight)
-        mutations += syncElementAttributes(oldEl, newEl)
-        mutations += morphNodeList(oldEl, newEl)
-        continue
-      }
-    }
-    targetParent.replaceChild(newNode.cloneNode(true), oldNode)
+  let head = 0
+  while (head < limit && samePiece(targetKids[head], sourceKids[head])) head++
+  let tail = 0
+  while (
+    tail < limit - head &&
+    samePiece(targetKids[targetKids.length - 1 - tail], sourceKids[sourceKids.length - 1 - tail])
+  ) tail++
+
+  const targetEnd = targetKids.length - tail
+  const sourceEnd = sourceKids.length - tail
+  const paired = Math.min(targetEnd, sourceEnd)
+  const after = targetKids[targetEnd] ?? null
+
+  for (let i = 0; i < paired; i++) mutations += morphNode(targetParent, targetKids[i], sourceKids[i])
+  for (let i = paired; i < sourceEnd; i++) {
+    targetParent.insertBefore(sourceKids[i].cloneNode(true), after)
     mutations++
   }
-
-  for (let i = commonLen; i < sourceKids.length; i++) {
-    targetParent.appendChild(sourceKids[i].cloneNode(true))
-    mutations++
-  }
-  for (let i = targetKids.length - 1; i >= commonLen; i--) {
+  for (let i = targetEnd - 1; i >= paired; i--) {
     targetParent.removeChild(targetKids[i])
     mutations++
+  }
+  for (let i = 0; i < tail; i++) {
+    mutations += morphNode(targetParent, targetKids[targetEnd + i], sourceKids[sourceEnd + i])
   }
   return mutations
 }
