@@ -352,19 +352,16 @@
   flex: 1;
 }
 
-/* Centered box titles (direct or nested inside any [centre] or centered ancestor) */
-.bbcode-preview-lyne [style*="text-align:center"] details summary,
-.bbcode-preview.theme-lyne [style*="text-align:center"] details summary,
-.bbcode-preview-lyne [style*="text-align: center"] details summary,
-.bbcode-preview.theme-lyne [style*="text-align: center"] details summary,
+/* Centered box titles (direct or nested inside any [centre] or centered ancestor).
+   Matches `data-text-align` rather than `[style*=...]` so inline style writes do not invalidate selectors. */
+.bbcode-preview-lyne [data-text-align="center"] details summary,
+.bbcode-preview.theme-lyne [data-text-align="center"] details summary,
 .bbcode-preview-lyne [align="center"] details summary,
 .bbcode-preview.theme-lyne [align="center"] details summary,
 .bbcode-preview-lyne .center details summary,
 .bbcode-preview.theme-lyne .center details summary,
-.bbcode-preview-lyne details[style*="text-align:center"] summary,
-.bbcode-preview.theme-lyne details[style*="text-align:center"] summary,
-.bbcode-preview-lyne details[style*="text-align: center"] summary,
-.bbcode-preview.theme-lyne details[style*="text-align: center"] summary,
+.bbcode-preview-lyne details[data-text-align="center"] summary,
+.bbcode-preview.theme-lyne details[data-text-align="center"] summary,
 .bbcode-preview-lyne details > summary:has([data-text-align="center"]),
 .bbcode-preview-lyne details > summary:has(.center) {
   justify-content: center !important;
@@ -372,12 +369,10 @@
 }
 
 /* Right-aligned box titles */
-.bbcode-preview-lyne [style*="text-align:right"] details summary,
-.bbcode-preview.theme-lyne [style*="text-align:right"] details summary,
-.bbcode-preview-lyne [style*="text-align: right"] details summary,
-.bbcode-preview.theme-lyne [style*="text-align: right"] details summary,
-.bbcode-preview-lyne details[style*="text-align:right"] summary,
-.bbcode-preview.theme-lyne details[style*="text-align:right"] summary,
+.bbcode-preview-lyne [data-text-align="right"] details summary,
+.bbcode-preview.theme-lyne [data-text-align="right"] details summary,
+.bbcode-preview-lyne details[data-text-align="right"] summary,
+.bbcode-preview.theme-lyne details[data-text-align="right"] summary,
 .bbcode-preview-lyne details > summary:has([data-text-align="right"]) {
   justify-content: flex-end !important;
   text-align: right !important;
@@ -436,16 +431,16 @@
 
 /* Centred and right-aligned lists keep the marker next to the text — see the
  * same rule in osu.css for why it is an inherited custom property. */
-.bbcode-preview-lyne [style*="text-align:center"],
-.bbcode-preview.theme-lyne [style*="text-align:center"],
-.bbcode-preview-lyne [style*="text-align:right"],
-.bbcode-preview.theme-lyne [style*="text-align:right"] {
+.bbcode-preview-lyne [data-text-align="center"],
+.bbcode-preview.theme-lyne [data-text-align="center"],
+.bbcode-preview-lyne [data-text-align="right"],
+.bbcode-preview.theme-lyne [data-text-align="right"] {
   --bb-list-position: inside;
   --bb-list-indent: 0;
 }
 
-.bbcode-preview-lyne [style*="text-align:left"],
-.bbcode-preview.theme-lyne [style*="text-align:left"] {
+.bbcode-preview-lyne [data-text-align="left"],
+.bbcode-preview.theme-lyne [data-text-align="left"] {
   --bb-list-position: initial;
   --bb-list-indent: initial;
 }
@@ -699,18 +694,15 @@
   align-items: start !important;
 }
 
-.bb-columns[style*="column-count: 2"],
-.bb-columns[style*="column-count:2"] {
+.bb-columns[data-columns="2"] {
   grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
 }
 
-.bb-columns[style*="column-count: 3"],
-.bb-columns[style*="column-count:3"] {
+.bb-columns[data-columns="3"] {
   grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
 }
 
-.bb-columns[style*="column-count: 4"],
-.bb-columns[style*="column-count:4"] {
+.bb-columns[data-columns="4"] {
   grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
 }
 

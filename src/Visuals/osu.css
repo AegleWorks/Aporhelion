@@ -208,13 +208,13 @@
  * `initial` restores the fallback declared on the list itself. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode__align-centre,
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode__align-right,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [style*="text-align:center"],
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [style*="text-align:right"] {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [data-text-align="center"],
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [data-text-align="right"] {
   --bb-list-position: inside;
   --bb-list-indent: 0;
 }
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode__align-left,
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [style*="text-align:left"] {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) [data-text-align="left"] {
   --bb-list-position: initial;
   --bb-list-indent: initial;
 }

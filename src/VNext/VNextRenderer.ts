@@ -1751,8 +1751,8 @@ export function renderVNextDocumentHtml(
         const cols = Math.max(1, Math.min(6, parseInt(countRaw || '2', 10) || 2))
         const accent = accentRaw ? sanitizeColor(tokenResolver ? (resolveTokenValue(accentRaw, tokenResolver) ?? accentRaw) : accentRaw) : null
         return accent
-          ? [`<div class="bb-columns bb-columns-surface" style="column-count:${cols};--columns-accent:${accent};"${idAttr}>`, '</div>']
-          : [`<div class="bb-columns" style="column-count:${cols};"${idAttr}>`, '</div>']
+          ? [`<div class="bb-columns bb-columns-surface" data-columns="${cols}" style="column-count:${cols};--columns-accent:${accent};"${idAttr}>`, '</div>']
+          : [`<div class="bb-columns" data-columns="${cols}" style="column-count:${cols};"${idAttr}>`, '</div>']
       }
       case 'gallery': return [`<div class="bb-gallery"${idAttr}>`, '</div>']
       case 'scroll': {
