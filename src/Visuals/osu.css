@@ -380,8 +380,13 @@
  *
  * Si vienes a "terminar el trabajo" convirtiendo los que quedan, esto es el
  * porqué de que sigan ahí.
+ *
+ * An `[svg]` declares them again for itself: it is published as an image, and
+ * an image is read on osu!, so it keeps osu!'s colours inside a page a host
+ * draws in others.
  */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne),
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) {
   --osu-hue: var(--base-hue, 338);
   --osu-bg-deep: hsl(var(--osu-hue), 10%, 15%);   /* fondo hundido */
   --osu-border:  hsl(var(--osu-hue), 10%, 40%);   /* borde sobre ese fondo */
