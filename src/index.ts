@@ -114,6 +114,7 @@ export {
 } from './Utils/ColorMath'
 export type { Easing, ColorStop } from './Utils/ColorMath'
 export { isHexColor } from './Utils/ColorMath'
+export { opaqueHex } from './Syntax/nodeAttr'
 
 // ── Effect math: the kernel shared by the tag handlers, the HTML
 // renderer and @miliastry/quasar-studio. ──
@@ -126,7 +127,7 @@ export {
   effectiveAxis, mergeStyledSegments, normalizeHex,
   parseColorStops, stringifyColorStops, parseEffectParams, stringifyEffectParams,
   EFFECT_PARAM_KEYS, EFFECT_UNITS,
-  evaluateEffect, GRADIENT_DEFAULTS, RAINBOW_DEFAULTS, GROW_DEFAULTS, NEUTRAL_SIZE,
+  evaluateEffect, compileEffectEvaluator, showsUnder, PAGE_INK, GRADIENT_DEFAULTS, RAINBOW_DEFAULTS, GROW_DEFAULTS, NEUTRAL_SIZE,
   PAINT_DEFAULTS, SPATIAL_DEFAULTS,
   // ── Placeable geometry, masks and paint grids ──
   SPATIAL_AXES, DEFAULT_CELL_ASPECT, DEFAULT_SPATIAL, spatialPoint,
@@ -139,6 +140,7 @@ export type {
   WaveKind, WaveOptions, BlendMode, ExpressionVars, CompiledExpression,
   CharSample, SampleTable, RangeScope, SampleContext, Axis,
   EffectParams, EffectUnit, EffectKind, EffectSpan, StyledSegment,
+  EvaluatedCharStyle, CompiledEffectEvaluator, ColorUnder,
   SpatialOptions, SpatialPoint, MaskShape, MaskOptions, PaintGrid,
 } from './Utils/EffectMath'
 

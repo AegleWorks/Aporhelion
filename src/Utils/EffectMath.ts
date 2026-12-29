@@ -1645,6 +1645,8 @@ export interface EffectParams {
   seed?: number
   unit?: EffectUnit
   opacity?: number
+  /** How this colour mixes with the one a tag around it already gives the letter. */
+  blend?: BlendMode
   perceptual?: boolean
 
   // rainbow
@@ -1697,9 +1699,8 @@ export interface EffectParams {
   /**
    * The colour underneath, so a partial weight has something to fade to.
    *
-   * A colour tag paints; unlike a studio layer it has nothing to
-   * composite against, which is why `opacity` was never expressible
-   * natively. A mask makes the weight vary per character, so the question
+   * A tag inside another colour composites against that one (`ColorUnder`)
+   * and needs none of this. One on its own has nothing below it. A mask makes the weight vary per character, so the question
    * stops being avoidable: carrying the base colour is what lets a
    * feathered edge and a partial opacity survive as one tag instead of
    * expanding to one `[color]` per letter.
@@ -1778,6 +1779,7 @@ export const EFFECT_PARAM_KEYS = {
   seed: 'seed',
   unit: 'unit',
   opacity: 'opacity',
+  blend: 'blend',
   perceptual: 'oklab',
   saturation: 'sat',
   lightness: 'light',
@@ -1918,6 +1920,9 @@ export function parseEffectParams(value: string): EffectParams {
       if (Number.isFinite(n)) (params as Record<string, unknown>)[param] = n
     } else if (BOOLEAN_PARAMS.has(param)) {
       (params as Record<string, unknown>)[param] = raw === '1' || raw === 'true'
+    } else if (param === 'blend') {
+      const mode = BLEND_MODES.find(m => m.toLowerCase() === raw.toLowerCase())
+      if (mode) params.blend = mode
     } else if (param === 'bezier') {
       const nums = raw.split(/[,\s]+/).map(Number)
       if (nums.length === 4 && nums.every(Number.isFinite)) {
@@ -1998,6 +2003,24 @@ export type EffectKind = 'gradient' | 'rainbow' | 'grow' | 'sinewave' | 'paint'
 /** The size a character has with no size effect on it, in percent. */
 export const NEUTRAL_SIZE = 100
 
+/**
+ * The colour below the letter at UTF-16 `offset`, `null` where the tags around
+ * the effect leave it bare.
+ */
+export type ColorUnder = (offset: number) => string | null
+
+/** What a layer mixes with over a bare letter: the colour of the page's own text. */
+export const PAGE_INK = '#FFFFFF'
+
+/** Whether an effect lets the colour below it through, on any letter. */
+export function showsUnder(kind: EffectKind, params: EffectParams): boolean {
+  if (kind === 'grow' || kind === 'sinewave') return false
+  return (params.blend ?? 'normal') !== 'normal'
+    || (params.opacity ?? 1) < 1
+    || (params.maskShape ?? 'none') !== 'none'
+    || kind === 'paint'
+}
+
 /** Where a node sits in a larger logical effect that spans several nodes. */
 export interface EffectSpan {
   globalOffset?: number
@@ -2019,6 +2042,7 @@ const EFFECT_DEFAULTS = {
   seed: 1,
   unit: 'character' as EffectUnit,
   opacity: 1,
+  blend: 'normal' as BlendMode,
   perceptual: false,
   // Placement and mask belong to every effect kind, not to one of them: a
   // rainbow can be a star in the corner exactly as a gradient can. They
@@ -2124,14 +2148,19 @@ export function gridFromParams(p: EffectParams): PaintGrid | null {
  * `span` carries the document-wide position when one logical effect is
  * split across several nodes — without it, a gradient interrupted by a
  * `[b]` would restart at its first colour on the other side.
+ *
+ * `under` is the colour each letter already has from the tags around this one.
+ * With it the effect lies on top of that colour instead of replacing it.
  */
 export function evaluateEffect(
   text: string,
   kind: EffectKind,
   params: EffectParams,
   span: EffectSpan = {},
+  under?: ColorUnder,
 ): StyledSegment[] {
   if (!text) return []
+  if (under && showsUnder(kind, params)) return evaluateOver(text, kind, params, span, under)
 
   // `sinewave` predates the axis/waveform model and is not expressible in
   // it: its argument is the character index in radians (`sin(i * freq)`),
@@ -2267,6 +2296,29 @@ export function evaluateEffect(
   return mergeStyledSegments(out)
 }
 
+/** {@link evaluateEffect} for an effect that lets the colour below it through. */
+function evaluateOver(
+  text: string,
+  kind: EffectKind,
+  params: EffectParams,
+  span: EffectSpan,
+  under: ColorUnder,
+): StyledSegment[] {
+  const table = buildSampleTable(text)
+  const scope = documentScope(table)
+  const evaluator = compileEffectEvaluator(kind, params, scope.count, span)
+  const style: EvaluatedCharStyle = {}
+  const out: StyledSegment[] = []
+  let at = 0
+  let i = 0
+  for (const ch of text) {
+    evaluator.evaluateSample(table, scope, i++, style, under(at))
+    out.push(style.color === undefined ? { text: ch } : { text: ch, color: style.color })
+    at += ch.length
+  }
+  return mergeStyledSegments(out)
+}
+
 /**
  * Collapse neighbouring runs that resolved to the same style.
  *
@@ -2343,36 +2395,258 @@ function sinewaveSegments(text: string, params: EffectParams): StyledSegment[] {
   }))
 }
 
-function styleFor(
+/** Style computed for a single character by {@link compileEffectEvaluator}. */
+export interface EvaluatedCharStyle {
+  color?: string
+  size?: number
+}
+
+/**
+ * Compiled per-character evaluator sharing the exact maths of `evaluateEffect`.
+ *
+ * Lets a live painter evaluate only the glyphs currently on screen (O(screen))
+ * instead of allocating segments for a whole 500 KB document on every pointer move.
+ */
+export interface CompiledEffectEvaluator {
+  readonly kind: EffectKind
+  /** True when coordinates beyond `(nonSpaceIndex, totalCount)` are needed (axes, masks, paint, word/line units, expr, sinewave). */
+  readonly needsTable: boolean
+  readonly unit: EffectUnit
+  /**
+   * Fast O(1) index evaluation when `needsTable === false`; writes into `out`.
+   * `under` is the colour below the letter: `null` when what is below leaves it
+   * bare, `undefined` when nothing is below at all.
+   */
+  evaluateIndex(nonSpaceIndex: number, out: EvaluatedCharStyle, under?: string | null): void
+  /** Exact evaluation at code-point `offset` inside `table` + `scope`; writes into `out`. */
+  evaluateSample(table: SampleTable, scope: RangeScope, offset: number, out: EvaluatedCharStyle, under?: string | null): void
+}
+
+/**
+ * Compile an effect's parameters once so individual visible characters can be
+ * evaluated with zero divergence from `evaluateEffect`.
+ */
+export function compileEffectEvaluator(
   kind: EffectKind,
-  text: string,
+  params: EffectParams,
+  totalCount: number,
+  span: EffectSpan = {},
+): CompiledEffectEvaluator {
+  if (kind === 'sinewave') {
+    const min = params.min ?? 20
+    const max = params.max ?? 80
+    const freq = params.freq ?? 0.4
+    const step = params.step ?? 'char'
+    const amplitude = (max - min) / 2
+    const center = min + amplitude
+    return {
+      kind,
+      needsTable: true,
+      unit: step === 'word' ? 'word' : 'character',
+      evaluateIndex(nonSpaceIndex, out) {
+        out.color = undefined
+        out.size = Math.round(center + Math.sin(nonSpaceIndex * freq) * amplitude)
+      },
+      evaluateSample(table, _scope, offset, out) {
+        out.color = undefined
+        const sample = table.samples[offset]
+        if (!sample) {
+          out.size = undefined
+          return
+        }
+        if (step === 'word') {
+          out.size = sample.isSpace ? undefined : Math.round(center + Math.sin(sample.word * freq) * amplitude)
+          return
+        }
+        out.size = Math.round(center + Math.sin(sample.offset * freq) * amplitude)
+      },
+    }
+  }
+
+  const defaults =
+    kind === 'rainbow' ? RAINBOW_DEFAULTS :
+    kind === 'grow' ? GROW_DEFAULTS :
+    kind === 'paint' ? PAINT_DEFAULTS :
+    GRADIENT_DEFAULTS
+  const p = { ...defaults, ...params } as Required<Pick<EffectParams,
+    'axis' | 'wave' | 'cycles' | 'phase' | 'easing' | 'bezier' | 'parabolaCenter' |
+    'parabolaPower' | 'invert' | 'steps' | 'octaves' | 'seed' | 'unit' | 'perceptual'
+  >> & EffectParams
+
+  const stops = params.stops ?? (params.colors ? params.colors.map((color, i, arr) => ({
+    color, position: arr.length > 1 ? i / (arr.length - 1) : 0,
+  })) : [{ color: '#FF0000', position: 0 }, { color: '#00FF00', position: 1 }])
+
+  const easingArg: Easing = p.easing === 'custom'
+    ? `bezier(${p.bezier.join(',')})`
+    : p.easing
+  const easeFn = compileEase(easingArg, p.parabolaCenter, p.parabolaPower)
+
+  const geo = spatialFromParams(p)
+  const maskOpts = maskFromParams(p)
+  const masked = maskOpts.shape !== 'none'
+  const grid = kind === 'paint' ? gridFromParams(p) : null
+
+  const spanLengthRaw = span.documentLength ?? params.documentLength
+  const spanned = spanLengthRaw !== undefined && spanLengthRaw > 1
+  const spanOffset = span.globalOffset ?? params.globalOffset ?? 0
+  const spanLength = spanLengthRaw ?? totalCount
+
+  const effAxis = effectiveAxis(p.axis, p.unit)
+  const needsTable =
+    masked ||
+    kind === 'paint' ||
+    p.unit !== 'character' ||
+    (!spanned && effAxis !== 'index') ||
+    p.wave === 'expr'
+
+  const seed = p.seed | 0
+  const waveOpts: WaveOptions = {
+    cycles: p.cycles,
+    phase: p.phase,
+    bezier: p.bezier,
+    expression: p.expression,
+    octaves: p.octaves,
+    steps: 0,
+    seed,
+    index: 0,
+    count: totalCount,
+    vars: undefined,
+  }
+  const quantLevels = p.steps >= 2 ? Math.round(p.steps) : 0
+
+  const evaluateIndex = (nonSpaceIndex: number, out: EvaluatedCharStyle, under?: string | null): void => {
+    if (nonSpaceIndex < 0) {
+      out.color = undefined
+      out.size = undefined
+      return
+    }
+    let u = spanned
+      ? clamp01((spanOffset + nonSpaceIndex) / (spanLength - 1))
+      : norm(nonSpaceIndex, totalCount)
+    if (p.invert) u = 1 - u
+    waveOpts.index = nonSpaceIndex
+    waveOpts.count = totalCount
+    waveOpts.vars = undefined
+    let v = waveform(p.wave, u, waveOpts)
+    v = easeFn(v)
+    if (quantLevels >= 2) {
+      v = Math.round(clamp01(v) * (quantLevels - 1)) / (quantLevels - 1)
+    }
+    computeStyleInto(kind, clamp01(v), p, stops, 1, undefined, out, under)
+  }
+
+  const evaluateSample = (
+    table: SampleTable,
+    scope: RangeScope,
+    offset: number,
+    out: EvaluatedCharStyle,
+    under?: string | null,
+  ): void => {
+    const rawSample = table.samples[offset]
+    if (!rawSample || rawSample.isSpace) {
+      out.color = undefined
+      out.size = undefined
+      return
+    }
+
+    // Match `evaluateEffect`'s contiguous group caching for word/line stepping
+    // (a space resets `groupKey`, so we step back only within the contiguous non-space run).
+    let head = offset
+    if (p.unit === 'word') {
+      const targetWord = rawSample.word
+      while (head > 0) {
+        const prev = table.samples[head - 1]
+        if (prev.isSpace || prev.word !== targetWord) break
+        head--
+      }
+    } else if (p.unit === 'line') {
+      const targetLine = rawSample.line
+      while (head > 0) {
+        const prev = table.samples[head - 1]
+        if (prev.isSpace || prev.line !== targetLine) break
+        head--
+      }
+    }
+
+    const sample = table.samples[head]
+    const ctx: SampleContext = { sample, scope, table, local: sample.index }
+    const weight = masked ? maskValue(ctx, maskOpts) : 1
+    if (weight <= 0) {
+      out.color = under ?? undefined
+      out.size = undefined
+      return
+    }
+
+    if (kind === 'paint') {
+      const pt = spatialPoint(ctx, geo.aspect)
+      const hex = grid
+        ? samplePaintGrid(grid, pt.x, pt.y, p.smooth === true, p.perceptual)
+        : undefined
+      if (hex === undefined) {
+        out.color = under ?? undefined
+        out.size = undefined
+        return
+      }
+      computeStyleInto(kind, 0, p, stops, weight, hex, out, under)
+      return
+    }
+
+    const resolvedSpanLength = spanLengthRaw ?? scope.count
+    let u = spanned
+      ? clamp01((spanOffset + sample.index) / (resolvedSpanLength - 1))
+      : axisValue(effAxis, ctx, seed, geo)
+    if (p.invert) u = 1 - u
+
+    waveOpts.index = sample.index
+    waveOpts.count = scope.count
+    waveOpts.vars = p.wave === 'expr' ? expressionVars(ctx, u, seed) : undefined
+    let v = waveform(p.wave, u, waveOpts)
+    v = easeFn(v)
+    if (quantLevels >= 2) {
+      v = Math.round(clamp01(v) * (quantLevels - 1)) / (quantLevels - 1)
+    }
+    computeStyleInto(kind, clamp01(v), p, stops, weight, undefined, out, under)
+  }
+
+  return {
+    kind,
+    needsTable,
+    unit: p.unit,
+    evaluateIndex,
+    evaluateSample,
+  }
+}
+
+function computeStyleInto(
+  kind: EffectKind,
   v: number,
   p: EffectParams & { perceptual: boolean },
   stops: ColorStop[],
-  weight = 1,
-  directColor?: string,
-): StyledSegment {
+  weight: number,
+  directColor: string | undefined,
+  out: EvaluatedCharStyle,
+  under?: string | null,
+): void {
   if (kind === 'grow' || kind === 'sinewave') {
     const min = p.min ?? 50
     const max = p.max ?? 200
     const size = min + (max - min) * v
-    // `opacity` on a size effect is a STRENGTH: how far the computed size
-    // travels from the neutral 100%. It is the same lerp-toward-what-is-
-    // underneath that opacity performs on a colour, which is why it shares
-    // the field — but a font size has no alpha, so the UI labels it
-    // "strength" rather than pretending otherwise.
-    //
-    // A mask multiplies into it, which is exactly right for a size: the
-    // neutral 100% IS what is underneath, so a half-covered character is
-    // half-grown with nothing extra to know.
     const strength = (p.opacity ?? 1) * weight
-    return { text, size: Math.round(NEUTRAL_SIZE + (size - NEUTRAL_SIZE) * strength) }
+    out.color = undefined
+    out.size = Math.round(NEUTRAL_SIZE + (size - NEUTRAL_SIZE) * strength)
+    return
   }
 
+  out.size = undefined
+  const base = p.baseColor ?? (under === null ? PAGE_INK : under)
   if (kind === 'paint') {
-    return directColor === undefined
-      ? { text }
-      : applyWeight(text, directColor, weight * (p.opacity ?? 1), p.baseColor)
+    if (directColor === undefined) {
+      out.color = undefined
+      return
+    }
+    out.color = applyWeightColor(directColor, weight * (p.opacity ?? 1), base, p.blend) ?? under ?? undefined
+    return
   }
 
   if (kind === 'rainbow') {
@@ -2386,15 +2660,37 @@ function styleFor(
     } else {
       hue = offset + v * spread
     }
-    return applyWeight(
-      text,
+    out.color = applyWeightColor(
       hslToHex(((hue % 360) + 360) % 360, p.saturation ?? 80, p.lightness ?? 60),
       weight * (p.opacity ?? 1),
-      p.baseColor,
-    )
+      base,
+      p.blend,
+    ) ?? under ?? undefined
+    return
   }
 
-  return applyWeight(text, mixMultipleStops(stops, v, p.perceptual), weight * (p.opacity ?? 1), p.baseColor)
+  out.color = applyWeightColor(
+    mixMultipleStops(stops, v, p.perceptual),
+    weight * (p.opacity ?? 1),
+    base,
+    p.blend,
+  ) ?? under ?? undefined
+}
+
+function styleFor(
+  kind: EffectKind,
+  text: string,
+  v: number,
+  p: EffectParams & { perceptual: boolean },
+  stops: ColorStop[],
+  weight = 1,
+  directColor?: string,
+): StyledSegment {
+  const out: EvaluatedCharStyle = {}
+  computeStyleInto(kind, v, p, stops, weight, directColor, out)
+  if (out.size !== undefined) return { text, size: out.size }
+  if (out.color !== undefined) return { text, color: out.color }
+  return { text }
 }
 
 /**
@@ -2407,16 +2703,16 @@ function styleFor(
  * step rather than a gradient, and it is the honest limit of a bare tag —
  * the studio, which always knows the colour underneath, never reaches it.
  */
-function applyWeight(
-  text: string,
+function applyWeightColor(
   hex: string,
   weight: number,
   baseColor?: string,
-): StyledSegment {
-  if (weight >= 1) return { text, color: normalizeHex(hex) }
-  if (weight <= 0) return { text }
-  if (baseColor) return { text, color: normalizeHex(mixHex(baseColor, hex, weight)) }
-  return weight >= 0.5 ? { text, color: normalizeHex(hex) } : { text }
+  blend: BlendMode = 'normal',
+): string | undefined {
+  if (weight <= 0) return undefined
+  if (baseColor && (weight < 1 || blend !== 'normal')) return normalizeHex(blendHex(baseColor, hex, blend, weight))
+  if (weight >= 1) return normalizeHex(hex)
+  return weight >= 0.5 ? normalizeHex(hex) : undefined
 }
 
 /**

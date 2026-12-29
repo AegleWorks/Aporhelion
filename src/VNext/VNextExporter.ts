@@ -23,7 +23,8 @@ import {
   VNEXT_FLAG_HAS_HEADING,
   VNEXT_FLAG_HAS_SAME_NAME_NEST,
 } from './VNextParser'
-import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
+import { evaluateEffect, parseEffectParams, type ColorUnder, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
+import { opaqueHex } from '../Syntax/nodeAttr'
 import { clampFontSizeValue } from '../Utils/FontSizeLimits'
 import { toTokenResolver, type TokenResolverFn, type TokenSource } from '../Tokens'
 import { availableOsuCompositionWidth } from '../Composition/compositionSpec'
@@ -215,7 +216,7 @@ function createPaintState(text: string, segments: StyledSegment[]): PaintState |
 function alignPaintCursor(paint: PaintState, text: string): boolean {
   if (text.length === 0 || paint.text.startsWith(text, paint.cursor)) return true
   let cursor = paint.cursor
-  while (cursor < paint.text.length && paint.text.charCodeAt(cursor) === 0x0a) {
+  while (cursor < paint.text.length && (paint.text.charCodeAt(cursor) === 0x0a || paint.text.charCodeAt(cursor) === 0x0d)) {
     cursor++
     if (paint.text.startsWith(text, cursor)) {
       paint.cursor = cursor
@@ -345,31 +346,44 @@ function composeOsuSize(outerSize: string | null, rawInner: string): string {
   return String(clampFontSizeValue(String(combined), 'osu'))
 }
 
+function isSizeEffectKind(kind: string): boolean {
+  return kind === 'grow' || kind === 'sinewave'
+}
+
 /**
- * `text` in the effect's runs. `outerColor` / `outerSize` are split outer tags
- * around the effect: runs the effect leaves unstyled inherit them.
+ * `text` in the active colour and/or size effect's runs. `outerColor` / `outerSize`
+ * are split outer tags around the effect: runs an effect leaves unstyled inherit them.
  */
 function paintText(
-  paint: PaintState,
+  colorPaint: PaintState | null,
+  sizePaint: PaintState | null,
   text: string,
   outerColor: string | null = null,
   outerSize: string | null = null,
 ): string {
-  if (!alignPaintCursor(paint, text)) return inPendingStyles(outerColor, outerSize, text)
+  const useColor = colorPaint !== null && alignPaintCursor(colorPaint, text)
+  const useSize = sizePaint !== null && alignPaintCursor(sizePaint, text)
+  if (!useColor && !useSize) return inPendingStyles(outerColor, outerSize, text)
   let out = ''
   let i = 0
   while (i < text.length) {
-    const index = paint.segmentOf[paint.cursor + i]
-    const segment = paint.segments[index]
+    const cSeg = useColor ? colorPaint.segments[colorPaint.segmentOf[colorPaint.cursor + i]] : undefined
+    const sSeg = useSize ? sizePaint.segments[sizePaint.segmentOf[sizePaint.cursor + i]] : undefined
+    const col = cSeg?.color ?? outerColor
+    const sz = sSeg?.size !== undefined ? String(sSeg.size) : outerSize
     let end = i + 1
-    while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
-    const run = text.slice(i, end)
-    if (segment.color !== undefined) out += inSize(outerSize, `[color=${segment.color}]${run}[/color]`)
-    else if (segment.size !== undefined) out += inColor(outerColor, `[size=${segment.size}]${run}[/size]`)
-    else out += inPendingStyles(outerColor, outerSize, run)
+    while (end < text.length) {
+      const nc = (useColor ? colorPaint.segments[colorPaint.segmentOf[colorPaint.cursor + end]]?.color : undefined) ?? outerColor
+      const nsRaw = useSize ? sizePaint.segments[sizePaint.segmentOf[sizePaint.cursor + end]]?.size : undefined
+      const ns = nsRaw !== undefined ? String(nsRaw) : outerSize
+      if (nc !== col || ns !== sz) break
+      end++
+    }
+    out += inPendingStyles(col, sz, text.slice(i, end))
     i = end
   }
-  paint.cursor += text.length
+  if (useColor) colorPaint.cursor += text.length
+  if (useSize) sizePaint.cursor += text.length
   return out
 }
 
@@ -737,9 +751,22 @@ function serializeVNextSnapshotToBBCode(
 ): string {
   const source = sourceForExport(sourceSnapshot)
   const parts: string[] = []
-  let activePaint: PaintState | null = null
+  let activeColorPaint: PaintState | null = null
+  let activeSizePaint: PaintState | null = null
   const compositionAncestors: string[] = []
   const COMPOSITION_INSET_KINDS = new Set(['notice', 'box', 'spoilerbox', 'quote', 'list'])
+
+  /** What an effect over `text` lies on, read before the paint around it moves past `text`. */
+  const colorUnder = (text: string): ColorUnder | undefined => {
+    const paint = activeColorPaint
+    if (paint === null) {
+      const solid = pendingColor === null ? null : opaqueHex(pendingColor)
+      return solid === null ? undefined : () => solid
+    }
+    if (!alignPaintCursor(paint, text)) return undefined
+    const at = paint.cursor
+    return (offset) => paint.segments[paint.segmentOf[at + offset]]?.color ?? null
+  }
 
   const runEffectPaint = (
     kind: string,
@@ -747,19 +774,22 @@ function serializeVNextSnapshotToBBCode(
     plainText: string,
     emitBody: () => void,
   ): void => {
+    const isSize = isSizeEffectKind(kind)
     const params = parseEffectParams(rawAttr)
-    const segments = evaluateEffect(plainText, kind as EffectKind, params)
+    const segments = evaluateEffect(plainText, kind as EffectKind, params, undefined, isSize ? undefined : colorUnder(plainText))
     const nextPaint = createPaintState(plainText, segments)
     if (!nextPaint) {
       parts.push(segmentsToOsuBBCode(segments))
       return
     }
-    const prevPaint = activePaint
-    activePaint = nextPaint
+    const prevPaint = isSize ? activeSizePaint : activeColorPaint
+    if (isSize) activeSizePaint = nextPaint
+    else activeColorPaint = nextPaint
     try {
       emitBody()
     } finally {
-      activePaint = prevPaint
+      if (isSize) activeSizePaint = prevPaint
+      else activeColorPaint = prevPaint
       if (prevPaint !== null && alignPaintCursor(prevPaint, plainText)) {
         prevPaint.cursor += plainText.length
       }
@@ -937,18 +967,26 @@ function serializeVNextSnapshotToBBCode(
     }
   }
 
-  const runUnpainted = (getPlainText: () => string, emitNode: () => void): void => {
-    const prevPaint = activePaint
-    activePaint = null
+  const runUnpainted = (
+    mode: 'both' | 'color',
+    getPlainText: () => string,
+    emitNode: () => void,
+  ): void => {
+    const prevColor = activeColorPaint
+    const prevSize = activeSizePaint
+    activeColorPaint = null
+    if (mode === 'both') activeSizePaint = null
     try {
       emitNode()
     } finally {
-      activePaint = prevPaint
-      if (prevPaint !== null) {
-        const skipped = getPlainText()
-        if (alignPaintCursor(prevPaint, skipped)) {
-          prevPaint.cursor += skipped.length
-        }
+      activeColorPaint = prevColor
+      activeSizePaint = prevSize
+      const skipped = getPlainText()
+      if (prevColor !== null && alignPaintCursor(prevColor, skipped)) {
+        prevColor.cursor += skipped.length
+      }
+      if (mode === 'both' && prevSize !== null && alignPaintCursor(prevSize, skipped)) {
+        prevSize.cursor += skipped.length
       }
     }
   }
@@ -1016,7 +1054,9 @@ function serializeVNextSnapshotToBBCode(
         if (syn !== undefined) {
           const text = tokenResolver && kind === 'text' ? expandTokenRefs(syn, tokenResolver) : syn
           parts.push(kind !== 'text' || text.length === 0 ? text
-            : activePaint !== null ? paintText(activePaint, text, pendingColor, pendingSize) : inPendingStyles(pendingColor, pendingSize, text))
+            : (activeColorPaint !== null || activeSizePaint !== null)
+              ? paintText(activeColorPaint, activeSizePaint, text, pendingColor, pendingSize)
+              : inPendingStyles(pendingColor, pendingSize, text))
           return
         }
         const attr = cAttr?.get(slot) ?? ''
@@ -1049,8 +1089,8 @@ function serializeVNextSnapshotToBBCode(
         }
         const raw = source.slice(s, s + w)
         const text = tokenResolver && kind === 'text' ? expandTokenRefs(raw, tokenResolver) : raw
-        if (activePaint !== null && kind === 'text' && text.length > 0) {
-          parts.push(paintText(activePaint, text, pendingColor, pendingSize))
+        if ((activeColorPaint !== null || activeSizePaint !== null) && kind === 'text' && text.length > 0) {
+          parts.push(paintText(activeColorPaint, activeSizePaint, text, pendingColor, pendingSize))
           return
         }
         parts.push(kind === 'text' ? inPendingStyles(pendingColor, pendingSize, text) : text)
@@ -1081,9 +1121,10 @@ function serializeVNextSnapshotToBBCode(
         const nodeView = makeChunkNodeView(snapshot, chunk, slot, baseOff)
         const maxWidth = availableOsuCompositionWidth(compositionAncestors)
         const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver, maxWidth)
-        if (activePaint !== null) {
+        if (activeColorPaint !== null || activeSizePaint !== null) {
           const skipped = extractSlotPlainText(snapshot, chunk, source, slot, baseOff)
-          if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length
+          if (activeColorPaint !== null && alignPaintCursor(activeColorPaint, skipped)) activeColorPaint.cursor += skipped.length
+          if (activeSizePaint !== null && alignPaintCursor(activeSizePaint, skipped)) activeSizePaint.cursor += skipped.length
         }
         parts.push(compiled.bbcode)
         return
@@ -1135,8 +1176,12 @@ function serializeVNextSnapshotToBBCode(
         emitWrapped,
       )
 
-      if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
-        runUnpainted(() => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitNode)
+      if (UNPAINTED_KINDS.has(kind) && (activeColorPaint !== null || activeSizePaint !== null)) {
+        runUnpainted('both', () => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitNode)
+        return
+      }
+      if (kind === 'color' && activeColorPaint !== null) {
+        runUnpainted('color', () => extractSlotPlainText(snapshot, chunk, source, slot, baseOff), emitNode)
         return
       }
 
@@ -1168,9 +1213,10 @@ function serializeVNextSnapshotToBBCode(
         const nodeView = makeContainerNodeView(snapshot, item, baseOff)
         const maxWidth = availableOsuCompositionWidth(compositionAncestors)
         const compiled = compileVNextCompositionFromSource(sourceSnapshot, nodeView, tokenResolver, maxWidth)
-        if (activePaint !== null) {
+        if (activeColorPaint !== null || activeSizePaint !== null) {
           const skipped = extractItemPlainText(snapshot, item.body, source, baseOff + item.leading)
-          if (alignPaintCursor(activePaint, skipped)) activePaint.cursor += skipped.length
+          if (activeColorPaint !== null && alignPaintCursor(activeColorPaint, skipped)) activeColorPaint.cursor += skipped.length
+          if (activeSizePaint !== null && alignPaintCursor(activeSizePaint, skipped)) activeSizePaint.cursor += skipped.length
         }
         parts.push(compiled.bbcode)
         return
@@ -1210,8 +1256,12 @@ function serializeVNextSnapshotToBBCode(
         emitWrapped,
       )
 
-      if (activePaint !== null && (UNPAINTED_KINDS.has(kind) || kind === 'color')) {
-        runUnpainted(() => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitNode)
+      if (UNPAINTED_KINDS.has(kind) && (activeColorPaint !== null || activeSizePaint !== null)) {
+        runUnpainted('both', () => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitNode)
+        return
+      }
+      if (kind === 'color' && activeColorPaint !== null) {
+        runUnpainted('color', () => extractItemPlainText(snapshot, item.body, source, baseOff + item.leading), emitNode)
         return
       }
 

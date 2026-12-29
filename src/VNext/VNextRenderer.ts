@@ -12,7 +12,7 @@
  *  - External resolvers (`mediaProxy`, `entityLinkResolver`, `mentionResolver`, `timestampResolver`)
  */
 
-import { parseImgAttr, sanitizeColor, sanitizeFontSize, sanitizeFontFamily } from '../Syntax/nodeAttr'
+import { opaqueHex, parseImgAttr, sanitizeColor, sanitizeFontSize, sanitizeFontFamily } from '../Syntax/nodeAttr'
 import { clampFontSizeForRender } from '../Utils/FontSizeLimits'
 import { osuPurifiedHref } from '../Osu/osuUrl'
 import { OSU_LINK_RE, mayLinkifyOsuText } from '../Visitors/OsuLinkProjection'
@@ -30,7 +30,7 @@ import {
 } from '../Visitors/domMarkers'
 import { toTokenResolver, resolveTokenValue } from '../Tokens'
 import { attributeVocabularyFor } from '../Utils/TagVocabulary'
-import { evaluateEffect, parseEffectParams, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
+import { evaluateEffect, parseEffectParams, type ColorUnder, type EffectKind, type StyledSegment } from '../Utils/EffectMath'
 import { beatmapCardHTML, dividerHTML, profileCardHTML, progressHTML, scoreHTML } from '../Visitors/osuCards'
 import { availableOsuCompositionWidth, parseCompositionSpec, parsePaneSpec, placePanes, type PaneSpec } from '../Composition/compositionSpec'
 import type { DialectConfig, OccurrenceId, SourceSnapshot, Utf16Length, Utf16Offset } from './contracts'
@@ -47,6 +47,7 @@ import {
 import {
   VNEXT_BUILTIN_KIND_NAMES,
   VNEXT_EXT_HAS_AUDIO,
+  VNEXT_EXT_HAS_EFFECT,
   VNEXT_EXT_HAS_IMAGE,
   VNEXT_EXT_HAS_IMAGEMAP,
   VNEXT_EXT_HAS_OSU_CARD,
@@ -313,7 +314,7 @@ function createEffectPaint(text: string, segments: StyledSegment[]): EffectPaint
 function alignEffectPaint(paint: EffectPaint, text: string): boolean {
   if (text.length === 0 || paint.text.startsWith(text, paint.cursor)) return true
   let cursor = paint.cursor
-  while (cursor < paint.text.length && paint.text.charCodeAt(cursor) === 0x0a) {
+  while (cursor < paint.text.length && (paint.text.charCodeAt(cursor) === 0x0a || paint.text.charCodeAt(cursor) === 0x0d)) {
     cursor++
     if (paint.text.startsWith(text, cursor)) {
       paint.cursor = cursor
@@ -327,25 +328,43 @@ function skipEffectPaint(paint: EffectPaint, text: string): void {
   if (alignEffectPaint(paint, text)) paint.cursor += text.length
 }
 
-/** `text` as coloured runs, or `null` when it is not where the paint expects it. */
-function paintEffectHtml(paint: EffectPaint, text: string): string | null {
-  if (!alignEffectPaint(paint, text)) return null
+/** `text` as coloured/sized runs combining independent colour and size channels. */
+function paintEffectHtml(
+  colorPaint: EffectPaint | null,
+  sizePaint: EffectPaint | null,
+  text: string,
+): string | null {
+  const useColor = colorPaint !== null && alignEffectPaint(colorPaint, text)
+  const useSize = sizePaint !== null && alignEffectPaint(sizePaint, text)
+  if (!useColor && !useSize) return null
   let html = ''
   let i = 0
   while (i < text.length) {
-    const index = paint.segmentOf[paint.cursor + i]
-    const seg = paint.segments[index]
+    const cSeg = useColor ? colorPaint.segments[colorPaint.segmentOf[colorPaint.cursor + i]] : undefined
+    const sSeg = useSize ? sizePaint.segments[sizePaint.segmentOf[sizePaint.cursor + i]] : undefined
+    const col = cSeg?.color
+    const sz = sSeg?.size
     let end = i + 1
-    while (end < text.length && paint.segmentOf[paint.cursor + end] === index) end++
+    while (end < text.length) {
+      const nc = useColor ? colorPaint.segments[colorPaint.segmentOf[colorPaint.cursor + end]]?.color : undefined
+      const ns = useSize ? sizePaint.segments[sizePaint.segmentOf[sizePaint.cursor + end]]?.size : undefined
+      if (nc !== col || ns !== sz) break
+      end++
+    }
     const escaped = escapeHtml(text.slice(i, end)).replace(/\r\n|\r|\n/g, '<br>')
     const styles: string[] = []
-    if (seg.color) styles.push(`color:${escapeHtml(seg.color)}`)
-    if (seg.size) styles.push(`font-size:${seg.size}%`)
+    if (col) styles.push(`color:${escapeHtml(col)}`)
+    if (sz) styles.push(`font-size:${sz}%`)
     html += styles.length > 0 ? `<span style="${styles.join(';')}">${escaped}</span>` : escaped
     i = end
   }
-  paint.cursor += text.length
+  if (useColor) colorPaint.cursor += text.length
+  if (useSize) sizePaint.cursor += text.length
   return html
+}
+
+function isSizeEffectKind(kind: string): boolean {
+  return kind === 'grow' || kind === 'sinewave'
 }
 
 const ENTITY_KINDS: ReadonlySet<string> = new Set(['profile', 'guild', 'map'])
@@ -899,10 +918,37 @@ export function renderVNextDocumentHtml(
   const activeClaimedTags = new Map<OccurrenceId, string>()
   const carry = new VNextNewlineCarry()
   let suppressAutolinkDepth = 0
-  /** The nested effect painting the text leaves now, if any. */
-  let activePaint: EffectPaint | null = null
-  /** `[color]` tags open inside {@link activePaint}: the nearest colour wins, so they mute it. */
-  let paintMuteDepth = 0
+  /** Active colour-channel and size-channel effects (independent so nesting never drops one). */
+  let activeColorPaint: EffectPaint | null = null
+  /** `[color]` tags open inside it: the nearest colour wins, so they mute it. `[size]` multiplies instead. */
+  let colorMuteDepth = 0
+  let activeSizePaint: EffectPaint | null = null
+  /** `[color]` tags open around the current node, nearest last; `null` is one an effect cannot mix with. */
+  const solidColors: (string | null)[] = []
+  const solidOf = (start: Utf16Offset, leading: number, storedAttr: string | undefined): string | null => {
+    const raw = unquoteAttribute(readAttrValue(source, start, leading, storedAttr))
+    return opaqueHex(tokenResolver ? (resolveTokenValue(raw, tokenResolver) ?? raw) : raw)
+  }
+  /** A cached fragment knows nothing of the `[color]` around it, which an effect inside may mix with. */
+  const mixesWithOuter = (extFlags: number) => solidColors.length > 0 && (extFlags & VNEXT_EXT_HAS_EFFECT) !== 0
+  /** What an effect over `text` lies on, read before the paint around it moves past `text`. */
+  const colorUnder = (text: string): ColorUnder | undefined => {
+    const paint = activeColorPaint
+    if (paint === null || colorMuteDepth > 0) {
+      const solid = solidColors.at(-1)
+      return solid ? () => solid : undefined
+    }
+    if (!alignEffectPaint(paint, text)) return undefined
+    const at = paint.cursor
+    return (offset) => paint.segments[paint.segmentOf[at + offset]]?.color ?? null
+  }
+  const hasActivePaint = () => activeColorPaint !== null || activeSizePaint !== null
+  const paintActiveChannels = (text: string): string | null => {
+    const colorP = activeColorPaint !== null && colorMuteDepth === 0 ? activeColorPaint : null
+    if (activeColorPaint !== null && colorMuteDepth > 0) skipEffectPaint(activeColorPaint, text)
+    if (colorP === null && activeSizePaint === null) return null
+    return paintEffectHtml(colorP, activeSizePaint, text)
+  }
   const compositionAncestors: string[] = []
   const COMPOSITION_INSET_KINDS = new Set(['notice', 'box', 'spoilerbox', 'quote', 'list'])
   let youtubeEmbeds = 0
@@ -1300,9 +1346,9 @@ export function renderVNextDocumentHtml(
     return html
   }
 
-  const renderEffect = (kind: string, attrRaw: string, innerText: string, occId: OccurrenceId, leafId?: OccurrenceId): string => {
+  const renderEffect = (kind: string, attrRaw: string, innerText: string, occId: OccurrenceId, leafId?: OccurrenceId, under?: ColorUnder): string => {
     const params = parseEffectParams(attrRaw)
-    const segments = evaluateEffect(innerText, kind as EffectKind, params)
+    const segments = evaluateEffect(innerText, kind as EffectKind, params, undefined, under)
     let html = `<span${inlineNodeAttr(occId)} class="bb-effect-${kind} bbcode-effect bbcode-effect--${kind}">`
     if (leafId !== undefined) html += `<span class="bb-line" data-node-id="${leafId}" ${TEXT_LEAF_ATTR}="${leafId}">`
     for (let i = 0; i < segments.length; i++) {
@@ -1558,12 +1604,8 @@ export function renderVNextDocumentHtml(
         }
         const bareTitleAttr = rawAttr === '' ? ' data-bare-title="1"' : ''
         const paintPlainTitle = (text: string): string => {
-          if (activePaint !== null) {
-            if (paintMuteDepth > 0) {
-              skipEffectPaint(activePaint, text)
-              return escapeHtml(text)
-            }
-            return paintEffectHtml(activePaint, text) ?? escapeHtml(text)
+          if (hasActivePaint()) {
+            return paintActiveChannels(text) ?? escapeHtml(text)
           }
           return escapeHtml(text)
         }
@@ -1788,7 +1830,8 @@ export function renderVNextDocumentHtml(
       (!options.mediaProxy || (chunk.extFlagsMask & MEDIA_PROXY_EXT_MASK) === 0) &&
       chunkInsideWindow &&
       suppressAutolinkDepth === 0 &&
-      activePaint === null &&
+      !hasActivePaint() &&
+      !mixesWithOuter(chunk.extFlagsMask) &&
       activeClaimedTags.size === 0 &&
       (!hasOsuTitleClaims || (chunk.extFlagsMask & VNEXT_EXT_HAS_RICH_TITLE) === 0)
     let stateKey = -1
@@ -1887,29 +1930,45 @@ export function renderVNextDocumentHtml(
         for (let child = slot + 1; child < end; child += chunk.subtreeSize(child)) {
           if (chunk.subtreeSize(child) > 1) { nested = true; break }
         }
-        const plain = nested ? effectPlainText(slot) : inner
-        const paint = nested ? createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw))) : null
-        // An outer effect still counts these characters, so its ramp carries on after them.
-        if (activePaint) skipEffectPaint(activePaint, plain)
+        const isSize = isSizeEffectKind(k)
+        const otherChannelActive = isSize ? activeColorPaint !== null : activeSizePaint !== null
+        const useChildPaint = nested || otherChannelActive || (folioMode && sz > 2)
+        const plain = useChildPaint ? effectPlainText(slot) : inner
+        const under = isSize ? undefined : colorUnder(plain)
+        const paint = useChildPaint ? createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw), undefined, under)) : null
+        // An outer same-channel effect still counts these characters so its ramp carries on after them.
+        if (isSize) {
+          if (activeSizePaint) skipEffectPaint(activeSizePaint, plain)
+        } else {
+          if (activeColorPaint) skipEffectPaint(activeColorPaint, plain)
+        }
         if (!paint) {
           // The fast path paints the string directly without visiting its child.
           // Retain that child's identity so Folio can select the painted text.
           const leafId = folioMode && sz === 2 && kinds[chunk.kindId(slot + 1)] === 'text'
             ? chunk.occurrenceId(slot + 1)
             : undefined
-          out.push(renderEffect(k, attrRaw, inner, occId, leafId))
+          out.push(renderEffect(k, attrRaw, inner, occId, leafId, plain === inner ? under : undefined))
           leaveNode(kid, k)
           return
         }
-        const outerPaint = activePaint
-        const outerMute = paintMuteDepth
-        activePaint = paint
-        paintMuteDepth = 0
+        const outerPaint = isSize ? activeSizePaint : activeColorPaint
+        const outerMute = colorMuteDepth
+        if (isSize) {
+          activeSizePaint = paint
+        } else {
+          activeColorPaint = paint
+          colorMuteDepth = 0
+        }
         out.push(`<span${inlineNodeAttr(occId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
         for (let child = slot + 1; child < end; child += chunk.subtreeSize(child)) emit(child)
         out.push('</span>')
-        activePaint = outerPaint
-        paintMuteDepth = outerMute
+        if (isSize) {
+          activeSizePaint = outerPaint
+        } else {
+          activeColorPaint = outerPaint
+          colorMuteDepth = outerMute
+        }
         leaveNode(kid, k)
         return
       }
@@ -2083,9 +2142,8 @@ export function renderVNextDocumentHtml(
           }
           const raw = chunk.syntheticText(slot) ?? source.slice(s, s + w)
           let rendered: string | null = null
-          if (activePaint) {
-            if (paintMuteDepth > 0) skipEffectPaint(activePaint, raw)
-            else rendered = paintEffectHtml(activePaint, raw)
+          if (hasActivePaint()) {
+            rendered = paintActiveChannels(raw)
           }
           if (rendered === null) rendered = renderTextWithResolvers(raw)
           if (folioMode) {
@@ -2166,8 +2224,9 @@ export function renderVNextDocumentHtml(
       }
       const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
       if (suppressesAutolink) suppressAutolinkDepth++
-      const mutesPaint = activePaint !== null && k === 'color'
-      if (mutesPaint) paintMuteDepth++
+      const mutesColor = activeColorPaint !== null && k === 'color'
+      if (mutesColor) colorMuteDepth++
+      if (k === 'color') solidColors.push(solidOf(s, l, storedAttr))
       const tracksInset = COMPOSITION_INSET_KINDS.has(k)
       if (tracksInset) compositionAncestors.push(k)
       let child = slot + 1
@@ -2185,7 +2244,8 @@ export function renderVNextDocumentHtml(
         }
       }
       if (tracksInset) compositionAncestors.pop()
-      if (mutesPaint) paintMuteDepth--
+      if (mutesColor) colorMuteDepth--
+      if (k === 'color') solidColors.pop()
       if (suppressesAutolink) suppressAutolinkDepth--
       if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
         if (trimInner) stripLeadingSwallowed(bodyStartIdx)
@@ -2317,7 +2377,8 @@ export function renderVNextDocumentHtml(
         (!tokenResolver || (item.flagsMask & VNEXT_FLAG_HAS_DOLLAR) === 0) &&
         (!options.mediaProxy || (item.extFlagsMask & MEDIA_PROXY_EXT_MASK) === 0) &&
         suppressAutolinkDepth === 0 &&
-        activePaint === null &&
+        !hasActivePaint() &&
+        !mixesWithOuter(item.extFlagsMask) &&
         activeClaimedTags.size === 0 &&
         imOpenings.length === 0 &&
         compositionAncestors.length === 0 &&
@@ -2363,19 +2424,33 @@ export function renderVNextDocumentHtml(
           return
         }
         if (EFFECT_KINDS.has(k)) {
+          const isSize = isSizeEffectKind(k)
           const attrRaw = stripAttrEq(item.attrText ?? extractSourceAttrText(source, baseOff, item.leading))
           const plain = extractBranchPlainText(item.body, baseOff + item.leading)
-          const paint = createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw)))
-          if (activePaint) skipEffectPaint(activePaint, plain)
-          const outerPaint = activePaint
-          const outerMute = paintMuteDepth
-          activePaint = paint
-          paintMuteDepth = 0
+          const under = isSize ? undefined : colorUnder(plain)
+          const paint = createEffectPaint(plain, evaluateEffect(plain, k as EffectKind, parseEffectParams(attrRaw), undefined, under))
+          if (isSize) {
+            if (activeSizePaint) skipEffectPaint(activeSizePaint, plain)
+          } else {
+            if (activeColorPaint) skipEffectPaint(activeColorPaint, plain)
+          }
+          const outerPaint = isSize ? activeSizePaint : activeColorPaint
+          const outerMute = colorMuteDepth
+          if (isSize) {
+            activeSizePaint = paint
+          } else {
+            activeColorPaint = paint
+            colorMuteDepth = 0
+          }
           out.push(`<span${inlineNodeAttr(item.occurrenceId)} class="bb-effect-${k} bbcode-effect bbcode-effect--${k}">`)
           visit(item.body, baseOff + item.leading)
           out.push('</span>')
-          activePaint = outerPaint
-          paintMuteDepth = outerMute
+          if (isSize) {
+            activeSizePaint = outerPaint
+          } else {
+            activeColorPaint = outerPaint
+            colorMuteDepth = outerMute
+          }
           leaveNode(item.kindId, k)
           return
         }
@@ -2428,8 +2503,9 @@ export function renderVNextDocumentHtml(
         }
         const suppressesAutolink = (kf & KF_AUTOLINK_SUPPRESS) !== 0
         if (suppressesAutolink) suppressAutolinkDepth++
-        const mutesPaint = activePaint !== null && k === 'color'
-        if (mutesPaint) paintMuteDepth++
+        const mutesColor = activeColorPaint !== null && k === 'color'
+        if (mutesColor) colorMuteDepth++
+        if (k === 'color') solidColors.push(solidOf(baseOff, item.leading, item.attrText))
         const tracksInset = COMPOSITION_INSET_KINDS.has(k)
         if (tracksInset) compositionAncestors.push(k)
         if (k === 'composition') {
@@ -2456,7 +2532,8 @@ export function renderVNextDocumentHtml(
           visit(item.body, baseOff + item.leading)
         }
         if (tracksInset) compositionAncestors.pop()
-        if (mutesPaint) paintMuteDepth--
+        if (mutesColor) colorMuteDepth--
+        if (k === 'color') solidColors.pop()
         if (suppressesAutolink) suppressAutolinkDepth--
         if ((!isLyne || k === 'pane') && (kf & KF_BEFORE_CLOSE) !== 0) {
           if (trimInner) stripLeadingSwallowed(bodyStartIdx)
@@ -2488,7 +2565,7 @@ export function renderVNextDocumentHtml(
           youtubeEmbeds === cYtBefore &&
           activeClaimedTags.size === 0 &&
           compositionAncestors.length === 0 &&
-          activePaint === null
+          !hasActivePaint()
         ) {
           let trailingBreak = ''
           if (out.length > cStartIdx) {

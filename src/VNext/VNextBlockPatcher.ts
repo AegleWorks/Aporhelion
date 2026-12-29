@@ -25,7 +25,7 @@ import {
   type VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
 import { renderVNextCanvasBlock, renderVNextDocumentHtml, type VNextRenderOptions } from './VNextRenderer'
-import { evaluateEffect, parseEffectParams, type EffectKind, type EffectParams } from '../Utils/EffectMath'
+import { evaluateEffect, parseEffectParams, showsUnder, type EffectKind, type EffectParams } from '../Utils/EffectMath'
 
 export interface VNextPatchStats {
   readonly mode: 'full' | 'delta-blocks'
@@ -1193,6 +1193,8 @@ function patchSimpleEffectInPlace(
     params = parseEffectParams(attrRaw)
   }
 
+  // Only a render from the page down knows the colour below it.
+  if (showsUnder(hit.kind, params)) return false
   const segments = evaluateEffect(innerText, hit.kind, params)
   const doc = container.ownerDocument
   let cursor: ChildNode | null = hostEl.firstChild

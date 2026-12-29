@@ -125,6 +125,14 @@ export function osuCssColor(raw: string): string | null {
   return null
 }
 
+/** A `[color]` value as `#rrggbb`, or `null` when it is no plain opaque colour to mix with. */
+export function opaqueHex(raw: string): string | null {
+  const color = sanitizeColor(raw)
+  if (color === null) return null
+  if (/^#[0-9a-f]{3}$/i.test(color)) return '#' + color[1] + color[1] + color[2] + color[2] + color[3] + color[3]
+  return osuCssColor(color)
+}
+
 /** `true` si `s[1..7]` son seis dígitos hexadecimales. Sin asignar nada. */
 function isPlainHex6(s: string): boolean {
   for (let i = 1; i < 7; i++) {

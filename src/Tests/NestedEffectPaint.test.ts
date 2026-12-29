@@ -70,6 +70,23 @@ describe('an effect with tags inside it', () => {
     expect(preview).toEqual(exported)
   })
 
+  it('keeps the colour and the size of effects nested either way round', () => {
+    for (const src of [
+      '[gradient=#FF0000,#0000FF][grow=min=50;max=150]ab[/grow][/gradient]',
+      '[grow=min=50;max=150][gradient=#FF0000,#0000FF]ab[/gradient][/grow]',
+    ]) {
+      expect(html(src), src).toMatch(
+        /<span style="color:#FF0000;font-size:\d+%">a<\/span><span style="color:#0000FF;font-size:\d+%">b<\/span>/,
+      )
+      expect(osu(src), src).toMatch(/\[size=\d+\]/)
+      expect(osu(src), src).toContain('[color=#0000FF]')
+    }
+  })
+
+  it('lets a [size] inside [grow] multiply it, as published pages already do', () => {
+    expect(html('[grow=min=50;max=150][size=150]ab[/size][/grow]')).toMatch(/font-size:\s?150%[^>]*>(<[^>]*>)*<span style="font-size:\d+%">a/)
+  })
+
   it('keeps tag-free effects on their single-pass path', () => {
     expect(html('[gradient=#FF0000,#0000FF]ab[/gradient]')).toContain(
       '<span style="color:#FF0000">a</span><span style="color:#0000FF">b</span>',
