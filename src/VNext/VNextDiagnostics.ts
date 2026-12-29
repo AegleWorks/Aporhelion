@@ -616,6 +616,7 @@ export class VNextDiagnosticsOverlay {
           tier: 'global',
           severity: 'warning',
           message: `Document length (${rev.source.utf16Length}) exceeds limit (${options.maxDocumentUtf16})`,
+          data: { length: rev.source.utf16Length, max: options.maxDocumentUtf16 },
           occurrenceId: rev.syntax.root.occurrenceId,
           start: 0,
           end: rev.source.utf16Length,
@@ -939,7 +940,7 @@ export class VNextDiagnosticsOverlay {
         } else if (val.startsWith('$')) {
           const resolved = tokenResolver ? resolveTokenValue(val, tokenResolver) : undefined
           if (!resolved || resolved === val) {
-            target.push({ code: 'unresolved-token', tier: 'local', severity: 'warning', message: `Unresolved design token '${val}'`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+            target.push({ code: 'unresolved-token', tier: 'local', severity: 'warning', message: `Unresolved design token '${val}'`, occurrenceId: occId, relStart, relEnd: relStart + leading, data: { token: val } })
           }
         } else if (val) {
           const valid = isOsuTarget ? osuCssColor(rawAfterEq) !== null : sanitizeColor(val) !== null
@@ -954,6 +955,7 @@ export class VNextDiagnosticsOverlay {
               occurrenceId: occId,
               relStart,
               relEnd: relStart + leading,
+              data: { value: isOsuTarget ? rawAfterEq : val },
             })
           }
         } else if (isOsuTarget) {
@@ -981,9 +983,10 @@ export class VNextDiagnosticsOverlay {
             occurrenceId: occId,
             relStart,
             relEnd: relStart + leading,
+            data: { value: isOsuTarget ? rawAfterEq : val },
           })
         } else if (maxSize !== null && Number(safe) > maxSize) {
-          target.push({ code: 'SIZE_EXCEEDS_DIALECT_CAP', tier: 'local', severity: 'info', message: `[size=${safe}] exceeds ${dialect} cap of ${maxSize}`, occurrenceId: occId, relStart, relEnd: relStart + leading })
+          target.push({ code: 'SIZE_EXCEEDS_DIALECT_CAP', tier: 'local', severity: 'info', message: `[size=${safe}] exceeds ${dialect} cap of ${maxSize}`, occurrenceId: occId, relStart, relEnd: relStart + leading, data: { value: Number(safe), max: maxSize } })
         }
       }
       // 9b. osu-multiline-tag: BBCodeForDB parses these without /s (dotall), so any newline renders literal tags
@@ -1303,6 +1306,7 @@ export class VNextDiagnosticsOverlay {
           if (isOsuTarget) {
             const tagLabel = displayTagForKind(kind)
             let message = `[${tagLabel}] inside another [${tagLabel}] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag`
+            let data: { inner: number; outer: number; composed: number; px: string } | undefined
             if (kind === 'font_size' && dialect === 'miliastry') {
               const rawAttr = attrText ?? (leading > 0 ? extractSourceAttrText(source, baseOff + relStart, leading) : undefined)
               const innerPct = parseFontSizePct(rawAttr)
@@ -1310,6 +1314,7 @@ export class VNextDiagnosticsOverlay {
                 const composed = Number(clampFontSizeValue(String(Math.round((ctx.outerSizePct * innerPct) / 100)), 'osu'))
                 const px = ((14 * composed) / 100).toFixed(1).replace(/\.0$/, '')
                 message = `Nested [size=${innerPct}] inside [size=${ctx.outerSizePct}] breaks in raw osu! — Miliastry exports it flattened as [size=${composed}] (${px}px)`
+                data = { inner: innerPct, outer: ctx.outerSizePct, composed, px }
               }
             }
             target.push({
@@ -1321,6 +1326,7 @@ export class VNextDiagnosticsOverlay {
               relStart,
               relEnd: relStart + width,
               nodeKind: kind,
+              data,
             })
           }
         } else {
@@ -1353,7 +1359,7 @@ export class VNextDiagnosticsOverlay {
       }
       // 14. nesting-too-deep
       if (ctx.depth > 16) {
-        target.push({ code: 'nesting-too-deep', tier: 'contextual', severity: 'warning', message: `Nesting depth ${ctx.depth} exceeds recommended limit (16)`, occurrenceId: occId, relStart, relEnd: relStart + width })
+        target.push({ code: 'nesting-too-deep', tier: 'contextual', severity: 'warning', message: `Nesting depth ${ctx.depth} exceeds recommended limit (16)`, occurrenceId: occId, relStart, relEnd: relStart + width, data: { depth: ctx.depth, max: 16 } })
       }
       // 15. max-quote-depth
       if (kind === 'quote' && ctx.quoteDepth >= 3) {
@@ -1912,11 +1918,11 @@ export class VNextDiagnosticsOverlay {
             emitDemoted('hash-before-token', `Remove '#' before design token '${val.slice(1)}'`)
           } else if (val.startsWith('$')) {
             const resolved = tokenResolver ? resolveTokenValue(val, tokenResolver) : undefined
-            if (!resolved || resolved === val) emitDemoted('unresolved-token', `Unresolved design token '${val}'`)
+            if (!resolved || resolved === val) emitDemoted('unresolved-token', `Unresolved design token '${val}'`, 'warning', { token: val })
             else if (hasAncestorKindAt(op.start, 'color')) emitDemoted('osu-unsupported-nesting', '[color] inside another [color] breaks in osu! and deletes the inner text')
             else emitDemoted('unclosed-tag', 'Unclosed [color] tag — osu! renders it as literal text', 'warning', { name: 'color', position: op.end })
           } else if (!hasAttr || osuCssColor(rawAttr) === null) {
-            emitDemoted('INVALID_COLOR', `Invalid osu! color '${rawAttr}' (osu! requires #RRGGBB or a CSS color name)`)
+            emitDemoted('INVALID_COLOR', `Invalid osu! color '${rawAttr}' (osu! requires #RRGGBB or a CSS color name)`, 'warning', { value: rawAttr })
           } else if (hasAncestorKindAt(op.start, 'color')) {
             emitDemoted('osu-unsupported-nesting', '[color] inside another [color] breaks in osu! and deletes the inner text')
           } else {
@@ -1924,7 +1930,7 @@ export class VNextDiagnosticsOverlay {
           }
         } else if (op.tagName === 'size') {
           if (!hasAttr || !/^\d+$/.test(rawAttr)) {
-            emitDemoted('INVALID_SIZE', `Invalid osu! [size] value '${rawAttr}' (must be an integer)`)
+            emitDemoted('INVALID_SIZE', `Invalid osu! [size] value '${rawAttr}' (must be an integer)`, 'warning', { value: rawAttr })
           } else if (hasAncestorKindAt(op.start, 'font_size')) {
             emitDemoted('osu-unsupported-nesting', '[size] inside another [size] cannot be published to osu! — the inner tag is printed as text and steals the outer closing tag')
           } else {
@@ -2093,6 +2099,7 @@ export class VNextDiagnosticsOverlay {
         tier: 'global',
         severity: 'warning',
         message: `Document length (${rev.source.utf16Length}) exceeds limit (${options.maxDocumentUtf16})`,
+        data: { length: rev.source.utf16Length, max: options.maxDocumentUtf16 },
         occurrenceId: rev.syntax.root.occurrenceId,
         start: 0,
         end: rev.source.utf16Length,
