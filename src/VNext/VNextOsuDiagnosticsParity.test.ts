@@ -3,7 +3,8 @@ import type { DialectConfig } from './contracts'
 import { createDocumentRevision } from './DocumentRevision'
 import { VNextDiagnosticsOverlay } from './VNextDiagnostics'
 import { VNextDocumentStore } from './VNextDocumentStore'
-import { applyAllVNextFixes } from './VNextFixes'
+import { applyUtf16EditsToString } from './VNextEditPlan'
+import { applyAllVNextFixes, createDefaultVNextCodeFixRegistry } from './VNextFixes'
 
 const OSU_CFG: DialectConfig = { dialect: 'osu', pairing: 'osu', strictMode: false, tagRegistryVersion: 1 }
 const MILI_CFG: DialectConfig = { dialect: 'miliastry', pairing: 'quasar', strictMode: false, tagRegistryVersion: 1 }
@@ -40,6 +41,22 @@ describe('VNextDiagnostics — osu! ground-truth parity (osu & miliastry dialect
     expect(unsup.some((d) => d.message.includes('[size]'))).toBe(true)
     // Never misreport a known osu! tag as an unknown tag or self-suggest `[size] -> [size]`.
     expect(diags.some((d) => d.code === 'unknown-tag')).toBe(false)
+  })
+
+  it('flags a block inside [heading], and its fix puts the heading inside', () => {
+    for (const block of ['centre', 'left', 'notice', 'quote']) {
+      const src = `[heading][${block}]hi[/${block}][/heading]`
+      expect(codesOf(src, OSU_CFG), src).toContain('osu-unsupported-nesting')
+      expect(codesOf(src, MILI_CFG), src).toContain('osu-unsupported-nesting')
+    }
+    expect(codesOf('[centre][heading]hi[/heading][/centre]', MILI_CFG)).not.toContain('osu-unsupported-nesting')
+    expect(codesOf('[heading][size=150]hi[/size][/heading]', MILI_CFG)).not.toContain('osu-unsupported-nesting')
+
+    const src = '[heading][centre]hi[/centre][/heading]'
+    const rev = createDocumentRevision(src, MILI_CFG)
+    const found = diagsOf(src, MILI_CFG).find((d) => d.code === 'osu-unsupported-nesting')!
+    const edits = createDefaultVNextCodeFixRegistry().get(found.code)!.computeEdits(found, rev)
+    expect(applyUtf16EditsToString(src, edits)).toBe('[centre][heading]hi[/heading][/centre]')
   })
 
   it.each([

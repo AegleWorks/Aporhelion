@@ -10,6 +10,7 @@
  * Covers all 17 SemanticAnalyzer diagnostic codes with zero WeakMap side-effects.
  */
 
+import { BLOCKS_CUT_BY_FORMAT, BLOCKS_CUT_BY_LINK, BLOCKS_CUT_BY_SPAN, ONE_LINE_KINDS } from '../BBCode/contentModel'
 import { osuCssColor, sanitizeColor, sanitizeFontSize } from '../Syntax/nodeAttr'
 import { imageOnlyLayoutAttrs, OSU_USERPAGE_WIDTH, parseCompositionSpec } from '../Composition/compositionSpec'
 import { toTokenResolver, resolveTokenValue, type TokenSource } from '../Tokens'
@@ -170,6 +171,7 @@ const OSU_NON_NESTING_STRUCT_MASK = STRUCT_BIT.notice | STRUCT_BIT.inline_code |
 const INLINE_BIT_SPAN = 1 << 0 // color, font_size, spoiler — HTMLPurifier closes <span> before any block
 const INLINE_BIT_LINK = 1 << 1 // url, email — HTMLPurifier strips nested <a> (breaks box headers/links)
 const INLINE_BIT_FMT = 1 << 2  // bold, italic, underline, strikethrough
+const INLINE_BIT_HEADING = 1 << 3 // heading — HTMLPurifier closes <h2> before any block
 
 const INLINE_BIT_FOR_KIND: Readonly<Record<string, number>> = {
   color: INLINE_BIT_SPAN,
@@ -184,13 +186,10 @@ const INLINE_BIT_FOR_KIND: Readonly<Record<string, number>> = {
   italic: INLINE_BIT_FMT,
   underline: INLINE_BIT_FMT,
   strikethrough: INLINE_BIT_FMT,
+  heading: INLINE_BIT_HEADING,
 }
 
-const BLOCK_IN_FMT_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'code', 'imagemap'])
-const BLOCK_IN_SPAN_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'center', 'left', 'right', 'code', 'imagemap'])
-const BLOCK_IN_LINK_KINDS = new Set(['box', 'boxw', 'spoilerbox', 'quote', 'list', 'notice', 'heading', 'code', 'imagemap', 'profile'])
 const EMPTY_CHECK_KINDS = new Set(['bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size', 'spoiler', 'heading', 'notice', 'list_item'])
-const OSU_SINGLE_LINE_KINDS = new Set(['heading', 'inline_code', 'url', 'email', 'audio', 'profile', 'video'])
 const OSU_NATIVE_KINDS = new Set([
   'bold', 'italic', 'underline', 'strikethrough', 'color', 'font_size',
   'inline_code', 'code', 'spoiler', 'center', 'left', 'right',
@@ -210,9 +209,10 @@ for (let i = 0; i < BUILTIN_KIND_COUNT; i++) {
   FMT_BIT_BY_KIND[i] = FMT_BIT[k] ?? 0
   STRUCT_BIT_BY_KIND[i] = STRUCT_BIT[k] ?? 0
   let bm = 0
-  if (BLOCK_IN_SPAN_KINDS.has(k)) bm |= INLINE_BIT_SPAN
-  if (BLOCK_IN_LINK_KINDS.has(k)) bm |= INLINE_BIT_LINK
-  if (BLOCK_IN_FMT_KINDS.has(k)) bm |= INLINE_BIT_FMT
+  if (BLOCKS_CUT_BY_SPAN.has(k)) bm |= INLINE_BIT_SPAN
+  if (k !== 'heading' && BLOCKS_CUT_BY_SPAN.has(k)) bm |= INLINE_BIT_HEADING
+  if (BLOCKS_CUT_BY_LINK.has(k)) bm |= INLINE_BIT_LINK
+  if (BLOCKS_CUT_BY_FORMAT.has(k)) bm |= INLINE_BIT_FMT
   BLOCK_TARGET_MASK_BY_KIND[i] = bm
   INLINE_BIT_BY_KIND[i] = INLINE_BIT_FOR_KIND[k] ?? 0
   if (EMPTY_CHECK_KINDS.has(k)) EMPTY_CHECK_BY_KIND[i] = 1
@@ -1022,7 +1022,7 @@ export class VNextDiagnosticsOverlay {
         }
       }
       // 9b. osu-multiline-tag: BBCodeForDB parses these without /s (dotall), so any newline renders literal tags
-      if (isOsuTarget && OSU_SINGLE_LINE_KINDS.has(kind) && width > leading + trailing) {
+      if (isOsuTarget && ONE_LINE_KINDS.has(kind) && width > leading + trailing) {
         const body = source.slice(absStart + leading, absStart + width - trailing)
         if (body.indexOf('\n') !== -1 || body.indexOf('\r') !== -1) {
           const tagLabel = displayTagForKind(kind)
@@ -1367,12 +1367,15 @@ export class VNextDiagnosticsOverlay {
       }
       // 13. osu-unsupported-nesting (block inside inline wrapper — HTMLPurifier drops <span> styles / breaks <a> links)
       if (isOsuTarget && ctx.inlineMask !== 0) {
-        const spanBreak = (ctx.inlineMask & INLINE_BIT_SPAN) !== 0 && BLOCK_IN_SPAN_KINDS.has(kind)
-        const linkBreak = (ctx.inlineMask & INLINE_BIT_LINK) !== 0 && BLOCK_IN_LINK_KINDS.has(kind)
-        const fmtBreak = (ctx.inlineMask & INLINE_BIT_FMT) !== 0 && BLOCK_IN_FMT_KINDS.has(kind)
-        if (spanBreak || linkBreak || fmtBreak) {
+        const spanBreak = (ctx.inlineMask & INLINE_BIT_SPAN) !== 0 && BLOCKS_CUT_BY_SPAN.has(kind)
+        const linkBreak = (ctx.inlineMask & INLINE_BIT_LINK) !== 0 && BLOCKS_CUT_BY_LINK.has(kind)
+        const fmtBreak = (ctx.inlineMask & INLINE_BIT_FMT) !== 0 && BLOCKS_CUT_BY_FORMAT.has(kind)
+        const headingBreak = (ctx.inlineMask & INLINE_BIT_HEADING) !== 0 && kind !== 'heading' && BLOCKS_CUT_BY_SPAN.has(kind)
+        if (spanBreak || linkBreak || fmtBreak || headingBreak) {
           const tagLabel = displayTagForKind(kind)
-          const msg = spanBreak
+          const msg = headingBreak
+            ? `Block [${tagLabel}] inside [heading] takes its text out of the heading in osu! (put the heading inside [${tagLabel}])`
+            : spanBreak
             ? `Block [${tagLabel}] inside [color]/[size]/[spoiler] loses its formatting in osu! (HTMLPurifier closes <span> before the block)`
             : linkBreak
               ? `[${tagLabel}] inside [url]/[email] breaks links in osu! (nested <a> is stripped by HTMLPurifier)`

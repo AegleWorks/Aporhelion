@@ -165,7 +165,21 @@ function liftOsuNestingAtDiagnostic(d: VNextDiagnostic, rev: VNextDocumentRevisi
     }
     return [{ start: node.utf16Start, end: node.utf16End, insertedText: segments.join('') }]
   }
-  return []
+  return liftOutOfHeading(d, rev, ancestors)
+}
+
+/** A block that is all a heading has goes around it, so its text is still the heading. */
+function liftOutOfHeading(d: VNextDiagnostic, rev: VNextDocumentRevision, ancestors: readonly VNextNodeView[]): readonly Utf16Edit[] {
+  const block = ancestors.find((node) => node.occurrenceId === d.occurrenceId)
+  const heading = ancestors.find((node) => node.kindName === 'heading' && node.leading > 0 && node.trailing > 0)
+  if (!block || !heading || block.trailing <= 0) return []
+  if (block.utf16Start !== heading.innerStart || block.utf16End !== heading.innerEnd) return []
+  const slice = (start: number, end: number) => rev.source.slice(start, end)
+  if (slice(block.innerStart, block.innerEnd).includes('\n')) return []
+  return [
+    { start: heading.utf16Start, end: block.innerStart, insertedText: slice(block.utf16Start, block.innerStart) + slice(heading.utf16Start, heading.innerStart) },
+    { start: block.innerEnd, end: heading.utf16End, insertedText: slice(heading.innerEnd, heading.utf16End) + slice(block.innerEnd, block.utf16End) },
+  ]
 }
 
 function builtInCodeFixProviders(): VNextCodeFixProvider[] {

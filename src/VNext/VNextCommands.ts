@@ -12,7 +12,8 @@
  */
 
 import type { TokenResolverFn } from '../Tokens'
-import { isBlockKind } from '../BBCode/tagKinds'
+import { canNestInItself, cutsHolder, isOneLineKind } from '../BBCode/contentModel'
+import { isBlockKind, tagToNodeKind } from '../BBCode/tagKinds'
 import type { NodeKind } from '../Types/core'
 import { sanitizeFontSize } from '../Syntax/nodeAttr'
 import type {
@@ -44,6 +45,7 @@ import type {
   VNextSyntaxSnapshot,
 } from './SyntaxSnapshot'
 import type { VNextDocumentStore } from './VNextDocumentStore'
+import { planWrapEdits, type WrapPair } from './VNextWrapPlan'
 import {
   applyEditPlanToRevision,
   composeUtf16EditPasses,
@@ -403,11 +405,25 @@ export function wrapSelectionPlan(
   })
 }
 
+/** Whether an inline tag has a block, or a line break when `oneLine`, somewhere in it. */
+function holdsWhatInlineCannot(node: VNextNodeView, oneLine: boolean): boolean {
+  for (const child of node.children()) {
+    if (LAYOUT_KINDS.has(child.kindName)) {
+      if (oneLine) return true
+      continue
+    }
+    if (child.kindName === 'text') continue
+    if (cutsHolder('color', child.kindName) || holdsWhatInlineCannot(child, oneLine)) return true
+  }
+  return false
+}
+
 function collectVNextInlineRuns(
   node: VNextNodeView,
   start: Utf16Offset,
   end: Utf16Offset,
   out: Array<{ start: Utf16Offset; end: Utf16Offset }>,
+  oneLine = false,
 ): void {
   let runStart = -1
   let runEnd = -1
@@ -437,13 +453,13 @@ function collectVNextInlineRuns(
       continue
     }
     const inline = !isBlockKind(kind as NodeKind)
-    if (inline && child.utf16Start >= start && child.utf16End <= end && child.children().length > 0) {
+    if (inline && child.utf16Start >= start && child.utf16End <= end && child.children().length > 0 && !holdsWhatInlineCannot(child, oneLine)) {
       if (runStart >= 0) runEnd = child.utf16End
       else { runStart = child.utf16Start; runEnd = child.utf16End }
       continue
     }
     close()
-    collectVNextInlineRuns(child, start, end, out)
+    collectVNextInlineRuns(child, start, end, out, oneLine)
   }
   close()
 }
@@ -468,26 +484,36 @@ export function wrapSelectionRunsPlan(
 ): VNextEditPlan {
   const { start, end } = normalizeSpan(rev, span)
   if (start === end) return wrapSelectionPlan(rev, span, tag, attr)
+  const kind = tagToNodeKind(tag)
+  const root = getVNextRootView(rev.syntax)
   const runs: Array<{ start: Utf16Offset; end: Utf16Offset }> = []
-  collectVNextInlineRuns(getVNextRootView(rev.syntax), start, end, runs)
-  if (runs.length <= 1) {
-    return wrapSelectionPlan(rev, runs[0] ?? { start, end }, tag, attr)
-  }
-  const open = attr !== undefined && attr !== '' ? `[${tag}=${attr}]` : `[${tag}]`
-  const close = `[/${tag}]`
-  const edits: Utf16Edit[] = []
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i]!
-    edits.push(
-      { start: r.start, end: r.start, insertedText: open },
-      { start: r.end, end: r.end, insertedText: close },
-    )
-  }
-  const selStart = runs[0]!.start + open.length
-  const selEnd = runs[runs.length - 1]!.end + (runs.length * open.length) + ((runs.length - 1) * close.length)
+  collectVNextInlineRuns(root, start, end, runs, isOneLineKind(kind))
+  if (runs.length === 0) return wrapSelectionPlan(rev, { start, end }, tag, attr)
+  const pair: WrapPair = { kind, open: attr !== undefined && attr !== '' ? `[${tag}=${attr}]` : `[${tag}]`, close: `[/${tag}]` }
+  // A tag that cannot be inside itself gives way: a new link takes its words out of the one they were in.
+  const { edits, map } = planWrapEdits(rev, root, runs, pair, (holder) => holder === kind && !canNestInItself(kind), false)
   return createEditPlan(rev, edits, {
-    selection: { start: selStart, end: selEnd },
+    selection: { start: map(runs[0]!.start), end: map(runs[runs.length - 1]!.end, 'end') },
     label: `Wrap in [${tag}]`,
+    origin: 'command',
+  })
+}
+
+/**
+ * Puts a block's pair around `spans`. A colour, size, spoiler or link that
+ * osu! would cut at the block is written in pieces instead: before it, inside
+ * it and after it (`[code]` would show the tags, so it gets none). `open` and `close` may carry line breaks.
+ */
+export function wrapBlockPlan(
+  rev: VNextDocumentRevision,
+  spans: readonly Utf16Span[],
+  pair: WrapPair,
+): VNextEditPlan | null {
+  if (spans.length === 0) return null
+  const { edits, map } = planWrapEdits(rev, getVNextRootView(rev.syntax), spans, pair, (holder) => holder !== 'heading' && cutsHolder(holder, pair.kind), pair.kind !== 'code')
+  return createEditPlan(rev, edits, {
+    selection: { start: map(spans[0]!.start), end: map(spans[spans.length - 1]!.end, 'end') },
+    label: `Wrap in [${pair.kind}]`,
     origin: 'command',
   })
 }
@@ -811,22 +837,12 @@ export function alignmentAtRange(
   return null
 }
 
-function inheritedAlignmentAtOffset(rev: VNextDocumentRevision, offset: Utf16Offset): VNextAlignment | null {
-  const probe = offset > 0 && offset === rev.source.utf16Length ? offset - 1 : offset
-  const chain = findVNextAncestorChain(rev.syntax, probe)
-  for (let i = chain.length - 1; i >= 1; i--) {
-    const align = alignmentOfNode(rev, chain[i])
-    if (align) return align
-  }
-  return null
-}
-
 /**
  * Toggles block alignment (`left` | `centre` | `right`) on `span`:
  *  - Own tag with same alignment -> unwrap.
  *  - Own tag with different alignment -> rename in place.
- *  - Inherited section with same alignment -> no-op (returns `null`).
- *  - Otherwise -> wrap locally.
+ *  - Already in a section with that alignment -> no-op (returns `null`).
+ *  - Otherwise -> wrap locally, in place of the alignments inside.
  */
 export function toggleAlignmentPlan(
   rev: VNextDocumentRevision,
@@ -840,17 +856,22 @@ export function toggleAlignmentPlan(
   const chain = findVNextAncestorChain(rev.syntax, probe)
 
   let ownHost: VNextNodeView | null = null
+  let around: VNextAlignment | null = null
   for (let i = chain.length - 1; i >= 1; i--) {
     const align = alignmentOfNode(rev, chain[i])
-    if (align && alignmentNodeOwnsSpan(chain[i], start, end)) {
-      ownHost = chain[i]
+    if (!align) continue
+    if (ownHost) {
+      around = align
       break
     }
+    if (!alignmentNodeOwnsSpan(chain[i], start, end)) break
+    ownHost = chain[i]
   }
 
   if (ownHost) {
     const current = alignmentOfNode(rev, ownHost)
-    if (current === target) {
+    // Taking its own off is also how it gets the one of the section it is in.
+    if (current === target || around === target) {
       // Unwrap own alignment
       const edits: Utf16Edit[] = [
         { start: ownHost.utf16Start, end: ownHost.innerStart, insertedText: '' },
@@ -881,12 +902,12 @@ export function toggleAlignmentPlan(
     })
   }
 
-  // Inherited same alignment -> no-op
-  if (inheritedAlignmentAtOffset(rev, start) === target) {
+  // Inside itself, however deep, osu! prints the inner pair as text.
+  if (chain.some((node) => node.innerStart <= start && end <= node.innerEnd && alignmentOfNode(rev, node) === target)) {
     return null
   }
 
-  return wrapSelectionPlan(rev, { start, end }, target)
+  return wrapBlockPlan(rev, [{ start, end }], { kind: tagToNodeKind(target), open: `[${target}]`, close: `[/${target}]` })
 }
 
 // ─── Structural & Block Commands ─────────────────────────────────────────────

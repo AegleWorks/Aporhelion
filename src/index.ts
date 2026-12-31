@@ -55,6 +55,7 @@ export type { Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticFix, FixO
 export { MILIASTRY_ONLY_TAGS, LYNE_ONLY_TAGS, type ExportTarget } from './BBCode/exportTargets'
 export { CODE_LEAF_PREFIX, editableCodeEdges, SWALLOWED_NEWLINE_ATTR, TERMINAL_LINE_ATTR, TEXT_LEAF_ATTR, TITLE_LEAF_PREFIX } from './Visitors/domMarkers'
 export { blockBoundaryKind, closesBlockBoundary } from './BBCode/BlockBoundaries'
+export { canNestInItself, cutsHolder, isOneLineKind, replacesInside } from './BBCode/contentModel'
 export { findPreviewTextLeaf, findPreviewTextLeafIn } from './Visitors/PreviewTextLeaves'
 export { morphHTML, morphElement, morphWindowSpan } from './Visitors/DOMMorpher'
 export { HeightSumTree, type HeightLookupHit, type ViewportSlice } from './Visitors/HeightSumTree'
@@ -435,6 +436,7 @@ export {
   replaceRangePlan,
   wrapSelectionPlan,
   wrapSelectionRunsPlan,
+  wrapBlockPlan,
   inlineRunsIn,
   queryInlineFormatsAtRange,
   isInlineFormatOn,
