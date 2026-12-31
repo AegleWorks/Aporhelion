@@ -10,6 +10,10 @@
  *
  *   [composition valign=middle]        top, middle or bottom of the row
  *   [pane bg=#2A1F2D pad=16 radius=12 border=2px,#FF66AB]
+ *   [composition height=240]           at least that tall
+ *   [composition top=12]               space over one that is inside a pane
+ *   [pane fill]                        what it stacks shares all of its height,
+ *   [composition grow=60]              each in this proportion
  *
  * One parser for every reader (compiler, renderer, raster), so a value the
  * compiler accepts is never drawn differently by the preview.
@@ -33,6 +37,12 @@ export interface CompositionSpec {
   gap: number
   /** Where the content of a pane sits when the row is taller. Images only. */
   valign: CompositionValign
+  /** Least height in CSS px; 0 is as tall as its content. Images only. */
+  height: number
+  /** Space over it in CSS px, inside a pane. Images only. */
+  top: number
+  /** Its share of the height of a `fill` pane, against the others stacked there. Images only. */
+  grow: number
 }
 
 /** The box drawn around a pane, in CSS px. Colours are as written: a hex, a name or a `$token`. */
@@ -50,6 +60,8 @@ export interface PaneSpec {
   align: PaneAlign
   /** Images only. */
   frame: PaneFrame
+  /** The compositions stacked in it share all of its height. Images only. */
+  fill: boolean
 }
 
 /**
@@ -58,13 +70,15 @@ export interface PaneSpec {
  */
 export const OSU_USERPAGE_WIDTH = 900
 
-export const DEFAULT_COMPOSITION: CompositionSpec = { mode: 'text', width: OSU_USERPAGE_WIDTH, gap: 24, valign: 'top' }
+export const DEFAULT_COMPOSITION: CompositionSpec = { mode: 'text', width: OSU_USERPAGE_WIDTH, gap: 24, valign: 'top', height: 0, top: 0, grow: 1 }
 
 const MIN_WIDTH = 120
 const MAX_WIDTH = 2000
 const MAX_PAD = 200
 const MAX_RADIUS = 400
 const MAX_BORDER = 40
+const MAX_HEIGHT = 4000
+const MAX_TOP = 1000
 
 /**
  * Horizontal room (CSS px) available to a `[composition]` inside a stack of
@@ -131,6 +145,9 @@ export function parseCompositionSpec(
     if ((k === null || k === 'mode') && (v === 'text' || v === 'svg')) out.mode = v
     else if (k === 'width') out.width = px(v, out.width, MIN_WIDTH, MAX_WIDTH)
     else if (k === 'gap') out.gap = px(v, out.gap, 0, 400)
+    else if (k === 'height') out.height = px(v, out.height, 0, MAX_HEIGHT)
+    else if (k === 'top') out.top = px(v, out.top, 0, MAX_TOP)
+    else if (k === 'grow') out.grow = px(v, out.grow, 0.01, 10_000)
     else if (k === 'valign') {
       if (v === 'top' || v === 'middle' || v === 'bottom') out.valign = v
       else if (v === 'centre' || v === 'center') out.valign = 'middle'
@@ -159,7 +176,7 @@ function parseBorder(value: string): PaneFrame['border'] {
 
 export function parsePaneSpec(spec: string | undefined): PaneSpec {
   const frame: PaneFrame = { bg: null, pad: 0, radius: 0, border: null }
-  const out: PaneSpec = { width: { kind: 'auto' }, align: 'left', frame }
+  const out: PaneSpec = { width: { kind: 'auto' }, align: 'left', frame, fill: false }
   for (const token of tokens(spec)) {
     const attr = /^(bg|pad|radius|border)=["']?([^"']*)["']?$/i.exec(token)
     if (attr) {
@@ -179,6 +196,7 @@ export function parsePaneSpec(spec: string | undefined): PaneSpec {
     else if (fixed) out.width = { kind: 'px', value: Math.max(8, Number(fixed[1])) }
     else if (v === 'left' || v === 'right') out.align = v
     else if (v === 'centre' || v === 'center') out.align = 'centre'
+    else if (v === 'fill') out.fill = true
   }
   return out
 }
@@ -188,9 +206,12 @@ export function parsePaneSpec(spec: string | undefined): PaneSpec {
  * text has no boxes, and its columns are lines of spaces.
  */
 export function imageOnlyLayoutAttrs(kind: 'composition' | 'pane', spec: string | undefined): string[] {
-  if (kind === 'composition') return parseCompositionSpec(spec).valign === 'top' ? [] : ['valign']
-  const { bg, pad, radius, border } = parsePaneSpec(spec).frame
-  return Object.entries({ bg, pad, radius, border }).filter(([, value]) => value).map(([name]) => name)
+  if (kind === 'composition') {
+    const { valign, height, top, grow } = parseCompositionSpec(spec)
+    return Object.entries({ valign: valign !== 'top', height, top, grow: grow !== 1 }).filter(([, value]) => value).map(([name]) => name)
+  }
+  const { frame: { bg, pad, radius, border }, fill } = parsePaneSpec(spec)
+  return Object.entries({ bg, pad, radius, border, fill }).filter(([, value]) => value).map(([name]) => name)
 }
 
 /** Where each pane starts and how wide it is, in CSS px from the composition's left edge. */

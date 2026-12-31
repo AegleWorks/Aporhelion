@@ -23,6 +23,7 @@ describe('layout attributes', () => {
       width: { kind: 'px', value: 220 },
       align: 'right',
       frame: { bg: '#2A1F2D', pad: 16, radius: 12, border: { width: 2, color: '$Accent' } },
+      fill: false,
     })
     const border = (value: string) => parsePaneSpec(`border=${value}`).frame.border
     expect(border('#fff')).toEqual({ width: 1, color: '#fff' })
@@ -35,6 +36,14 @@ describe('layout attributes', () => {
     expect(parseCompositionSpec('svg valign=center').valign).toBe('middle')
     expect(parseCompositionSpec('valign=bottom').valign).toBe('bottom')
     expect(parseCompositionSpec('valign=diagonal').valign).toBe('top')
+  })
+
+  it('reads heights, the space over a row and shares, within limits', () => {
+    expect(parseCompositionSpec('svg height=240px top=12 grow=62.5')).toMatchObject({ height: 240, top: 12, grow: 62.5 })
+    expect(parseCompositionSpec('height=-5 top=x grow=0')).toMatchObject({ height: 0, top: 0, grow: 0.01 })
+    expect(parsePaneSpec('40% fill')).toMatchObject({ width: { kind: 'percent', value: 40 }, fill: true })
+    expect(imageOnlyLayoutAttrs('composition', 'height=240 top=12 grow=60')).toEqual(['height', 'top', 'grow'])
+    expect(imageOnlyLayoutAttrs('pane', '40% fill')).toEqual(['fill'])
   })
 
   it('names the ones only an image can show', () => {
@@ -66,6 +75,20 @@ describe('layout attributes · preview', () => {
     const compiled = (source: string) => compileVNextCompositionsPlan(revisionOf(source)).plan.edits[0].insertedText
     expect(compiled('[composition][pane bg=#fff pad=40]a[/pane][pane]b[/pane][/composition]'))
       .toBe(compiled('[composition][pane]a[/pane][pane]b[/pane][/composition]'))
+  })
+
+  it('draws heights and shares inside an image, on its own as in the document', () => {
+    const source = '[composition=svg height=300][pane]a[/pane][pane fill][composition grow=60][pane]b[/pane][/composition][composition top=12 grow=40][pane]c[/pane][/composition][/pane][/composition]'
+    const rev = revisionOf(source)
+    const html = renderVNextDocumentHtml(rev.syntax, rev.source, { revision: rev, emitOccurrenceIds: true })
+    expect(html).toContain('min-height:300px')
+    expect(html).toContain('data-fill')
+    expect(html).toContain('margin-top:12px;flex-grow:40')
+    const at = source.indexOf('[composition top=12')
+    const node = findVNextAncestorChain(rev.syntax, at).find((n) => n.utf16Start === at)!
+    expect(html).toContain(renderVNextCanvasBlock(rev, node.occurrenceId as OccurrenceId))
+    const text = render(source.replace('=svg', ''))
+    expect(text).not.toMatch(/min-height|data-fill|margin-top|flex-grow/)
   })
 
   it('resolves tokens, follows them, and lets nothing else into the style', () => {

@@ -1505,7 +1505,7 @@ export function renderVNextDocumentHtml(
     }
     const tracks = slots.map(({ width }) => `minmax(0,${Math.min(100, (width / spec.width) * 100).toFixed(6)}%)`).join(' ')
     const gap = `${((spec.gap / spec.width) * 100).toFixed(6)}%`
-    out.push(`<div class="bbcode-composition-grid" style="display:grid;align-items:${image ? 'stretch' : 'start'};grid-template-columns:${tracks};column-gap:${gap}${image ? `;--pane-valign:${PANE_VALIGN_CSS[spec.valign]}` : ''}">`)
+    out.push(`<div class="bbcode-composition-grid" style="display:grid;align-items:${image ? 'stretch' : 'start'};grid-template-columns:${tracks};column-gap:${gap}${image ? `;--pane-valign:${PANE_VALIGN_CSS[spec.valign]}${spec.height > 0 ? `;min-height:${spec.height}px` : ''}` : ''}">`)
     out.push(...panes)
     out.push('</div>')
     // The compiler also places loose content after the columns. Keep formatting
@@ -1722,19 +1722,20 @@ export function renderVNextDocumentHtml(
         )
         // Published as an image, it goes inside a [centre].
         const centred = spec.mode === 'svg' ? ';margin-inline:auto' : ''
-        return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%${centred}"${idAttr}>`, '</div>']
+        const placed = isInsideImage() ? `${spec.top > 0 ? `;margin-top:${spec.top}px` : ''}${spec.grow !== 1 ? `;flex-grow:${spec.grow}` : ''}` : ''
+        return [`<div class="bbcode-composition" data-mode="${spec.mode}" data-width="${spec.width}" style="width:${spec.width}px;max-width:100%${centred}${placed}"${idAttr}>`, '</div>']
       }
       case 'svg': {
         const width = parseSvgWidth(extractSourceTagSpec(source, start, leading), availableOsuCompositionWidth(compositionAncestors))
         return [`<div class="bbcode-svg" data-width="${width}" style="width:${width}px;max-width:100%;margin-inline:auto"${idAttr}>`, '</div>']
       }
       case 'pane': {
-        const { align, frame } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
+        const { align, frame, fill } = parsePaneSpec(extractSourceTagSpec(source, start, leading))
         const textAlign = align === 'centre' ? 'center' : align
         // As text osu! has no boxes, so the preview draws them only where they are published.
         const image = isInsideImage()
         const roundsMedia = image && frame.radius > 0 && !frame.bg && !frame.border
-        return [`<div class="bbcode-pane"${roundsMedia ? ' data-round-media' : ''}${image && frame.bg ? ' data-ground' : ''} data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere${image ? paneFrameCss(frame, tokenResolver ?? undefined) : ''}" data-text-align="${textAlign}"${idAttr}>`, '</div>']
+        return [`<div class="bbcode-pane"${roundsMedia ? ' data-round-media' : ''}${image && frame.bg ? ' data-ground' : ''}${image && fill ? ' data-fill' : ''} data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere${image ? paneFrameCss(frame, tokenResolver ?? undefined) : ''}" data-text-align="${textAlign}"${idAttr}>`, '</div>']
       }
       case 'font': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))

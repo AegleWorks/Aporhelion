@@ -257,6 +257,12 @@
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) img {
   margin: 0 !important;
 }
+/* `[pane fill]`: the compositions stacked in it share its height, each by its
+ * `grow`, and never get shorter than what they hold. Only an image has it. */
+.bbcode-preview .bbcode-pane[data-fill] { display: flex; flex-direction: column; }
+.bbcode-preview .bbcode-pane[data-fill] > .bbcode-composition { display: flex; flex-direction: column; flex: 1 0 0; }
+.bbcode-preview .bbcode-pane[data-fill] > .bbcode-composition > .bbcode-composition-grid { flex: 1 0 auto; }
+
 /* `[pane radius=…]` with no background or border of its own rounds its pictures. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .bbcode-pane[data-round-media] img {
   border-radius: var(--pane-radius);
@@ -382,14 +388,18 @@
  * porqué de que sigan ahí.
  *
  * An `[svg]` takes the colours of the page around it, like everything else.
+ *
+ * A host with colours of its own sets `--osu-skin-*`, never `--osu-*`: this
+ * sheet has no `@layer`, so it beats any layered rule on the same variable
+ * whatever its specificity, and the hue would show through.
  */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) {
-  --osu-hue: var(--base-hue, 338);
-  --osu-bg-deep: hsl(var(--osu-hue), 10%, 15%);   /* fondo hundido */
-  --osu-border:  hsl(var(--osu-hue), 10%, 40%);   /* borde sobre ese fondo */
-  --osu-link:    hsl(var(--osu-hue), 40%, 75%);   /* enlaces, perfiles, cajas */
-  --osu-link-hi: hsl(var(--osu-hue), 40%, 80%);   /* el mismo, al pasar */
-  --osu-text:    hsl(var(--osu-hue), 40%, 100%);  /* texto sobre fondo hundido */
+  --osu-hue: var(--osu-skin-hue, var(--base-hue, 338));
+  --osu-bg-deep: var(--osu-skin-bg-deep, hsl(var(--osu-hue), 10%, 15%));   /* fondo hundido */
+  --osu-border:  var(--osu-skin-border, hsl(var(--osu-hue), 10%, 40%));   /* borde sobre ese fondo */
+  --osu-link:    var(--osu-skin-link, hsl(var(--osu-hue), 40%, 75%));   /* enlaces, perfiles, cajas */
+  --osu-link-hi: var(--osu-skin-link-hi, hsl(var(--osu-hue), 40%, 80%));   /* el mismo, al pasar */
+  --osu-text:    var(--osu-skin-text, hsl(var(--osu-hue), 40%, 100%));  /* texto sobre fondo hundido */
 
   /* ── La escalera real de osu ──────────────────────────────────────────
    * Leída de su página en vivo (`--hsl-*` sobre `.bbcode`), no deducida:
@@ -398,12 +408,12 @@
    * son estos mismos: bg-deep = b5, border = b1, link = l2, link-hi = l1,
    * text = c1. Se nombran los roles aparte para poder citar la hoja de osu
    * por su nombre cuando se ajusta un elemento concreto. */
-  --osu-b1: hsl(var(--osu-hue), 10%, 40%);
-  --osu-b5: hsl(var(--osu-hue), 10%, 15%);
-  --osu-b6: hsl(var(--osu-hue), 10%, 10%);
-  --osu-c2: hsl(var(--osu-hue), 40%, 90%);
-  --osu-l1: hsl(var(--osu-hue), 40%, 80%);
-  --osu-l3: hsl(var(--osu-hue), 40%, 70%);
+  --osu-b1: var(--osu-skin-b1, hsl(var(--osu-hue), 10%, 40%));
+  --osu-b5: var(--osu-skin-b5, hsl(var(--osu-hue), 10%, 15%));
+  --osu-b6: var(--osu-skin-b6, hsl(var(--osu-hue), 10%, 10%));
+  --osu-c2: var(--osu-skin-c2, hsl(var(--osu-hue), 40%, 90%));
+  --osu-l1: var(--osu-skin-l1, hsl(var(--osu-hue), 40%, 80%));
+  --osu-l3: var(--osu-skin-l3, hsl(var(--osu-hue), 40%, 70%));
 
   /* Adorno `.flower`: era `#F0A0C0`, hsl(336,73%,78%). Es de Miliastry, osu
    * no tiene nada parecido. */
@@ -448,7 +458,7 @@
   padding: 19px;
   border: 2px solid var(--osu-veil-edge, var(--osu-border));
   border-radius: 4px;
-  background: var(--osu-veil, var(--osu-bg-deep));
+  background: var(--osu-veil, var(--osu-skin-well, var(--osu-bg-deep)));
   color: var(--osu-text);
   box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.05);
 }
