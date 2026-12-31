@@ -1072,7 +1072,7 @@ export function renderVNextDocumentHtml(
     carry.leave(kid < BUILTIN_KIND_COUNT ? BUILTIN_AFTER_CLOSE[kid] : afterCloseBudget(kind))
     const line = lineAfter(kid, kind)
     // osu! draws an image map on the line, so what follows it shares that line.
-    if (kind === 'imagemap') carry.lineOpen = isOsu && !folioMode
+    if (kind === 'imagemap') carry.lineOpen = !isLyne
     else if (line !== LINE_FROM_CONTENT) carry.lineOpen = line === LINE_OPEN
     return true
   }
