@@ -435,6 +435,7 @@ export {
   replaceRangePlan,
   wrapSelectionPlan,
   wrapSelectionRunsPlan,
+  inlineRunsIn,
   queryInlineFormatsAtRange,
   isInlineFormatOn,
   setInlineFormatPlan,

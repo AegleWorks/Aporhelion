@@ -448,6 +448,14 @@ function collectVNextInlineRuns(
   close()
 }
 
+/** The stretches of `span` one inline tag can go around without cutting another tag or a block. */
+export function inlineRunsIn(rev: VNextDocumentRevision, span: Utf16Span): Utf16Span[] {
+  const { start, end } = normalizeSpan(rev, span)
+  const runs: Array<{ start: Utf16Offset; end: Utf16Offset }> = []
+  if (start < end) collectVNextInlineRuns(getVNextRootView(rev.syntax), start, end, runs)
+  return runs
+}
+
 /**
  * Wraps `[span.start, span.end]` in `[tag]` run-by-run so selections crossing
  * inline tag or block boundaries stay strictly well-nested.
