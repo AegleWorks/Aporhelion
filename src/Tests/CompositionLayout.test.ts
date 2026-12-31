@@ -79,6 +79,12 @@ describe('layout attributes · preview', () => {
     expect(hostile).not.toMatch(/color:blue|url\(/)
   })
 
+  it('marks a pane that paints its own ground, where a notice cannot be a veil over the page', () => {
+    expect(render('[svg][composition][pane bg=#fff]a[/pane][/composition][/svg]')).toContain('data-ground')
+    expect(render('[svg][composition][pane pad=8]a[/pane][/composition][/svg]')).not.toContain('data-ground')
+    expect(render('[composition][pane bg=#fff]a[/pane][/composition]')).not.toContain('data-ground')
+  })
+
   it('gives columns inside a pane the room of that pane', () => {
     const html = render('[svg width=640][composition gap=40][pane=50% pad=10]a[/pane][pane][composition][pane]b[/pane][/composition][/pane][/composition][/svg]')
     expect([...html.matchAll(/data-width="(\d+)"/g)].map((m) => m[1])).toEqual(['640', '640', '300'])

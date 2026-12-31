@@ -1734,7 +1734,7 @@ export function renderVNextDocumentHtml(
         // As text osu! has no boxes, so the preview draws them only where they are published.
         const image = isInsideImage()
         const roundsMedia = image && frame.radius > 0 && !frame.bg && !frame.border
-        return [`<div class="bbcode-pane"${roundsMedia ? ' data-round-media' : ''} data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere${image ? paneFrameCss(frame, tokenResolver ?? undefined) : ''}" data-text-align="${textAlign}"${idAttr}>`, '</div>']
+        return [`<div class="bbcode-pane"${roundsMedia ? ' data-round-media' : ''}${image && frame.bg ? ' data-ground' : ''} data-align="${align}" style="text-align:${textAlign};overflow-wrap:anywhere${image ? paneFrameCss(frame, tokenResolver ?? undefined) : ''}" data-text-align="${textAlign}"${idAttr}>`, '</div>']
       }
       case 'font': {
         const raw = stripAttrEq(storedAttr ?? extractSourceAttrText(source, start, leading))

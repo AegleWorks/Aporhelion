@@ -147,7 +147,7 @@
   padding: 10px;
   margin: 0 0 10px 0;
   /* `b5` y sin borde. */
-  background: var(--osu-b5);
+  background: var(--osu-veil, var(--osu-b5));
   border: none;
   border-radius: 8px;
   /* osu! wraps a long line instead of scrolling it (osu-web `bbcode.less`:
@@ -170,7 +170,7 @@
   font-family: 'JetBrains Mono', monospace;
   font-size: 13px;
   padding: 1px 4px;
-  background: var(--osu-b5);
+  background: var(--osu-veil, var(--osu-b5));
   border: none;
   border-radius: 4px;
   color: inherit;
@@ -381,12 +381,9 @@
  * Si vienes a "terminar el trabajo" convirtiendo los que quedan, esto es el
  * porqué de que sigan ahí.
  *
- * An `[svg]` declares them again for itself: it is published as an image, and
- * an image is read on osu!, so it keeps osu!'s colours inside a page a host
- * draws in others.
+ * An `[svg]` takes the colours of the page around it, like everything else.
  */
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne),
-.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) {
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) {
   --osu-hue: var(--base-hue, 338);
   --osu-bg-deep: hsl(var(--osu-hue), 10%, 15%);   /* fondo hundido */
   --osu-border:  hsl(var(--osu-hue), 10%, 40%);   /* borde sobre ese fondo */
@@ -413,6 +410,28 @@
   --osu-bloom:       hsl(var(--osu-hue), 73%, 78%);
 }
 
+/* An `[svg]` is published as an image with nothing painted behind it, and an
+ * image cannot read the page it lands on. So what is a step of that page (a
+ * notice, a code block) is a veil over it instead of a colour of its own: it
+ * follows a profile that changes hue, somebody else's forum post, or the app
+ * theme, without being published again. Over osu!'s page (`b4`, 21% light) it
+ * gives `b5` (15 / 21) and, for the edge, `b1` within 3 of 255.
+ */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) {
+  --osu-veil: rgb(0 0 0 / 0.286);
+  --osu-veil-edge: color-mix(in srgb, var(--osu-link-hi) 38%, transparent);
+}
+/* osu! draws a notice inside a notice in the same colour: one veil is enough. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) .well > * {
+  --osu-veil: transparent;
+}
+/* A pane with a background of its own is not the page: a veil over a light one
+ * would leave white text on it. */
+.bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) :is(.bbcode-svg, .bbcode-composition[data-mode="svg"]) .bbcode-pane[data-ground] {
+  --osu-veil: initial;
+  --osu-veil-edge: initial;
+}
+
 /* Notice — osu lo llama `well`.
  *
  * El `padding: 19px`, el `border-radius: 4px` y ese `box-shadow` con esos
@@ -427,9 +446,9 @@
  * a la izquierda. */
 .bbcode-preview:not(.bbcode-preview-lyne):not(.theme-lyne) .well {
   padding: 19px;
-  border: 2px solid var(--osu-border);
+  border: 2px solid var(--osu-veil-edge, var(--osu-border));
   border-radius: 4px;
-  background: var(--osu-bg-deep);
+  background: var(--osu-veil, var(--osu-bg-deep));
   color: var(--osu-text);
   box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.05);
 }
