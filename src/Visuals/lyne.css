@@ -482,7 +482,7 @@
   border-radius: 0 !important;
   clip-path: polygon(3px 0, 100% 0, 100% calc(100% - 3px), calc(100% - 3px) 100%, 0 100%, 0 3px) !important;
   user-select: none !important;
-  transition: all 0.2s ease !important;
+  transition: color 0.2s ease, background-color 0.2s ease !important;
 }
 
 .bbcode-preview-lyne .spoiler:hover,
@@ -605,8 +605,6 @@
 }
 
 .bb-table .bb-th.bb-th-left .bb-table-badge,
-.bb-table .bb-th:has(.bb-left) .bb-table-badge,
-.bb-table .bb-th:has([data-text-align="left"]) .bb-table-badge,
 .bb-left .bb-table .bb-th .bb-table-badge {
   margin-right: auto !important;
   margin-left: 0 !important;
@@ -622,8 +620,6 @@
 
 .bb-table .bb-th.bb-th-centered .bb-table-badge,
 .bb-table .bb-th.bb-th-center .bb-table-badge,
-.bb-table .bb-th:has(.bb-centre) .bb-table-badge,
-.bb-table .bb-th:has([data-text-align="center"]) .bb-table-badge,
 .bb-centre .bb-table .bb-th .bb-table-badge {
   margin: 0 auto !important;
 }
@@ -636,8 +632,6 @@
 }
 
 .bb-table .bb-th.bb-th-right .bb-table-badge,
-.bb-table .bb-th:has(.bb-right) .bb-table-badge,
-.bb-table .bb-th:has([data-text-align="right"]) .bb-table-badge,
 .bb-right .bb-table .bb-th .bb-table-badge {
   margin-left: auto !important;
   margin-right: 0 !important;
